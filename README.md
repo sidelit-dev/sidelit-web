@@ -49,6 +49,12 @@ else if (cmd === 'read' && process.argv.includes('--events')) console.log(JSON.s
 else if (cmd === 'read') console.log(JSON.stringify({ ok: true, result: { reply: { turn: 1, text: `Session ${arg}` } } }))
 ```
 
+## Common Use Cases
+
+- **Offline multi-agent token & cost tracker**: run `npx sidelit-web` standalone—no `sidelit` install or API keys—to aggregate daily tokens, cache savings, and API-equivalent USD across **Claude Code**, **Codex**, and **Antigravity** (unlike single-CLI trackers).
+- **Live multi-agent collaboration workbench**: inspect parallel blind reviews, resumed threads, context fill, and native tool traces dispatched by `sidelit` or any custom orchestrator via `--source`.
+- **Zero-token quota & health monitoring**: check 5-hour/weekly quota windows, credits, spend limits, and CLI sandbox readiness across local and Windows WSL environments without storing vendor credentials.
+
 ## Privacy & Security
 
 - **Zero runtime dependencies & loopback-only**: Node.js built-ins serving a prebuilt static UI on `127.0.0.1` with Host/Origin validation, a per-boot 256-bit Bearer token (never cookies), and strict CSP.
