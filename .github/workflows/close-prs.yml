@@ -1,0 +1,26 @@
+name: Close External Pull Requests
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  close-external:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo
+            const issue_number = context.payload.pull_request.number
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body: 'Thanks for your interest in `sidelit-web`. External pull requests are currently closed while we stabilize the initial architecture. Please open an Issue or Discussion instead.',
+            })
+            await github.rest.pulls.update({ owner, repo, pull_number: issue_number, state: 'closed' })

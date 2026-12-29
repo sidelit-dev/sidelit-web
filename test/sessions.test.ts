@@ -1,0 +1,456 @@
+// Contract tests for summarizing every session's turns from its event log, and for reading each log only once.
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createSessionService, projectDetail, projectPage, type SessionSource } from '../server/sessions.ts'
+import type { ContextFill, ListedSession, SessionEvent, Usage } from '../shared/contract.ts'
+
+type LogRecord =
+  | { type: 'input'; text: string }
+  | { type: 'text'; text: string; commentary?: true }
+  | { type: 'tool'; key: string; name: string; status: string; detail?: string; ms?: number }
+  | {
+      type: 'turn_end'
+      outcome: string
+      kind?: string
+      detail?: string
+      usage?: Usage
+      model?: string
+      context?: ContextFill
+    }
+
+const at = (sec: number) => new Date(Date.UTC(2026, 9, 1, 9, 0, sec)).toISOString()
+const turn = (brief: string, reply: string, usage?: Usage): LogRecord[] => [
+  { type: 'input', text: brief },
+  { type: 'text', text: reply },
+  { type: 'turn_end', outcome: 'done', ...(usage ? { usage } : {}) },
+]
+
+/** A runner whose event logs are served two events per page. */
+function fakeRunner(sessions: ListedSession[], logs: Record<string, LogRecord[]>) {
+  const reads: string[] = []
+  const runner: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => ({ sessions }),
+    readEvents: async (id, since) => {
+      reads.push(`${id}@${since}`)
+      if (!logs[id]) throw new Error('unreadable')
+      let turnNo = 0
+      const log = logs[id].map((e, i) => {
+        if (e.type === 'input') turnNo += 1
+        return {
+          seq: i + 1,
+          event: { ts: at(i), ...(e.type === 'input' ? { turn: turnNo } : {}), ...e } as SessionEvent,
+        }
+      })
+      const slice = log.filter((entry) => entry.seq > since).slice(0, 2)
+      const nextSeq = slice.at(-1)?.seq ?? since
+      return { events: slice.map((entry) => entry.event), nextSeq, ...(nextSeq < log.length && { more: true }) }
+    },
+  }
+  return { runner, reads }
+}
+
+const session = (id: string, extra: Partial<ListedSession> = {}): ListedSession => ({
+  id,
+  agent: 'codex',
+  model: 'gpt-6.3-astra',
+  status: 'idle',
+  cwd: '/repo',
+  createdAt: at(0),
+  updatedAt: at(30),
+  ...extra,
+})
+
+test('a finished session is read once, and again only after it changes', async () => {
+  const sessions = [session('a', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } })]
+  const logs = { a: turn('Audit', 'Done.') }
+  const { runner, reads } = fakeRunner(sessions, logs)
+  const service = createSessionService(() => [runner])
+  await service.list()
+  const settled = reads.length
+  await service.list()
+  assert.equal(reads.length, settled)
+
+  logs.a.push(...turn('One more', 'Done again.'))
+  sessions[0] = session('a', {
+    updatedAt: at(60),
+    lastTurn: { n: 2, startedAt: at(3), outcome: 'done', tools: 0 },
+  })
+  const [again] = await service.list()
+  assert.deepEqual(
+    again.turns.map((t) => t.brief),
+    ['Audit', 'One more'],
+  )
+})
+
+test('every turn is summarized with its own times, usage, outcome, and a bounded brief', async () => {
+  const usage = { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 100 }
+  const long = `# Audit\n${'x'.repeat(5000)}`
+  const logs: Record<string, LogRecord[]> = {
+    a: [
+      { type: 'input', text: long },
+      { type: 'tool', key: 't1', name: 'Bash', status: 'started' },
+      { type: 'tool', key: 't1', name: 'Bash', status: 'failed' },
+      { type: 'turn_end', outcome: 'error', kind: 'quota' },
+      ...turn('Continue', 'VERDICT: HOLD', usage),
+    ],
+    // Alike for longer than the excerpt, but not the same prompt.
+    b: turn(`${long}!`, 'Done.'),
+    c: turn(`  ${long}\n`, 'Done.'),
+  }
+  const done = { n: 1, startedAt: at(0), outcome: 'done', tools: 0 }
+  const { runner } = fakeRunner(
+    [
+      session('a', {
+        coordinator: 'agy',
+        lastTurn: { n: 2, startedAt: at(4), endedAt: at(6), outcome: 'done', tools: 0, usage },
+      }),
+      session('b', { lastTurn: done }),
+      session('c', { lastTurn: done }),
+    ],
+    logs,
+  )
+  const [a, b, c] = await createSessionService(() => [runner]).list()
+  const [{ brief = '', briefId, ...first }, { briefId: _, ...second }] = a.turns
+
+  assert.equal(a.coordinator, 'agy')
+  assert.ok(brief.startsWith('# Audit') && brief.length <= 241)
+  assert.notEqual(briefId, b.turns[0].briefId)
+  assert.equal(briefId, c.turns[0].briefId)
+  assert.deepEqual(first, {
+    n: 1,
+    startedAt: at(0),
+    endedAt: at(3),
+    outcome: 'error',
+    kind: 'quota',
+    tools: 1,
+    failedTools: 1,
+  })
+  assert.deepEqual(second, {
+    n: 2,
+    startedAt: at(4),
+    endedAt: at(6),
+    outcome: 'done',
+    tools: 0,
+    usage,
+    brief: 'Continue',
+  })
+})
+
+test('completed turn events retain accounting when the list is less detailed, with list fallback for missing logs', async () => {
+  const usage = { inputTokens: 40, outputTokens: 10, cacheWriteInputTokens: 20, cacheWrite1hInputTokens: 5, costUsd: 0 }
+  const lastTurn = { n: 2, startedAt: at(2), outcome: 'done', tools: 1 }
+  const { runner } = fakeRunner(
+    [
+      session('a', { lastTurn: { ...lastTurn, usage: { inputTokens: 40, outputTokens: 10 } } }),
+      session('b', { lastTurn: { ...lastTurn, usage, model: 'gemini-4-neon' } }),
+    ],
+    {
+      a: [
+        { type: 'input', text: 'Initial' },
+        { type: 'turn_end', outcome: 'done', model: 'gemini-4-carbon', usage },
+        { type: 'input', text: 'Again' },
+        { type: 'turn_end', outcome: 'done', model: 'gemini-4-neon', usage },
+      ],
+    },
+  )
+  const [logged, missing] = await createSessionService(() => [runner]).list()
+  assert.deepEqual(
+    logged.turns.map(({ model, usage }) => [model, usage]),
+    [
+      ['gemini-4-carbon', usage],
+      ['gemini-4-neon', usage],
+    ],
+  )
+  assert.equal(missing.turns[0].model, 'gemini-4-neon')
+  assert.deepEqual(missing.turns[0].usage, usage)
+})
+
+test('a session running a follow-up turn keeps its finished turns and is read once, not on every poll', async () => {
+  const running = (tools: number) =>
+    session('a', { status: 'running', updatedAt: at(9), lastTurn: { n: 2, startedAt: at(3), tools } })
+  const sessions = [running(1)]
+  const logs = { a: [...turn('Audit', 'Done.'), { type: 'input' as const, text: 'Fixed it' }] }
+  const { runner, reads } = fakeRunner(sessions, logs)
+  const service = createSessionService(() => [runner])
+  await service.list()
+  const settled = reads.length
+
+  sessions[0] = running(7)
+  const [{ turns }] = await service.list()
+  assert.equal(reads.length, settled)
+  assert.deepEqual(
+    turns.map(({ n, tools, brief, endedAt }) => [n, tools, brief, Boolean(endedAt)]),
+    [
+      [1, 0, 'Audit', true],
+      [2, 7, 'Fixed it', false],
+    ],
+  )
+})
+
+test('a session always has a turn, and keeps how it ended even when its log does not say', async () => {
+  const crashed = { n: 0, outcome: 'error', kind: 'crashed', startedAt: at(2), tools: 0 }
+  const { runner } = fakeRunner(
+    [
+      session('starting', { status: 'starting' }),
+      session('crashed', { lastTurn: crashed }),
+      session('lost', { lastTurn: { n: 1, outcome: 'interrupted', startedAt: at(0), tools: 3 } }),
+    ],
+    { starting: [], lost: [{ type: 'input', text: 'Audit' }] },
+  )
+  const list = await createSessionService(() => [runner]).list()
+  assert.deepEqual(
+    list.map(({ turns }) => turns.map(({ n, startedAt, outcome, brief }) => [n, startedAt, outcome, brief])),
+    [[[1, at(0), undefined, undefined]], [[1, at(2), 'error', undefined]], [[1, at(0), 'interrupted', 'Audit']]],
+  )
+})
+
+test('aggregates enabled WSL distros with env tags and ignores offline distros', async () => {
+  const localSession = session('c-1', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } })
+  const wslSession = session('c-1', {
+    agent: 'agy',
+    cwd: '/mnt/d/repo',
+    lastTurn: { n: 1, startedAt: at(1), outcome: 'done', tools: 2 },
+  })
+  const source = (distro?: string): SessionSource => ({
+    env: distro ? `wsl:${distro}` : 'local',
+    read: async () => ({}),
+    list: async () => {
+      if (distro === 'Offline-Distro') throw new Error('WSL distro stopped')
+      return { sessions: distro === 'Ubuntu-24.04' ? [wslSession] : [localSession] }
+    },
+    readEvents: async (id) => ({
+      events: [
+        { type: 'input', ts: at(0), turn: 1, text: distro ? `WSL prompt ${id}` : `Local prompt ${id}` },
+        { type: 'turn_end', ts: at(5), outcome: 'done' },
+      ],
+      nextSeq: 2,
+    }),
+  })
+  const list = await createSessionService(() => [source(), source('Ubuntu-24.04'), source('Offline-Distro')]).list()
+  assert.deepEqual(
+    list.map(({ id, env, turns }) => [id, env, turns[0].brief]),
+    [
+      ['c-1', undefined, 'Local prompt c-1'],
+      ['c-1', 'wsl:Ubuntu-24.04', 'WSL prompt c-1'],
+    ],
+  )
+})
+
+test('concurrent polls deduplicate readEvents and do not clobber newer finished turns with stale running reads', async () => {
+  let releaseFirst!: () => void
+  const firstPending = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  let calls = 0
+  let current = session('a', { status: 'running', updatedAt: at(10), lastTurn: { n: 1, startedAt: at(0), tools: 1 } })
+  const runner: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => ({ sessions: [current] }),
+    readEvents: async (_id, since) => {
+      calls += 1
+      if (calls === 1) {
+        await firstPending
+        return { events: [{ type: 'input', ts: at(0), turn: 1, text: 'Audit' }], nextSeq: 1 }
+      }
+      return since === 0
+        ? {
+            events: [
+              { type: 'input', ts: at(0), turn: 1, text: 'Audit' },
+              { type: 'turn_end', ts: at(20), outcome: 'done' },
+            ],
+            nextSeq: 2,
+          }
+        : { events: [], nextSeq: since }
+    },
+  }
+  const service = createSessionService(() => [runner])
+  const p1 = service.list()
+  const p2 = service.list()
+  releaseFirst()
+  await Promise.all([p1, p2])
+  // Concurrent identical polls shared a single readEvents call.
+  assert.equal(calls, 1)
+
+  // Transition to finished updates the cache cleanly.
+  current = session('a', {
+    status: 'idle',
+    updatedAt: at(20),
+    lastTurn: { n: 1, startedAt: at(0), endedAt: at(20), outcome: 'done', tools: 1 },
+  })
+  const [done] = await service.list()
+  assert.equal(done.turns[0].outcome, 'done')
+  assert.equal(calls, 2)
+})
+
+test('server-side hostTitle join matches only exact ownerKeys and canStop reflects source.stop capability', async () => {
+  const observedKeys: string[][] = []
+  const stoppableSource: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => ({
+      sessions: [
+        session('owned-1', {
+          ownerKey: '0123456789abcdef',
+          lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
+        }),
+        session('owned-miss', {
+          ownerKey: 'fedcba9876543210',
+          lastTurn: { n: 1, startedAt: at(1), outcome: 'done', tools: 0 },
+        }),
+        session('unowned-1', { lastTurn: { n: 1, startedAt: at(2), outcome: 'done', tools: 0 } }),
+      ],
+    }),
+    readEvents: async () => ({ events: [], nextSeq: 0 }),
+    stop: async () => ({}),
+  }
+  const readOnlySource: SessionSource = {
+    env: 'ext:readonly',
+    read: async () => ({}),
+    list: async () => ({
+      sessions: [
+        session('ext-1', {
+          ownerKey: '0123456789abcdef',
+          lastTurn: { n: 1, startedAt: at(3), outcome: 'done', tools: 0 },
+        }),
+      ],
+    }),
+    readEvents: async () => ({ events: [], nextSeq: 0 }),
+  }
+
+  const service = createSessionService(() => [stoppableSource, readOnlySource], {
+    getHostTitles: (ownerKeys) => {
+      observedKeys.push([...new Set(ownerKeys)].sort())
+      return {
+        '0123456789abcdef': 'Real Host Coordinator Title',
+        aaaaaaaaaaaaaaaa: 'Unrelated Machine Title Never Matched',
+      }
+    },
+  })
+
+  const list = await service.list()
+  assert.deepEqual(observedKeys, [['0123456789abcdef', 'fedcba9876543210']])
+
+  const byId = new Map(list.map((item) => [item.id, item]))
+  assert.equal(byId.get('owned-1')?.hostTitle, 'Real Host Coordinator Title')
+  assert.equal(byId.get('owned-1')?.canStop, true)
+
+  assert.equal(byId.get('owned-miss')?.hostTitle, undefined)
+  assert.equal(byId.get('owned-miss')?.canStop, true)
+
+  assert.equal(byId.get('unowned-1')?.hostTitle, undefined)
+  assert.equal(byId.get('unowned-1')?.canStop, true)
+
+  assert.equal(byId.get('ext-1')?.env, 'ext:readonly')
+  assert.equal(byId.get('ext-1')?.hostTitle, 'Real Host Coordinator Title')
+  assert.equal(byId.get('ext-1')?.canStop, false)
+
+  assert.equal(JSON.stringify(list).includes('Unrelated Machine Title Never Matched'), false)
+})
+
+test('turn_end and lastTurn context fill are projected when valid and stripped when malformed', async () => {
+  const { runner } = fakeRunner(
+    [
+      session('logged', {
+        lastTurn: { n: 2, startedAt: at(2), outcome: 'done', tools: 0 },
+      }),
+      session('fallback-valid', {
+        lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0, context: { used: 0, size: 200_000 } },
+      }),
+      session('fallback-bad', {
+        lastTurn: {
+          n: 1,
+          startedAt: at(0),
+          outcome: 'done',
+          tools: 0,
+          context: { used: -1, size: 200_000 },
+        },
+      }),
+    ],
+    {
+      logged: [
+        { type: 'input', text: 'Valid context' },
+        { type: 'turn_end', outcome: 'done', context: { used: 42_000, size: 512_000 } },
+        { type: 'input', text: 'Zero size context' },
+        { type: 'turn_end', outcome: 'done', context: { used: 10_000, size: 0 } },
+      ],
+    },
+  )
+
+  const [logged, fallbackValid, fallbackBad] = await createSessionService(() => [runner]).list()
+  assert.deepEqual(logged.turns[0].context, { used: 42_000, size: 512_000 })
+  assert.equal(logged.turns[1].context, undefined)
+  assert.deepEqual(fallbackValid.turns[0].context, { used: 0, size: 200_000 })
+  assert.equal(fallbackBad.turns[0].context, undefined)
+})
+
+test('malformed non-integer turn numbers are sanitized and never forward undeclared object payloads', async () => {
+  const malicious = { nativeId: 'UNDECLARED' } as unknown as number
+  const { runner } = fakeRunner(
+    [
+      session('bad-last-turn', {
+        lastTurn: { n: malicious, startedAt: at(0), outcome: 'done', tools: 0 },
+      }),
+    ],
+    {},
+  )
+
+  const [listed] = await createSessionService(() => [runner]).list()
+  assert.equal(Number.isInteger(listed.turns[0].n), true)
+  assert.equal(JSON.stringify(listed).includes('UNDECLARED'), false)
+
+  const detail = projectDetail({ reply: { turn: malicious, text: 'hello' } })
+  assert.equal(detail.reply, undefined)
+  assert.equal(JSON.stringify(detail).includes('UNDECLARED'), false)
+
+  const page = projectPage({
+    events: [{ type: 'input', ts: at(0), turn: malicious, text: 'hi' }],
+    nextSeq: 1,
+  })
+  assert.equal(page.events.length, 0)
+  assert.equal(JSON.stringify(page).includes('UNDECLARED'), false)
+})
+
+test('untrusted sources cannot infinite-loop event pages, inject invalid session IDs, or hit prototype keys for hostTitle', async () => {
+  let pageReads = 0
+  const hostileSource: SessionSource = {
+    env: 'ext:hostile',
+    read: async () => ({}),
+    list: async () => ({
+      sessions: [
+        session('../bad', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } }),
+        session('bad id!', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } }),
+        session('valid-1', {
+          ownerKey: 'toString',
+          lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
+        }),
+      ],
+    }),
+    readEvents: async (_id, since) => {
+      pageReads += 1
+      return {
+        events: [
+          since === 0
+            ? { type: 'input', ts: at(0), turn: 1, text: 'Endless stream' }
+            : { type: 'text', ts: at(1), text: `chunk-${since}` },
+        ],
+        nextSeq: since + 1,
+        more: true,
+      }
+    },
+  }
+
+  const list = await createSessionService(() => [hostileSource], {
+    getHostTitles: () => ({}),
+  }).list()
+
+  // Invalid session IDs are dropped, prototype property 'toString' is never inherited as hostTitle, and pagination is bounded.
+  assert.deepEqual(
+    list.map((item) => item.id),
+    ['valid-1'],
+  )
+  assert.equal(list[0].hostTitle, undefined)
+  assert.ok(pageReads <= 100, `expected bounded event page reads <= 100, got ${pageReads}`)
+})

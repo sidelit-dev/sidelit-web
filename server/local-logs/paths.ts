@@ -1,0 +1,244 @@
+// Cross-platform root and cache-path discovery for local agent stores (macOS, Windows, Linux, and opt-in WSL).
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import type { Agent, WslTarget } from '../../shared/contract.ts'
+
+const DISTRO_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
+
+export interface DiscoveredRoot {
+  dir: string
+  /** Set for non-local roots such as `wsl:Ubuntu-24.04`. */
+  env?: string
+}
+
+export interface AgentRoots {
+  claude: DiscoveredRoot[]
+  codex: DiscoveredRoot[]
+  agy: DiscoveredRoot[]
+}
+
+export interface DiscoverRootsOptions {
+  wslTargets?: WslTarget[]
+  platform?: NodeJS.Platform
+  homeDir?: string
+  env?: NodeJS.ProcessEnv
+  /** Current host username override used when disambiguating multiple WSL /home entries in tests. */
+  username?: string
+  /** Custom UNC-like parent roots for WSL discovery in tests (each expected to contain `<distro>/home/<user>`). */
+  wslUncBases?: string[]
+}
+
+export function isValidWslDistroName(name: string): boolean {
+  return DISTRO_NAME.test(name)
+}
+
+/** Fixed private cache location owned by the local-logs scanner (env-overrideable for tests). */
+export function resolveCachePath(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.SIDELIT_WEB_LOCAL_LOGS_CACHE?.trim()
+  if (override) return path.resolve(override)
+  const webHome = env.SIDELIT_WEB_HOME?.trim() || path.join(os.homedir(), '.sidelit-web')
+  return path.resolve(webHome, 'cache', 'local-logs-v2.json')
+}
+
+function realDir(candidate: string): string | null {
+  try {
+    const resolved = fs.realpathSync(candidate)
+    return fs.statSync(resolved).isDirectory() ? resolved : null
+  } catch {
+    return null
+  }
+}
+
+function addExistingDirs(target: DiscoveredRoot[], seen: Set<string>, candidates: string[], env?: string): void {
+  for (const candidate of candidates) {
+    if (!candidate) continue
+    const dir = realDir(candidate)
+    if (!dir) continue
+    const key = `${env ?? ''}\0${dir}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    target.push(env ? { dir, env } : { dir })
+  }
+}
+
+function trimmed(value: string | undefined): string {
+  return value?.trim() ?? ''
+}
+
+function xdgConfigDir(homeDir: string, env: NodeJS.ProcessEnv): string {
+  return trimmed(env.XDG_CONFIG_HOME) || path.join(homeDir, '.config')
+}
+
+function currentUsername(override?: string): string {
+  if (override !== undefined) return override.trim()
+  try {
+    return os.userInfo().username.trim()
+  } catch {
+    return ''
+  }
+}
+
+function discoverHostRoots(
+  roots: AgentRoots,
+  seen: Record<Agent, Set<string>>,
+  platform: NodeJS.Platform,
+  homeDir: string,
+  env: NodeJS.ProcessEnv,
+): void {
+  const xdg = xdgConfigDir(homeDir, env)
+  const macAppSupport = platform === 'darwin' ? path.join(homeDir, 'Library', 'Application Support') : ''
+
+  // Explicit vendor env overrides replace default host locations instead of merging with them.
+  const claudeOverride = trimmed(env.CLAUDE_CONFIG_DIR)
+  const claudeCandidates = claudeOverride
+    ? [claudeOverride]
+    : [
+        path.join(homeDir, '.claude'),
+        path.join(xdg, 'claude'),
+        ...(macAppSupport ? [path.join(macAppSupport, 'Claude')] : []),
+      ]
+  addExistingDirs(roots.claude, seen.claude, claudeCandidates)
+
+  const codexOverride = trimmed(env.CODEX_HOME)
+  const codexCandidates = codexOverride ? [codexOverride] : [path.join(homeDir, '.codex'), path.join(xdg, 'codex')]
+  addExistingDirs(roots.codex, seen.codex, codexCandidates)
+
+  const agyOverride = trimmed(env.ANTIGRAVITY_DATA_DIR)
+  const agyCandidates = agyOverride
+    ? [agyOverride]
+    : [
+        path.join(homeDir, '.gemini', 'antigravity'),
+        path.join(homeDir, '.gemini', 'antigravity-cli'),
+        path.join(homeDir, '.gemini', 'antigravity-ide'),
+        path.join(homeDir, '.gemini', 'antigravity-acp'),
+        path.join(xdg, 'antigravity'),
+        ...(macAppSupport ? [path.join(macAppSupport, 'Antigravity'), path.join(macAppSupport, 'antigravity')] : []),
+        ...(platform === 'win32'
+          ? [
+              ...(trimmed(env.APPDATA) ? [path.join(trimmed(env.APPDATA), 'Antigravity')] : []),
+              ...(trimmed(env.LOCALAPPDATA) ? [path.join(trimmed(env.LOCALAPPDATA), 'Antigravity')] : []),
+            ]
+          : []),
+      ]
+  addExistingDirs(roots.agy, seen.agy, agyCandidates)
+}
+
+/** Resolves a single non-root, non-symlink user home under `<distro>/home`, never escaping `<distro>/home`. */
+function resolveWslUserHome(distroRoot: string, username: string): string | null {
+  const homeParent = path.join(distroRoot, 'home')
+  const resolvedHomeParent = realDir(homeParent)
+  if (!resolvedHomeParent) return null
+  const homePrefix = resolvedHomeParent.endsWith(path.sep) ? resolvedHomeParent : `${resolvedHomeParent}${path.sep}`
+  const normPrefix = process.platform === 'win32' ? homePrefix.toLowerCase() : homePrefix
+
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(homeParent, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  const users: Array<{ name: string; dir: string }> = []
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || entry.name === 'lost+found') continue
+    if (!entry.isDirectory()) continue
+    const dir = realDir(path.join(homeParent, entry.name))
+    if (!dir) continue
+    const normDir = process.platform === 'win32' ? dir.toLowerCase() : dir
+    if (!normDir.startsWith(normPrefix)) continue
+    users.push({ name: entry.name, dir })
+  }
+  if (users.length === 1) return users[0].dir
+  if (users.length > 1 && username) {
+    const match = users.find((u) => u.name.toLowerCase() === username.toLowerCase())
+    if (match) return match.dir
+  }
+  return null
+}
+
+function resolveWslDistroRoot(distro: string, uncBases?: string[]): string | null {
+  const roots = uncBases
+    ? uncBases.map((base) => path.join(base, distro))
+    : [`\\\\wsl.localhost\\${distro}`, `\\\\wsl$\\${distro}`]
+  for (const candidate of roots) {
+    if (realDir(path.join(candidate, 'home'))) return candidate
+  }
+  return null
+}
+
+function discoverWslRoots(
+  roots: AgentRoots,
+  seen: Record<Agent, Set<string>>,
+  wslTargets: WslTarget[],
+  username: string,
+  uncBases?: string[],
+): void {
+  const byDistro = new Map<string, { distro: string; agents: Set<Agent> }>()
+  for (const target of wslTargets) {
+    const distro = target.distro.trim()
+    if (!isValidWslDistroName(distro) || target.agents.length === 0) continue
+    const key = distro.toLowerCase()
+    const existing = byDistro.get(key)
+    if (existing) {
+      for (const agent of target.agents) existing.agents.add(agent)
+    } else {
+      byDistro.set(key, { distro, agents: new Set(target.agents) })
+    }
+  }
+
+  for (const { distro, agents } of byDistro.values()) {
+    const distroRoot = resolveWslDistroRoot(distro, uncBases)
+    if (!distroRoot) continue
+    const wslHome = resolveWslUserHome(distroRoot, username)
+    if (!wslHome) continue
+    const envTag = `wsl:${distro}`
+
+    if (agents.has('claude')) {
+      addExistingDirs(
+        roots.claude,
+        seen.claude,
+        [path.join(wslHome, '.claude'), path.join(wslHome, '.config', 'claude')],
+        envTag,
+      )
+    }
+    if (agents.has('codex')) {
+      addExistingDirs(
+        roots.codex,
+        seen.codex,
+        [path.join(wslHome, '.codex'), path.join(wslHome, '.config', 'codex')],
+        envTag,
+      )
+    }
+    if (agents.has('agy')) {
+      addExistingDirs(
+        roots.agy,
+        seen.agy,
+        [
+          path.join(wslHome, '.gemini', 'antigravity'),
+          path.join(wslHome, '.gemini', 'antigravity-cli'),
+          path.join(wslHome, '.gemini', 'antigravity-ide'),
+          path.join(wslHome, '.gemini', 'antigravity-acp'),
+          path.join(wslHome, '.config', 'antigravity'),
+        ],
+        envTag,
+      )
+    }
+  }
+}
+
+/** Discovers existing local log/title roots across host OS and per-agent-consented Windows WSL targets. */
+export function discoverRoots(options: DiscoverRootsOptions = {}): AgentRoots {
+  const platform = options.platform ?? process.platform
+  const homeDir = options.homeDir ?? os.homedir()
+  const env = options.env ?? process.env
+  const roots: AgentRoots = { claude: [], codex: [], agy: [] }
+  const seen: Record<Agent, Set<string>> = { claude: new Set(), codex: new Set(), agy: new Set() }
+
+  discoverHostRoots(roots, seen, platform, homeDir, env)
+
+  if (platform === 'win32' && options.wslTargets && options.wslTargets.length > 0) {
+    discoverWslRoots(roots, seen, options.wslTargets, currentUsername(options.username), options.wslUncBases)
+  }
+
+  return roots
+}

@@ -1,0 +1,637 @@
+@import "tailwindcss";
+
+@theme {
+  --font-mono: "Cascadia Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
+}
+
+/* Tokens and the rules behind them are documented in DESIGN.md. */
+:root {
+  color-scheme: light dark;
+  --gutter: 25px;
+  --canvas: light-dark(#f6f6f4, #0b0c0f);
+  --rail: light-dark(#efefec, #101217);
+  --surface: light-dark(#ffffff, #13151c);
+  --raised: light-dark(#ffffff, #181b24);
+  --panel: light-dark(#ffffff, #101217);
+  --bubble: light-dark(#f1f1ee, #1b1e26);
+  /* Washes are translucent, so they work on every surface above. */
+  --hover: light-dark(rgb(22 23 26 / 0.045), rgb(255 255 255 / 0.045));
+  --inset: light-dark(rgb(22 23 26 / 0.025), rgb(0 0 0 / 0.2));
+  --line: light-dark(rgb(22 23 26 / 0.1), rgb(255 255 255 / 0.065));
+  --line-strong: light-dark(rgb(22 23 26 / 0.2), rgb(255 255 255 / 0.13));
+  --select: light-dark(#55575d, rgb(255 255 255 / 0.24));
+  /* Every ink and state color reaches 4.5:1 on every surface above. */
+  --ink: light-dark(#1a1b1e, #eceef1);
+  --ink-2: light-dark(#46484d, #bcc0c8);
+  --ink-3: light-dark(#62646a, #9297a1);
+  --ink-4: light-dark(#696b71, #858a94);
+  --warn: light-dark(#8a5a1c, #d2a56d);
+  --warn-fill: light-dark(#f7efe2, #241d14);
+  --bad: light-dark(#a33a32, #e08f86);
+  --bad-fill: light-dark(#f8eae8, #281919);
+  --add: light-dark(#2f6148, #a5c6b3);
+  --remove: light-dark(#944a4a, #d3a5a5);
+  /* Vendor colors reach 3:1 on cards, enough for marks and tracks but not for text. */
+  --claude: #d97757;
+  --codex: #10a37f;
+  --agy: #4f8cff;
+  --lift: 0 1px 2px light-dark(rgb(22 23 26 / 0.035), transparent);
+  --float: 0 24px 80px light-dark(rgb(22 23 26 / 0.2), rgb(0 0 0 / 0.55));
+  --specular: linear-gradient(135deg, light-dark(transparent, rgb(255 255 255 / 0.12)), light-dark(transparent, rgb(255 255 255 / 0.01)) 38%);
+  --ease: cubic-bezier(0.2, 0.8, 0.3, 1);
+}
+
+[data-theme="light"] { color-scheme: light; }
+
+[data-theme="dark"] { color-scheme: dark; }
+
+[data-agent="claude"] { --hue: var(--claude); }
+
+[data-agent="codex"] { --hue: var(--codex); }
+
+[data-agent="agy"] { --hue: var(--agy); }
+
+[data-tone="warn"] {
+  --tone: var(--warn);
+  --tone-fill: var(--warn-fill);
+}
+
+[data-tone="bad"] {
+  --tone: var(--bad);
+  --tone-fill: var(--bad-fill);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: Inter, -apple-system, "Segoe UI Variable Text", "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+.nav-icon {
+  @apply inline-flex size-[28px] flex-none cursor-pointer items-center justify-center rounded-[7px] text-[var(--ink-3)] transition-colors duration-[140ms] disabled:cursor-default disabled:opacity-35;
+}
+
+.nav-icon:hover:not(:disabled) {
+  @apply bg-[var(--hover)] text-[var(--ink)];
+}
+
+.nav-selected {
+  background: var(--raised);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line), var(--lift);
+}
+
+.quiet-scroll {
+  --thumb: transparent;
+  scrollbar-width: thin;
+  scrollbar-color: var(--thumb) transparent;
+  transition: scrollbar-color 180ms;
+}
+
+.quiet-scroll:is(:hover, :focus-within) { --thumb: color-mix(in oklab, var(--ink-3) 45%, transparent); }
+
+@supports selector(::-webkit-scrollbar) {
+  .quiet-scroll {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+
+  .quiet-scroll::-webkit-scrollbar {
+    @apply size-[6px];
+  }
+
+  .quiet-scroll::-webkit-scrollbar-thumb {
+    @apply rounded-full border border-transparent bg-[var(--thumb)] bg-clip-padding;
+  }
+}
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--ink-2);
+    outline-offset: 2px;
+  }
+
+  ::selection { background: color-mix(in oklab, var(--ink) 22%, transparent); }
+
+  input { caret-color: var(--ink); }
+}
+
+/* Shared controls and surfaces; utilities may still override them. */
+@layer components {
+  .btn {
+    @apply inline-flex h-[30px] flex-none cursor-pointer items-center justify-center gap-[6px] rounded-[7px] border border-[var(--line-strong)] bg-[var(--surface)] px-[12px] text-[12px] font-medium whitespace-nowrap text-[var(--ink)] transition-colors;
+  }
+
+  .btn:hover:not(:disabled),
+  .btn:is([aria-pressed="true"], [aria-expanded="true"]) {
+    @apply bg-[var(--hover)];
+  }
+
+  .btn:disabled {
+    @apply cursor-default opacity-45;
+  }
+
+  .btn-primary,
+  .btn-primary:hover:not(:disabled) {
+    @apply border-[var(--ink)] bg-[var(--ink)] text-[var(--canvas)];
+  }
+
+  .btn-danger {
+    @apply text-[var(--bad)];
+  }
+
+  .btn-danger:hover:not(:disabled),
+  .btn-danger[aria-pressed="true"] {
+    @apply border-[color-mix(in_oklab,var(--bad)_50%,transparent)] bg-[var(--bad-fill)];
+  }
+
+  .btn-small {
+    @apply h-[24px] rounded-[6px] px-[9px] text-[11px];
+  }
+
+  .field {
+    @apply h-[32px] w-full min-w-0 rounded-[7px] border border-[var(--line-strong)] bg-[var(--canvas)] px-[10px] text-[12px] text-[var(--ink)] transition-colors placeholder:text-[var(--ink-3)] hover:border-[var(--ink-3)] focus:border-[var(--ink-2)] focus:outline-none;
+  }
+
+  /* A hairline and, in the dark, light that catches the top left edge. */
+  .card {
+    @apply relative min-w-0 rounded-[12px] bg-[var(--surface)] shadow-[inset_0_0_0_1px_var(--line),var(--lift)];
+  }
+
+  .card::before {
+    @apply pointer-events-none absolute inset-0 rounded-[inherit] p-px content-[''];
+    background: var(--specular);
+    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  }
+
+  .floating {
+    @apply rounded-[12px] border border-[var(--line-strong)] bg-[var(--surface)] text-[var(--ink)] shadow-[var(--float)];
+  }
+
+  .tag {
+    @apply inline-flex h-[18px] shrink-0 items-center rounded-[4px] border border-[var(--line-strong)] px-[5px] text-[11px] leading-none whitespace-nowrap text-[var(--ink-2)];
+  }
+
+  .tag-micro {
+    @apply h-[15px] px-[4px] text-[10px] tracking-[0.015em];
+  }
+
+  .note {
+    @apply rounded-[8px] bg-[var(--tone-fill,var(--hover))] px-[12px] py-[8px] text-[12px] wrap-anywhere text-[var(--tone,var(--ink-2))];
+  }
+
+  .raw-text {
+    @apply font-mono text-[12px] leading-[1.6] wrap-anywhere whitespace-pre-wrap;
+  }
+
+  .page-title {
+    @apply truncate text-[clamp(21px,2.1vw,30px)] leading-[1.25] font-semibold tracking-[-0.04em];
+  }
+
+  /*
+   * The stage: a session's summary, its filters, and one card per round. Every lane shares one column grid,
+   * so marks, tracks, and amounts align down the page. The stage folds by its own width, because both sidebars resize.
+   */
+  .stage {
+    container: stage / inline-size;
+  }
+
+  .stage-body {
+    --lane: 42px;
+    --id: 46px;
+    --who: 204px;
+    --pad: 17px;
+    @apply flex h-full min-h-0 flex-col;
+  }
+
+  .stage-head {
+    @apply flex min-h-[64px] shrink-0 items-center justify-between gap-x-6 gap-y-2 px-[calc(var(--gutter)+3px)] py-2.5;
+  }
+
+  .kpis {
+    @apply flex shrink-0 items-center gap-[20px] text-[12px] whitespace-nowrap text-[var(--ink-3)];
+  }
+
+  .kpis > * + * { @apply border-l border-[var(--line)] pl-[20px]; }
+
+  .kpi {
+    @apply block text-[20px] leading-[1.2] font-semibold tracking-[-0.03em] text-[var(--ink)];
+  }
+
+  .round {
+    @apply mb-[8px] cursor-pointer px-[var(--pad)] pb-[6px] transition-shadow duration-[140ms];
+  }
+
+  .round:hover { @apply shadow-[inset_0_0_0_1px_var(--line-strong),var(--lift)]; }
+
+  .round[data-selected] { @apply bg-[var(--raised)] shadow-[inset_0_0_0_1px_var(--select),var(--lift)]; }
+
+  .round-single { @apply py-[3px]; }
+
+  .round-head {
+    @apply flex h-[35px] items-center gap-[9px] pt-[5px] text-[12.5px] whitespace-nowrap;
+  }
+
+  .round-head > h2 { @apply min-w-0 truncate font-medium text-[var(--ink-2)]; }
+
+  .round-head[data-echo] > h2 { @apply font-normal text-[var(--ink-4)]; }
+
+  .round-no {
+    @apply font-mono text-[12.5px] tracking-[-0.024em] whitespace-nowrap text-[var(--ink-3)];
+  }
+
+  .round-head > .round-no { @apply -mr-[9px] min-w-[var(--id)] shrink-0 pr-[9px]; }
+
+  .lane {
+    @apply relative -mx-[7px] grid min-h-[var(--lane)] items-center rounded-[8px] px-[7px];
+    grid-template: "no mark who timing cost" auto / var(--id) 27px var(--who) minmax(0, 1fr) 70px;
+  }
+
+  .round-single > .lane { min-height: calc(var(--lane) + 6px); }
+
+  .lane[data-live] { min-height: 56px; }
+
+  .round:not(.round-single) > .lane[data-selected] { background: var(--hover); }
+
+  .lane:has(.row-button:focus-visible) { outline: 2px solid var(--ink-2); }
+
+  .row-button:focus-visible { outline: none; }
+
+  .lane-timing {
+    grid-area: timing;
+    @apply min-w-0;
+  }
+
+  .lane-facts {
+    @apply mt-[4px] flex items-center gap-[7px] overflow-hidden text-[12px] leading-[16px] whitespace-nowrap text-[var(--ink-3)];
+  }
+
+  .lane-cost {
+    grid-area: cost;
+    @apply grid justify-items-end gap-[6px] text-[13px] font-medium;
+  }
+
+  .round-single .lane-cost { @apply text-[14px] font-semibold; }
+
+  /* A 3px satin bar and a 3px endpoint: odd heights keep every edge on the pixel grid. */
+  .track {
+    --fill: color-mix(in oklab, var(--hue, var(--ink-3)) 80%, #85878c);
+    --tip: color-mix(in oklab, var(--hue, var(--ink-3)) 52%, light-dark(black, white));
+    @apply relative block h-[12px];
+  }
+
+  .track::before {
+    @apply absolute inset-x-0 top-[5px] h-px bg-[var(--line)] content-[''];
+  }
+
+  .trail,
+  .history {
+    @apply absolute top-[4px] h-[3px];
+  }
+
+  .trail {
+    left: min(var(--offset), 100% - 8px);
+    width: max(var(--length), 8px);
+  }
+
+  .sweep {
+    @apply absolute inset-y-0 right-[5px] left-0 overflow-hidden rounded-[2px];
+    background: linear-gradient(90deg, color-mix(in oklab, var(--fill) 42%, transparent), var(--fill) 75%);
+  }
+
+  .trail::after {
+    @apply absolute top-0 right-0 size-[3px] rounded-full bg-[var(--tip)] content-[''];
+  }
+
+  /* What the same session had already run before this turn. */
+  .history {
+    @apply left-0 rounded-l-[2px];
+    width: min(var(--offset), 100% - 8px);
+    background: color-mix(in oklab, var(--fill) 24%, transparent);
+  }
+
+  /* Ties a turn to the end of the previous one, leaving room for the readings between them. */
+  .lane[data-linked] .history::after {
+    @apply absolute top-[3px] right-0 h-[calc(var(--lane)-3px)] border-r border-dashed content-[''];
+    border-color: color-mix(in srgb, var(--fill) 60%, transparent);
+    mask: linear-gradient(#000 6px, transparent 7px 25px, #000 26px);
+  }
+
+  [data-ascending] .lane[data-linked] .history::after { transform: translateY(calc(-1 * var(--lane))); }
+
+  /* Motion belongs to running lanes alone: light along the bar, breath around its playhead. */
+  .lane[data-live] .track { --fill: var(--hue, var(--ink-3)); }
+
+  .lane[data-live] .trail::after { @apply -top-px -right-px size-[5px]; }
+
+  .lane[data-live] .sweep::after {
+    @apply absolute inset-y-0 left-0 w-2/5 content-[''];
+    background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--tip) 85%, transparent), transparent);
+    animation: sweep 2.8s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  }
+
+  .halo {
+    @apply absolute -top-[6px] -right-[6px] size-[15px] rounded-full;
+    background: radial-gradient(closest-side, color-mix(in srgb, var(--hue, var(--ink-3)) 55%, transparent), transparent);
+    animation: breathe 2.8s ease-in-out infinite;
+  }
+
+  @container stage (width >= 900px) {
+    .stage-body {
+      --gutter: 34px;
+      --lane: 48px;
+      --who: 230px;
+      --pad: 21px;
+    }
+  }
+
+  @container stage (width < 760px) {
+    .stage-body {
+      --gutter: 18px;
+      --id: 38px;
+      --who: 196px;
+      --pad: 14px;
+    }
+
+    .lane { grid-template-columns: var(--id) 26px var(--who) minmax(0, 1fr) 62px; }
+    .kpis { gap: 14px; }
+    .kpis > * + * { padding-left: 14px; }
+  }
+
+  @container stage (width < 680px) {
+    .stage-head { @apply flex-col items-stretch pt-[18px]; }
+    .stage-head > .kpis { @apply justify-between; }
+    .kpi { font-size: 20px; }
+  }
+
+  @container stage (width < 600px) {
+    .stage-body { --gutter: 12px; }
+
+    .lane {
+      @apply gap-y-[6px] py-[8px];
+      grid-template: "no mark who cost" auto ". timing timing timing" auto / var(--id) 26px minmax(0, 1fr) auto;
+    }
+
+    .lane[data-linked] .history::after { content: none; }
+  }
+
+  /* The conversation: one dialog element, docked beside the stage or raised over it, so its scroll survives the move. */
+  .chat {
+    @apply m-0 h-full max-h-none w-full max-w-none overflow-hidden bg-transparent p-0 text-[var(--ink)] backdrop:bg-transparent;
+  }
+
+  .chat-frame {
+    --chat-pad: 22px;
+    @apply flex h-full min-h-0 flex-col bg-[var(--panel)];
+    animation: dock 220ms var(--ease);
+  }
+
+  .chat[data-modal] {
+    @apply fixed inset-0 h-dvh w-screen place-items-center open:grid;
+  }
+
+  .chat[data-modal] > .chat-frame {
+    --chat-pad: clamp(18px, 6vw, 56px);
+    @apply relative h-[86vh] w-[min(820px,92vw)] overflow-hidden rounded-[14px] shadow-[0_0_0_1px_var(--line-strong),var(--float)];
+    animation: rise 220ms var(--ease);
+  }
+
+  .scrim {
+    @apply fixed inset-0 bg-[light-dark(rgb(15_16_20_/_0.32),rgb(0_0_0_/_0.58))] backdrop-blur-[3px];
+    animation: reveal 200ms;
+  }
+
+  .chat:not([data-modal]) > .scrim { display: none; }
+
+  .chat-scroll {
+    @apply relative min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain px-[var(--chat-pad)] pt-[14px] pb-[30px];
+    mask: linear-gradient(transparent, #000 14px calc(100% - 18px), transparent);
+  }
+
+  .bubble {
+    @apply ml-auto w-fit max-w-[88%] rounded-[14px_14px_4px_14px] bg-[var(--bubble)] px-[14px] py-[10px];
+  }
+
+  .reveal {
+    @apply mt-[5px] flex cursor-pointer items-center gap-[4px] text-[12px] text-[var(--ink-3)] transition-colors hover:text-[var(--ink)];
+  }
+
+  .disclosure > summary {
+    @apply flex w-fit max-w-full cursor-pointer list-none items-center gap-[7px] rounded-[5px] text-[13px] leading-[20px] text-[var(--ink-3)] transition-colors hover:text-[var(--ink)];
+  }
+
+  .code-block {
+    @apply mb-[12px] overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--inset)] font-mono text-[12px] leading-[1.75];
+  }
+
+  .code-block > header {
+    @apply flex items-center justify-between border-b border-[var(--line)] py-[3px] pr-[4px] pl-[12px] text-[11px] text-[var(--ink-3)];
+  }
+
+  .code-block > pre { @apply overflow-x-auto py-[8px]; }
+
+  .code-block code { @apply block w-fit min-w-full px-[12px]; }
+
+  .code-block :is(ins, del) {
+    @apply -mx-[12px] block px-[12px] no-underline;
+  }
+
+  .code-block ins {
+    color: var(--add);
+    background: color-mix(in srgb, var(--add) 8%, transparent);
+  }
+
+  .code-block del {
+    color: var(--remove);
+    background: color-mix(in srgb, var(--remove) 8%, transparent);
+  }
+
+  .skeleton {
+    @apply relative h-[9px] overflow-hidden rounded-full bg-[var(--hover)];
+  }
+
+  .skeleton::after {
+    @apply absolute inset-y-0 left-0 w-2/5 content-[''];
+    background: linear-gradient(90deg, transparent, var(--hover), transparent);
+    animation: sweep 1.8s ease-in-out infinite;
+  }
+
+  /* A 6px grip over the 1px line between two panes. */
+  .resize-handle {
+    @apply absolute inset-y-0 z-20 w-[6px] cursor-col-resize touch-none outline-none;
+  }
+
+  .resize-handle::after {
+    @apply absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-[var(--line)] transition-colors duration-[140ms] content-[''];
+  }
+
+  .resize-handle:is(:hover, :focus-visible, [data-dragging])::after { @apply w-[2px] bg-[var(--ink-3)]; }
+
+  /* Opens under the button that owns it, which is its implicit anchor. */
+  .statement {
+    @apply fixed inset-auto top-[60px] right-[var(--gutter)] m-0 max-h-[calc(100dvh-76px)] w-[360px] max-w-[calc(100vw-20px)] overflow-y-auto p-0;
+  }
+
+  @supports (position-area: bottom span-left) {
+    .statement {
+      position-area: bottom span-left;
+      @apply inset-auto mt-[6px];
+    }
+  }
+
+  .statement:popover-open { animation: drop 180ms var(--ease); }
+}
+
+body:has(.resize-handle[data-dragging]) {
+  cursor: col-resize;
+  user-select: none;
+}
+
+.led {
+  @apply inline-block size-[6px] shrink-0 rounded-full bg-[var(--tone,var(--ink))];
+  animation: breathe 2.8s ease-in-out infinite;
+}
+
+/* A silver highlight crossing the words of whatever is happening right now. */
+.shimmer {
+  color: transparent;
+  background: linear-gradient(100deg, var(--ink-3) 42%, var(--ink) 50%, var(--ink-3) 58%) 0 0 / 250% 100%;
+  background-clip: text;
+  animation: shimmer 2.6s linear infinite;
+}
+
+@keyframes breathe {
+  50% { opacity: 0.35; }
+}
+
+/* Crosses a parent 2.5 times as wide as the light itself. */
+@keyframes sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+
+@keyframes shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: 0 0; }
+}
+
+@keyframes reveal {
+  from { opacity: 0; }
+}
+
+@keyframes dock {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+}
+
+@keyframes drop {
+  from {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+
+/* Marks where a search hit or a link landed. */
+@keyframes arrive {
+  from { background: color-mix(in oklab, var(--ink) 16%, var(--surface)); }
+}
+
+.round[data-focused] { animation: arrive 1400ms var(--ease) 200ms backwards; }
+
+/* Heights glide between a cut and the full content, in browsers that can interpolate `auto`. */
+.collapsible,
+.disclosure {
+  interpolate-size: allow-keywords;
+}
+
+.collapsible { transition: max-height 260ms var(--ease); }
+
+.collapsible-clipped { mask-image: linear-gradient(#000 calc(100% - 26px), transparent); }
+
+.disclosure::details-content {
+  block-size: 0;
+  overflow-y: clip;
+  transition: block-size 240ms var(--ease), content-visibility 240ms allow-discrete;
+}
+
+.disclosure[open]::details-content { block-size: auto; }
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition-property: color, background-color, border-color, opacity !important;
+  }
+
+  /* On its own, because a browser that does not know it drops the whole rule. */
+  .disclosure::details-content { transition: none; }
+
+  .shimmer {
+    color: inherit;
+    background: none;
+  }
+}
+/* Prose, tables, and code adapt fluidly to the resized chat pane width. */
+.md-prose {
+  @apply text-[14px] leading-[1.62] wrap-anywhere text-[color-mix(in_srgb,var(--ink)_82%,var(--ink-2))];
+
+  > :first-child { margin-top: 0; }
+  > :last-child { margin-bottom: 0; }
+
+  :is(h1, h2, h3, h4, strong, th) {
+    @apply font-semibold text-[var(--ink)];
+  }
+
+  :is(h1, h2, h3, h4) {
+    @apply mt-[22px] mb-[8px] leading-[1.4];
+  }
+
+  h1 { font-size: 1.27em; }
+  h2 { font-size: 1.1em; }
+  :is(p, ul, ol, blockquote) { margin-bottom: 12px; }
+  :is(ul, ol) { padding-left: 20px; }
+  ul { list-style: disc; }
+  ol { list-style: decimal; }
+  li { margin-bottom: 4px; }
+
+  :not(pre) > code {
+    @apply rounded-[4px] bg-[light-dark(rgb(22_23_26_/_0.055),rgb(255_255_255_/_0.07))] px-[4.5px] py-[1.5px] font-mono text-[0.88em] text-[var(--ink)];
+  }
+
+  blockquote { @apply border-l border-[var(--line-strong)] pl-[14px] text-[var(--ink-2)]; }
+  hr { @apply my-[20px] border-[var(--line)]; }
+  a { @apply text-[var(--ink)] underline decoration-[var(--ink-3)] underline-offset-[3px] hover:decoration-current; }
+
+  .table-scroll {
+    @apply mb-[14px] max-w-full overflow-x-auto;
+  }
+
+  table {
+    @apply min-w-full text-[13px] leading-[1.55] wrap-normal;
+  }
+
+  tr { @apply border-b border-[var(--line)]; }
+  thead tr { border-bottom-color: var(--line-strong); }
+
+  :is(th, td) {
+    @apply min-w-[96px] max-w-[420px] py-[7px] pr-[16px] text-left align-baseline;
+  }
+}
