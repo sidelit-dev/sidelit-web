@@ -6,16 +6,33 @@ import { cacheHitPercent, costStatement, estimateCost, normalizeModelId, sumUsag
 test('standard USD prices per million fresh, cached and output tokens match each listed model', () => {
   const rates: Array<[string, number, number, number]> = [
     ['gpt-6.3-astra', 8, 0.4, 40],
+    ['gpt-6.2-astra', 8, 0.4, 40],
+    ['gpt-6.2-sol', 2, 0.1, 10],
+    ['gpt-6.1-sol', 2, 0.1, 10],
+    ['gpt-6.1-terra', 1, 0.05, 5],
+    ['gpt-6-luna', 0.1, 0.01, 0.5],
+    ['gpt-5.4', 2.5, 0.25, 15],
+    ['gpt-5.3-codex', 1.75, 0.175, 14],
+    ['gpt-5.2-codex', 1.75, 0.175, 14],
     ['gemini-4-carbon', 4, 0.2, 20],
     ['gemini-4-neon', 3, 0.15, 15],
     ['gemini-helium', 1.5, 0.075, 7.5],
     ['gemini-4-hydrogen', 1.5, 0.075, 7.5],
+    ['gemini-3.1-pro-preview', 2, 0.2, 12],
+    ['gemini-3.1-pro', 2, 0.2, 12],
+    ['gemini-2.5-pro', 1.25, 0.125, 10],
+    ['gemini-2.5-flash', 0.3, 0.03, 2.5],
     ['claude-opus-5-6', 4, 0.2, 20],
     ['claude-opus-5-5', 4, 0.2, 20],
     ['claude-sonnet-5-6', 2, 0.1, 10],
     ['claude-sonnet-5-5', 2, 0.1, 10],
     ['claude-fable-5-2', 8, 0.2, 40],
     ['claude-haiku-5-5', 0.1, 0.01, 0.5],
+    ['claude-opus-4-6', 5, 0.5, 25],
+    ['claude-opus-4-5', 5, 0.5, 25],
+    ['claude-sonnet-4-6', 3, 0.3, 15],
+    ['claude-sonnet-4-5', 3, 0.3, 15],
+    ['claude-haiku-4-5', 1, 0.1, 5],
   ]
   for (const [model, input, cached, output] of rates) {
     const usage = { inputTokens: 1_000_000, outputTokens: 0 }

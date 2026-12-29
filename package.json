@@ -1,7 +1,7 @@
 {
   "name": "sidelit-web",
-  "version": "0.1.0",
-  "description": "Lightweight, local-only dashboard for sidelit sessions.",
+  "version": "0.1.1",
+  "description": "Offline local usage dashboard and multi-agent workbench for Claude Code, Codex, and Antigravity.",
   "license": "MIT",
   "homepage": "https://github.com/sidelit-dev/sidelit-web#readme",
   "repository": {
@@ -14,10 +14,13 @@
   "keywords": [
     "sidelit",
     "ai-agents",
+    "multi-agent",
     "code-review",
     "codex",
     "claude-code",
     "antigravity",
+    "usage-tracker",
+    "developer-tools",
     "dashboard"
   ],
   "type": "module",
@@ -25,7 +28,7 @@
     "node": ">=24.3"
   },
   "bin": {
-    "sidelit-web": "./dist/bin/sidelit-web.js"
+    "sidelit-web": "dist/bin/sidelit-web.js"
   },
   "files": [
     "dist/",

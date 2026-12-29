@@ -236,7 +236,7 @@ const zhCN: Record<MessageKey, Message> = {
   'preferences.installHint': '可选：安装 sidelit 核心（{cmd}）以启用会话、额度与 Doctor 检查。',
   'preferences.localLogsUsage': '本地用量统计',
   'preferences.localLogsUsageHelp':
-    '离线只读扫描本机 Claude Code、Codex 与 Antigravity 日志用于用量页。同时关闭两项本地日志开关会清除缓存。',
+    '离线只读扫描本机 Claude Code、Codex 与 Antigravity 日志用于用量页。关闭后会清除缓存的用量数据。',
   'preferences.localLogsTitles': '主控标题同步',
   'preferences.localLogsTitlesHelp': '仅通过哈希 ownerKey 为已列出的会话匹配主控真实对话标题。',
   'preferences.localLogsLocked': '已通过 --no-local-logs 启动参数禁用',

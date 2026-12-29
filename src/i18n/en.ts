@@ -240,7 +240,7 @@ const en = {
   'preferences.installHint': 'Optional: install sidelit core ({cmd}) to enable Sessions, Quotas, and Doctor.',
   'preferences.localLogsUsage': 'Local usage analytics',
   'preferences.localLogsUsageHelp':
-    'Read local Claude Code, Codex, and Antigravity logs offline for the Usage page. Turning both local-log options off clears cached scan data.',
+    'Read local Claude Code, Codex, and Antigravity logs offline for the Usage page. Turning this off clears cached usage data.',
   'preferences.localLogsTitles': 'Host title sync',
   'preferences.localLogsTitlesHelp':
     'Match host conversation titles for listed sessions via hashed ownerKey digests only.',
