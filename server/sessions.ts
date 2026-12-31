@@ -1,15 +1,21 @@
-// Lists sessions together with a summary of every turn, reading each event log only when it has something new.
+// Lists sidelit and native sessions together, deduplicating by (env, selfKey) and reading event logs lazily.
 import crypto from 'node:crypto'
-import type {
-  ContextFill,
-  EventPage,
-  ListedSession,
-  Session,
-  SessionDetail,
-  SessionEvent,
-  TurnSummary,
-  Usage,
+import {
+  AGENTS,
+  type Agent,
+  type ContextFill,
+  type EventPage,
+  type LaunchHint,
+  type ListedSession,
+  type ParentLink,
+  type Session,
+  type SessionDetail,
+  type SessionEvent,
+  type SessionOrigin,
+  type TurnSummary,
+  type Usage,
 } from '../shared/contract.ts'
+import type { ListedNativeSession } from '../shared/local-logs.ts'
 import { buildTurns, type Turn } from '../shared/turns.ts'
 
 /** One enabled environment. Sources own their transport and may be read-only. */
@@ -22,11 +28,12 @@ export interface SessionSource {
 }
 
 export interface SessionServiceOptions {
-  /** Optional allowlisted host-title lookup keyed by exact `ownerKey`. */
-  getHostTitles?: (ownerKeys: string[]) => Record<string, string>
+  /** Optional native sessions from the local-logs SQLite catalog (empty when localLogs is disabled). */
+  getNativeSessions?: () => ListedNativeSession[]
 }
 
-const SESSION_LIMIT = 80
+const LIST_LIMIT = 500
+const EVENT_READ_LIMIT = 80
 const MAX_CACHED_LOGS = 500
 const READ_CONCURRENCY = 6
 const BRIEF_CHARS = 240
@@ -37,9 +44,14 @@ const MAX_EVENT_PAGES = 100
 const MAX_EVENTS = 20_000
 const SESSION_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 const VALID_STATUSES = new Set(['starting', 'running', 'idle'])
+const PARENT_VIAS = new Set<ParentLink['via']>(['sidelit', 'subagent', 'shell', 'reported'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function ownerDigest(raw: string): string {
+  return crypto.hash('sha256', `sidelit-owner-v1:${raw}`).slice(0, 16)
 }
 
 function boundString(value: unknown, maxChars = MAX_FIELD_CHARS): string | undefined {
@@ -99,6 +111,30 @@ function projectContext(raw: unknown): ContextFill | undefined {
     return undefined
   }
   return { used, size }
+}
+
+function projectParentLink(raw: unknown): ParentLink | undefined {
+  if (!isRecord(raw)) return undefined
+  const selfKey = boundString(raw.selfKey, 64)
+  const via = typeof raw.via === 'string' && PARENT_VIAS.has(raw.via as ParentLink['via']) ? raw.via : undefined
+  if (!selfKey || !via) return undefined
+  const turn = safeTurnNumber(raw.turn)
+  return { selfKey, via: via as ParentLink['via'], ...(turn !== undefined && { turn }) }
+}
+
+function projectLaunchHint(raw: unknown): LaunchHint | undefined {
+  if (!isRecord(raw)) return undefined
+  const selfKey = boundString(raw.selfKey, 64)
+  const at = boundString(raw.at, 64)
+  const command = typeof raw.command === 'string' ? AGENTS.find((agent) => agent === raw.command) : undefined
+  if (!selfKey || !at || !command) return undefined
+  const parentTitle = boundString(raw.parentTitle, 256)
+  return {
+    selfKey,
+    at,
+    command: command as Agent,
+    ...(parentTitle !== undefined && { parentTitle }),
+  }
 }
 
 /** Session reads may contain CLI metadata alongside the conversation. */
@@ -269,13 +305,7 @@ function turnsOf({ createdAt, lastTurn }: ListedSession, logged: TurnSummary[]):
   return [...logged.filter((turn) => turn.n < n), latest]
 }
 
-function projectSession(
-  session: ListedSession,
-  env: string,
-  logged: TurnSummary[],
-  canStop: boolean,
-  hostTitle?: string,
-): Session | null {
+function projectSession(session: ListedSession, env: string, logged: TurnSummary[], canStop: boolean): Session | null {
   if (!isRecord(session)) return null
   const id = boundString(session.id, 128)
   const agent = boundString(session.agent, 64)
@@ -284,7 +314,17 @@ function projectSession(
   const updatedAt = boundString(session.updatedAt, 64)
   if (!id || !SESSION_ID.test(id) || !agent || cwd === undefined || !createdAt || !updatedAt) return null
   const status = VALID_STATUSES.has(session.status) ? session.status : 'idle'
+  const rawNativeId = (session as Record<string, unknown>).nativeId
+  const selfKey =
+    boundString(session.selfKey, 64) ??
+    (typeof rawNativeId === 'string' && rawNativeId.length > 0 ? ownerDigest(rawNativeId) : undefined)
+  const origin: SessionOrigin = env.startsWith('ext:') ? (env as SessionOrigin) : 'sidelit'
   const title = boundString(session.title, 512)
+  const branch = boundString(session.branch, 256)
+  const parent = projectParentLink(session.parent)
+  const forkedFrom = boundString(session.forkedFrom, 64)
+  const hint = projectLaunchHint(session.hint)
+  const nativeEnded = typeof session.nativeEnded === 'boolean' ? session.nativeEnded : undefined
   const ownerKey = boundString(session.ownerKey, 64)
   const coordinator = boundString(session.coordinator, 64)
   const model = boundString(session.model, 256)
@@ -296,9 +336,16 @@ function projectSession(
     id,
     agent,
     cwd,
+    origin,
     status,
     createdAt,
     updatedAt,
+    ...(selfKey !== undefined && { selfKey }),
+    ...(branch !== undefined && { branch }),
+    ...(parent !== undefined && { parent }),
+    ...(forkedFrom !== undefined && { forkedFrom }),
+    ...(hint !== undefined && { hint }),
+    ...(nativeEnded !== undefined && { nativeEnded }),
     ...(title !== undefined && { title }),
     ...(ownerKey !== undefined && { ownerKey }),
     ...(coordinator !== undefined && { coordinator }),
@@ -307,9 +354,61 @@ function projectSession(
     ...(permission !== undefined && { permission }),
     ...(stalled !== undefined && { stalled }),
     ...(env !== 'local' && { env }),
-    ...(hostTitle ? { hostTitle } : {}),
     canStop,
     turns: turnsOf(session, logged),
+  }
+}
+
+function projectNativeSession(native: ListedNativeSession): Session | null {
+  if (!isRecord(native)) return null
+  const id = boundString(native.id, 128)
+  const selfKey = boundString(native.selfKey, 64)
+  const agent = boundString(native.agent, 64)
+  const cwd = boundString(native.cwd, 4096)
+  const createdAt = boundString(native.createdAt, 64)
+  const updatedAt = boundString(native.updatedAt, 64)
+  if (!id || !SESSION_ID.test(id) || !selfKey || !agent || cwd === undefined || !createdAt || !updatedAt) return null
+
+  const env = boundString(native.env, 128)
+  const status = native.status === 'running' ? 'running' : 'idle'
+  const branch = boundString(native.branch, 256)
+  const title = boundString(native.title, 512)
+  const model = boundString(native.model, 256)
+  const effort = boundString(native.effort, 64)
+  const parent = projectParentLink(native.parent)
+  const forkedFrom = boundString(native.forkedFrom, 64)
+  const hint = projectLaunchHint(native.hint)
+  const usage = projectUsage(native.usage)
+
+  const summaryTurn: TurnSummary = {
+    n: 1,
+    startedAt: createdAt,
+    ...(status === 'idle' && { endedAt: updatedAt, outcome: 'done' }),
+    tools: 0,
+    ...(usage && { usage }),
+    ...(model !== undefined && { model }),
+  }
+
+  return {
+    id,
+    agent,
+    cwd,
+    ...(env && env !== 'local' && { env }),
+    origin: 'native',
+    selfKey,
+    ...(branch !== undefined && { branch }),
+    ...(parent !== undefined && { parent }),
+    ...(forkedFrom !== undefined && { forkedFrom }),
+    ...(hint !== undefined && { hint }),
+    nativeEnded: native.nativeEnded === true,
+    status,
+    createdAt,
+    updatedAt,
+    ...(title !== undefined && { title }),
+    ...(model !== undefined && { model }),
+    ...(effort !== undefined && { effort }),
+    canStop: false,
+    turns: [summaryTurn],
   }
 }
 
@@ -372,19 +471,17 @@ export function createSessionService(getSources: () => SessionSource[], options:
   const listTarget = async (
     source: SessionSource,
   ): Promise<Array<{ session: ListedSession; env: string; canStop: boolean; logged: TurnSummary[] }>> => {
-    const result = await source.list(SESSION_LIMIT)
+    const result = await source.list(LIST_LIMIT)
     const listed = Array.isArray(result?.sessions)
       ? result.sessions
           .filter(
             (item): item is ListedSession => isRecord(item) && typeof item.id === 'string' && SESSION_ID.test(item.id),
           )
-          .slice(0, SESSION_LIMIT)
+          .slice(0, LIST_LIMIT)
       : []
-    // An unreadable log costs its session the details, and is tried again on the next poll.
-    await forEachConcurrently(
-      listed.filter((session) => isStale(session, source)),
-      (session) => readLog(session, source).catch(() => {}),
-    )
+    // Cap full event-log reads to the newest 80 uncached sessions while keeping all 500 for selfKey deduplication.
+    const staleForRead = listed.slice(0, EVENT_READ_LIMIT).filter((session) => isStale(session, source))
+    await forEachConcurrently(staleForRead, (session) => readLog(session, source).catch(() => {}))
     const canStop = typeof source.stop === 'function'
     return listed.map((session) => ({
       session,
@@ -402,23 +499,34 @@ export function createSessionService(getSources: () => SessionSource[], options:
           source.env === 'local' ? listTarget(source) : listTarget(source).catch(() => []),
         ),
       )
-      const items = batches.flat()
-      const ownerKeys = items
-        .map(({ session }) => session.ownerKey)
-        .filter((key): key is string => typeof key === 'string' && key.length > 0)
-      const hostTitles = ownerKeys.length > 0 && options.getHostTitles ? options.getHostTitles(ownerKeys) : {}
 
       const projected: Session[] = []
-      for (const { session, env, canStop, logged } of items) {
-        const matchedTitle =
-          typeof session.ownerKey === 'string' &&
-          Object.hasOwn(hostTitles, session.ownerKey) &&
-          typeof hostTitles[session.ownerKey] === 'string'
-            ? boundString(hostTitles[session.ownerKey], 256)
-            : undefined
-        const entry = projectSession(session, env, logged, canStop, matchedTitle)
-        if (entry) projected.push(entry)
+      const sidelitByEnvSelfKey = new Map<string, Session>()
+      for (const { session, env, canStop, logged } of batches.flat()) {
+        const entry = projectSession(session, env, logged, canStop)
+        if (!entry) continue
+        projected.push(entry)
+        if (entry.origin === 'sidelit' && entry.selfKey) {
+          const dedupKey = `${entry.env ?? ''}\0${entry.selfKey}`
+          if (!sidelitByEnvSelfKey.has(dedupKey)) sidelitByEnvSelfKey.set(dedupKey, entry)
+        }
       }
+
+      const nativeSessions = options.getNativeSessions?.() ?? []
+      for (const native of nativeSessions) {
+        const nativeEnv = native.env && native.env !== 'local' ? native.env : ''
+        const existing = sidelitByEnvSelfKey.get(`${nativeEnv}\0${native.selfKey}`)
+        if (existing) {
+          const branch = boundString(native.branch, 256)
+          const title = boundString(native.title, 512)
+          if (!existing.branch && branch) existing.branch = branch
+          if (!existing.title && title) existing.title = title
+          continue
+        }
+        const projectedNative = projectNativeSession(native)
+        if (projectedNative) projected.push(projectedNative)
+      }
+
       return projected
     },
   }

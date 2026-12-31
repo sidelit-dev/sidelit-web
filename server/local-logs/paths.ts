@@ -33,12 +33,22 @@ export function isValidWslDistroName(name: string): boolean {
   return DISTRO_NAME.test(name)
 }
 
-/** Fixed private cache location owned by the local-logs scanner (env-overrideable for tests). */
-export function resolveCachePath(env: NodeJS.ProcessEnv = process.env): string {
+/** Private cache directory (`~/.sidelit-web/cache` or derived from `SIDELIT_WEB_HOME`). */
+export function resolveCacheDir(env: NodeJS.ProcessEnv = process.env): string {
+  const webHome = env.SIDELIT_WEB_HOME?.trim() || path.join(os.homedir(), '.sidelit-web')
+  return path.resolve(webHome, 'cache')
+}
+
+/** Fixed private SQLite catalog path owned by the local-logs scanner (env-overrideable for tests). */
+export function resolveCatalogPath(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.SIDELIT_WEB_LOCAL_LOGS_CACHE?.trim()
   if (override) return path.resolve(override)
-  const webHome = env.SIDELIT_WEB_HOME?.trim() || path.join(os.homedir(), '.sidelit-web')
-  return path.resolve(webHome, 'cache', 'local-logs-v2.json')
+  return path.join(resolveCacheDir(env), 'catalog-v1.sqlite')
+}
+
+/** Legacy JSON cache path cleaned up alongside `catalog-v1.sqlite` on purge. */
+export function resolveLegacyCachePath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(resolveCacheDir(env), 'local-logs-v2.json')
 }
 
 function realDir(candidate: string): string | null {
@@ -48,6 +58,26 @@ function realDir(candidate: string): string | null {
   } catch {
     return null
   }
+}
+
+/** Verifies that `filePath` resolves inside one of the allowed discovered roots for `agent`. */
+export function isPathInsideRoots(filePath: string, roots: DiscoveredRoot[]): boolean {
+  let resolvedFile: string
+  try {
+    resolvedFile = fs.realpathSync(filePath)
+    if (!fs.statSync(resolvedFile).isFile()) return false
+  } catch {
+    return false
+  }
+  const normFile = process.platform === 'win32' ? resolvedFile.toLowerCase() : resolvedFile
+  for (const root of roots) {
+    const resolvedRoot = realDir(root.dir)
+    if (!resolvedRoot) continue
+    const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
+    const normPrefix = process.platform === 'win32' ? prefix.toLowerCase() : prefix
+    if (normFile.startsWith(normPrefix)) return true
+  }
+  return false
 }
 
 function addExistingDirs(target: DiscoveredRoot[], seen: Set<string>, candidates: string[], env?: string): void {

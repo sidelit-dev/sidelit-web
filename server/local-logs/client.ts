@@ -1,4 +1,4 @@
-// Parent-side spawner bridge for the isolated local-logs child process with single-flight coalescing and clean abort.
+// Parent-side spawner bridge for the isolated local-logs child process (zero node:sqlite import).
 import { type ChildProcess, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -9,8 +9,9 @@ import {
   type LocalLogsRequest,
   type LocalLogsResponse,
   type LocalLogsSnapshot,
+  type NativeTranscript,
 } from '../../shared/local-logs.ts'
-import { resolveCachePath } from './paths.ts'
+import { purgeLocalLogsCache } from './cache.ts'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const MAX_STDOUT_CHARS = 32 * 1024 * 1024
@@ -28,9 +29,6 @@ export interface ExecLocalLogsOptions {
 }
 
 export interface ScanCallInput {
-  includeUsage?: boolean
-  includeTitles?: boolean
-  ownerKeys?: string[]
   wslTargets?: WslTarget[]
   budgetMs?: number
 }
@@ -95,25 +93,23 @@ function errorResponse(error: string): LocalLogsResponse {
   return { version: LOCAL_LOGS_PROTOCOL_VERSION, ok: false, error }
 }
 
-function flightKeyOf(request: LocalLogsRequest): string {
-  const owners = [...(request.ownerKeys ?? [])].sort().join(',')
-  const wsl = (request.wslTargets ?? [])
+function wslKey(targets?: WslTarget[]): string {
+  return (targets ?? [])
     .map((t) => `${t.distro.toLowerCase()}:${[...t.agents].sort().join('+')}`)
     .sort()
     .join(',')
-  return `${request.includeUsage ? 1 : 0}|${request.includeTitles ? 1 : 0}|${owners}|${wsl}|${request.budgetMs ?? ''}`
 }
 
-/** Deletes the scanner's private cache file safely (refuses symlinks, ignores missing file). */
-export function clearLocalLogsCache(env?: NodeJS.ProcessEnv): void {
-  const file = resolveCachePath(env)
-  try {
-    const stat = fs.lstatSync(file)
-    if (stat.isSymbolicLink() || !stat.isFile()) return
-    fs.unlinkSync(file)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+function flightKeyOf(request: LocalLogsRequest): string {
+  if (request.op === 'transcript') {
+    return `transcript|${request.publicId}|${wslKey(request.wslTargets)}`
   }
+  return `scan|${wslKey(request.wslTargets)}|${request.budgetMs ?? ''}`
+}
+
+/** Deletes the scanner's private SQLite catalog and legacy cache files safely. */
+export function clearLocalLogsCache(env?: NodeJS.ProcessEnv): void {
+  purgeLocalLogsCache(env)
 }
 
 function runLocalLogsChild(
@@ -210,29 +206,21 @@ export function execLocalLogsRequest(
   return runLocalLogsChild(request, options)
 }
 
-/** Creates a local-logs bridge with single-flight coalescing, serialized cache writes, active abort, and cleanup. */
+/** Creates a local-logs bridge with serialized scan writes, non-blocking transcript reads, and active child abort. */
 export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
   const inFlight = new Map<string, Promise<LocalLogsResponse>>()
   const active = new Set<ActiveProcess>()
-  let queue: Promise<void> = Promise.resolve()
+  let scanQueue: Promise<void> = Promise.resolve()
   let abortGen = 0
 
-  const enqueue = (req: LocalLogsRequest, callOptions: ExecLocalLogsOptions): Promise<LocalLogsResponse> => {
+  const enqueueScan = (req: LocalLogsRequest, callOptions: ExecLocalLogsOptions): Promise<LocalLogsResponse> => {
     const gen = abortGen
     const run = async (): Promise<LocalLogsResponse> => {
       if (gen !== abortGen) return errorResponse('Local-logs scanner aborted.')
-      return runLocalLogsChild(
-        req,
-        {
-          timeoutMs: callOptions.timeoutMs ?? options.timeoutMs,
-          entryPath: callOptions.entryPath ?? options.entryPath,
-          env: callOptions.env,
-        },
-        active,
-      )
+      return runLocalLogsChild(req, callOptions, active)
     }
-    const result = queue.then(run, run)
-    queue = result.then(
+    const result = scanQueue.then(run, run)
+    scanQueue = result.then(
       () => {},
       () => {},
     )
@@ -243,7 +231,14 @@ export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
     const key = flightKeyOf(req)
     let pending = inFlight.get(key)
     if (!pending) {
-      pending = enqueue(req, callOptions).finally(() => {
+      const mergedOpts: ExecLocalLogsOptions = {
+        timeoutMs: callOptions.timeoutMs ?? options.timeoutMs,
+        entryPath: callOptions.entryPath ?? options.entryPath,
+        env: callOptions.env,
+      }
+      // Serialize write scans; run read-only transcript reads immediately against WAL SQLite.
+      const job = req.op === 'scan' ? enqueueScan(req, mergedOpts) : runLocalLogsChild(req, mergedOpts, active)
+      pending = job.finally(() => {
         if (inFlight.get(key) === pending) inFlight.delete(key)
       })
       inFlight.set(key, pending)
@@ -258,16 +253,32 @@ export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
       const response = await request(
         {
           version: LOCAL_LOGS_PROTOCOL_VERSION,
-          includeUsage: input.includeUsage ?? true,
-          includeTitles: input.includeTitles ?? true,
-          ...(input.ownerKeys ? { ownerKeys: input.ownerKeys } : {}),
+          op: 'scan',
           ...(input.wslTargets ? { wslTargets: input.wslTargets } : {}),
           ...(input.budgetMs !== undefined ? { budgetMs: input.budgetMs } : {}),
         },
         callOptions,
       )
-      if (response.ok) return response.data
-      throw new Error(response.error)
+      if (response.ok && response.op === 'scan') return response.data
+      throw new Error(response.ok ? `Unexpected response op "${response.op}".` : response.error)
+    },
+
+    async readTranscript(
+      publicId: string,
+      wslTargets?: WslTarget[],
+      callOptions: ExecLocalLogsOptions = {},
+    ): Promise<NativeTranscript> {
+      const response = await request(
+        {
+          version: LOCAL_LOGS_PROTOCOL_VERSION,
+          op: 'transcript',
+          publicId,
+          ...(wslTargets ? { wslTargets } : {}),
+        },
+        callOptions,
+      )
+      if (response.ok && response.op === 'transcript') return response.data
+      throw new Error(response.ok ? `Unexpected response op "${response.op}".` : response.error)
     },
 
     /** Cancels queued scans, kills every active child scanner process, and waits for all to exit. */
@@ -276,11 +287,11 @@ export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
       const running = [...active]
       for (const proc of running) proc.kill()
       await Promise.allSettled(running.map((proc) => proc.exited))
-      await queue
+      await scanQueue
     },
 
     clearCache(env?: NodeJS.ProcessEnv): void {
-      clearLocalLogsCache(env)
+      purgeLocalLogsCache(env)
     },
   }
 }

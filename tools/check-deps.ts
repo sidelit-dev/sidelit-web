@@ -16,6 +16,8 @@ const LAYERS: Record<string, string[]> = {
   'src/i18n/': [],
 }
 const LOCAL_LOGS_SHARED = new Set(['shared/local-logs.ts', 'shared/contract.ts'])
+const ALLOWED_RUNTIME_DEPS = new Set(['sidelit'])
+const isAllowedPackage = (spec: string): boolean => spec === 'sidelit' || spec.startsWith('sidelit/')
 const SPAWNERS: Record<string, string> = {
   'server/sidelit.ts': 'runs sidelit',
   'server/local-logs/client.ts': 'runs the isolated local-logs scanner',
@@ -81,17 +83,22 @@ for (const file of files) {
         fail(`server/local-logs/ may only import shared/local-logs.ts and shared/contract.ts (got "${spec}")`)
       if (layer === 'src/ui/' && (target === 'src/store/api' || target === 'src/store/api.ts'))
         fail('views act through the store, never the API client')
-    } else if (isBrowser && spec.startsWith('node:')) {
+    } else if (isBrowser && (spec.startsWith('node:') || isAllowedPackage(spec))) {
       fail(`runs in the browser and cannot import "${spec}"`)
-    } else if (!layer.startsWith('src/') && !spec.startsWith('node:')) {
-      fail(`ships without dependencies and cannot import "${spec}"`)
+    } else if (
+      !layer.startsWith('src/') &&
+      !spec.startsWith('node:') &&
+      !((layer === 'server/' || layer === 'bin/') && isAllowedPackage(spec))
+    ) {
+      fail(`ships without extra dependencies and cannot import "${spec}"`)
     }
   }
 }
 
 const { dependencies = {} } = JSON.parse(read('package.json')) as { dependencies?: Record<string, string> }
-if (Object.keys(dependencies).length > 0) {
-  errors.push(`package.json: runtime dependencies are forbidden (${Object.keys(dependencies).join(', ')})`)
+const forbiddenDeps = Object.keys(dependencies).filter((dep) => !ALLOWED_RUNTIME_DEPS.has(dep))
+if (forbiddenDeps.length > 0) {
+  errors.push(`package.json: extra runtime dependencies are forbidden (${forbiddenDeps.join(', ')})`)
 }
 
 const html = read('index.html')

@@ -11,6 +11,8 @@ import type {
   SavedSettings,
   Session,
   SessionDetail,
+  SkillStatusPayload,
+  SkillTargetId,
   UsageApiPayload,
   WebSettings,
 } from '@shared/contract.ts'
@@ -73,4 +75,11 @@ export const api = {
     request<Record<string, AgentModelsReport>>('/api/models/sync', 'POST', agent ? { agent } : {}),
   saveSettings: (settings: WebSettings) => request<SavedSettings>('/api/settings', 'PUT', settings),
   usage: (refresh = false) => request<UsageApiPayload>(refresh ? '/api/usage?refresh=1' : '/api/usage'),
+  skillStatus: () => request<SkillStatusPayload>('/api/skill'),
+  skillAction: (body: {
+    target: SkillTargetId
+    action: 'install' | 'update' | 'uninstall'
+    stamp: string
+    confirm: true
+  }) => request<SkillStatusPayload>('/api/skill', 'POST', body),
 }

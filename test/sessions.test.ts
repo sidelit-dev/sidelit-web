@@ -285,22 +285,21 @@ test('concurrent polls deduplicate readEvents and do not clobber newer finished 
   assert.equal(calls, 2)
 })
 
-test('server-side hostTitle join matches only exact ownerKeys and canStop reflects source.stop capability', async () => {
-  const observedKeys: string[][] = []
+test('selfKey deduplicates sidelit sessions against native sessions, backfills branch/title, and projects remaining native sessions', async () => {
+  const sharedSelfKey = '0123456789abcdef'
+  const nativeOnlyKey = 'fedcba9876543210'
   const stoppableSource: SessionSource = {
     env: 'local',
     read: async () => ({}),
     list: async () => ({
       sessions: [
-        session('owned-1', {
-          ownerKey: '0123456789abcdef',
-          lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
-        }),
-        session('owned-miss', {
-          ownerKey: 'fedcba9876543210',
-          lastTurn: { n: 1, startedAt: at(1), outcome: 'done', tools: 0 },
-        }),
-        session('unowned-1', { lastTurn: { n: 1, startedAt: at(2), outcome: 'done', tools: 0 } }),
+        {
+          ...session('sidelit-1', {
+            selfKey: sharedSelfKey,
+            lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
+          }),
+          nativeId: 'raw-vendor-secret-uuid-must-not-leak',
+        } as ListedSession,
       ],
     }),
     readEvents: async () => ({ events: [], nextSeq: 0 }),
@@ -310,44 +309,68 @@ test('server-side hostTitle join matches only exact ownerKeys and canStop reflec
     env: 'ext:readonly',
     read: async () => ({}),
     list: async () => ({
-      sessions: [
-        session('ext-1', {
-          ownerKey: '0123456789abcdef',
-          lastTurn: { n: 1, startedAt: at(3), outcome: 'done', tools: 0 },
-        }),
-      ],
+      sessions: [session('ext-1', { lastTurn: { n: 1, startedAt: at(3), outcome: 'done', tools: 0 } })],
     }),
     readEvents: async () => ({ events: [], nextSeq: 0 }),
   }
 
   const service = createSessionService(() => [stoppableSource, readOnlySource], {
-    getHostTitles: (ownerKeys) => {
-      observedKeys.push([...new Set(ownerKeys)].sort())
-      return {
-        '0123456789abcdef': 'Real Host Coordinator Title',
-        aaaaaaaaaaaaaaaa: 'Unrelated Machine Title Never Matched',
-      }
-    },
+    getNativeSessions: () => [
+      // Duplicate of sidelit-1 by (env, selfKey) -> must merge, not appear twice!
+      {
+        id: `nat-${sharedSelfKey}`,
+        selfKey: sharedSelfKey,
+        agent: 'codex',
+        cwd: '/repo',
+        branch: 'feat/dedup',
+        title: 'Merged Vendor Title',
+        status: 'idle',
+        createdAt: at(0),
+        updatedAt: at(10),
+        turnsCount: 1,
+        nativeEnded: true,
+      },
+      // Standalone native session -> projected as origin: 'native', canStop: false.
+      {
+        id: `nat-${nativeOnlyKey}`,
+        selfKey: nativeOnlyKey,
+        agent: 'claude',
+        cwd: '/repo/native',
+        branch: 'main',
+        title: 'Direct Native Thread',
+        model: 'claude-opus-5-6',
+        status: 'idle',
+        createdAt: at(2),
+        updatedAt: at(20),
+        turnsCount: 3,
+        usage: { inputTokens: 1000, outputTokens: 100 },
+        forkedFrom: sharedSelfKey,
+        nativeEnded: true,
+      },
+    ],
   })
 
   const list = await service.list()
-  assert.deepEqual(observedKeys, [['0123456789abcdef', 'fedcba9876543210']])
+  assert.equal(list.length, 3)
+  assert.equal(JSON.stringify(list).includes('raw-vendor-secret-uuid-must-not-leak'), false)
 
   const byId = new Map(list.map((item) => [item.id, item]))
-  assert.equal(byId.get('owned-1')?.hostTitle, 'Real Host Coordinator Title')
-  assert.equal(byId.get('owned-1')?.canStop, true)
+  assert.equal(byId.get('sidelit-1')?.canStop, true)
+  assert.equal(byId.get('sidelit-1')?.branch, 'feat/dedup')
+  assert.equal(byId.get('sidelit-1')?.title, 'Merged Vendor Title')
+  assert.equal(byId.has(`nat-${sharedSelfKey}`), false)
 
-  assert.equal(byId.get('owned-miss')?.hostTitle, undefined)
-  assert.equal(byId.get('owned-miss')?.canStop, true)
-
-  assert.equal(byId.get('unowned-1')?.hostTitle, undefined)
-  assert.equal(byId.get('unowned-1')?.canStop, true)
-
-  assert.equal(byId.get('ext-1')?.env, 'ext:readonly')
-  assert.equal(byId.get('ext-1')?.hostTitle, 'Real Host Coordinator Title')
   assert.equal(byId.get('ext-1')?.canStop, false)
 
-  assert.equal(JSON.stringify(list).includes('Unrelated Machine Title Never Matched'), false)
+  const native = byId.get(`nat-${nativeOnlyKey}`)
+  assert.ok(native)
+  assert.equal(native.origin, 'native')
+  assert.equal(native.canStop, false)
+  assert.equal(native.nativeEnded, true)
+  assert.equal(native.forkedFrom, sharedSelfKey)
+  assert.equal(native.branch, 'main')
+  assert.equal(native.turns.length, 1)
+  assert.equal(native.turns[0].usage?.inputTokens, 1000)
 })
 
 test('turn_end and lastTurn context fill are projected when valid and stripped when malformed', async () => {
@@ -413,7 +436,7 @@ test('malformed non-integer turn numbers are sanitized and never forward undecla
   assert.equal(JSON.stringify(page).includes('UNDECLARED'), false)
 })
 
-test('untrusted sources cannot infinite-loop event pages, inject invalid session IDs, or hit prototype keys for hostTitle', async () => {
+test('untrusted sources cannot infinite-loop event pages or inject invalid session IDs', async () => {
   let pageReads = 0
   const hostileSource: SessionSource = {
     env: 'ext:hostile',
@@ -422,10 +445,7 @@ test('untrusted sources cannot infinite-loop event pages, inject invalid session
       sessions: [
         session('../bad', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } }),
         session('bad id!', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } }),
-        session('valid-1', {
-          ownerKey: 'toString',
-          lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
-        }),
+        session('valid-1', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } }),
       ],
     }),
     readEvents: async (_id, since) => {
@@ -442,15 +462,11 @@ test('untrusted sources cannot infinite-loop event pages, inject invalid session
     },
   }
 
-  const list = await createSessionService(() => [hostileSource], {
-    getHostTitles: () => ({}),
-  }).list()
+  const list = await createSessionService(() => [hostileSource]).list()
 
-  // Invalid session IDs are dropped, prototype property 'toString' is never inherited as hostTitle, and pagination is bounded.
   assert.deepEqual(
     list.map((item) => item.id),
     ['valid-1'],
   )
-  assert.equal(list[0].hostTitle, undefined)
   assert.ok(pageReads <= 100, `expected bounded event page reads <= 100, got ${pageReads}`)
 })

@@ -1,5 +1,5 @@
 // Usage analytics page: timezone-aware daily spend & token breakdown across local agents or sidelit sessions.
-import { AGENTS, type Agent } from '@shared/contract.ts'
+import { AGENTS, type Agent, type Capabilities } from '@shared/contract.ts'
 import type { DailyAgentUsage, DailyUsageRow, ModelUsageSummary, UsageMeasurement } from '@shared/usage-rollup.ts'
 import { Check, ChevronDown, Globe, RefreshCw, Settings2 } from 'lucide-react'
 import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
@@ -10,8 +10,7 @@ import { AgentMark } from './icons'
 import { Button, Dot, Page, Segmented, Usd } from './kit'
 
 export interface UsageViewProps extends UsageStore {
-  hasSessions?: boolean
-  localLogsLocked?: boolean
+  localLogsState?: Capabilities['localLogs']
   onOpenSettings?: () => void
 }
 
@@ -801,8 +800,7 @@ function ModelTable({
 
 export function UsageView({
   localLogsEnabled,
-  hasSessions = true,
-  localLogsLocked = false,
+  localLogsState = localLogsEnabled ? 'on' : 'off',
   source,
   loading,
   scanning,
@@ -825,7 +823,7 @@ export function UsageView({
   const { totals, daily, byAgent, byModel, measurement } = rollup
   const busy = loading || scanning
   const initialScan = busy && !scannedAt
-  const standaloneDisabled = !localLogsEnabled && !hasSessions
+  const localLogsLocked = localLogsState === 'locked'
 
   const allUnpriced = totals.requests > 0 && totals.unpricedRequests === totals.requests
   const cacheHitPct =
@@ -879,9 +877,7 @@ export function UsageView({
       action={
         <div className="flex shrink-0 items-center gap-2">
           <span className="tag h-[24px] px-2 text-[11px]">
-            {standaloneDisabled
-              ? t('usage.localLogsOffBadge')
-              : t(source === 'local-logs' ? 'usage.sourceLocalLogs' : 'usage.sourceSidelit')}
+            {t(source === 'local-logs' ? 'usage.sourceLocalLogs' : 'usage.sourceSidelit')}
           </span>
           {scanning && (
             <span className="tag h-[24px] gap-1.5 px-2 text-[11px]">
@@ -897,148 +893,131 @@ export function UsageView({
         </div>
       }
     >
-      {standaloneDisabled ? (
-        <div className="grid max-w-[1080px] grid-cols-[minmax(0,1fr)] gap-4">
-          <section className="card grid gap-3 px-6 py-7">
-            <h2 className="text-[14px] font-semibold text-[var(--ink)]">{t('usage.disabledTitle')}</h2>
-            <p className="max-w-[60ch] text-[12.5px] leading-[1.6] text-[var(--ink-2)]">
-              {t(localLogsLocked ? 'usage.disabledLockedBody' : 'usage.disabledBody')}
-            </p>
-            {!localLogsLocked && onOpenSettings && (
-              <div className="pt-1">
-                <Button onClick={onOpenSettings}>
-                  <Settings2 size={13} aria-hidden="true" />
-                  {t('usage.openSettings')}
-                </Button>
-              </div>
+      <div className="grid max-w-[1080px] grid-cols-[minmax(0,1fr)] gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <Segmented
+              label={t('usage.timeframe')}
+              value={timeframeKey}
+              onChange={handleTimeframe}
+              options={{
+                '7': t('usage.range7d'),
+                '30': t('usage.range30d'),
+                '0': t('usage.rangeAll'),
+              }}
+            />
+            {scannedAt && (
+              <span className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-3)]">
+                <span>{t('usage.scannedAt', { time: formatClock(scannedAt) })}</span>
+                <Dot />
+                <span className="font-mono text-[11px]">{effectiveTimeZone}</span>
+              </span>
             )}
-          </section>
-        </div>
-      ) : (
-        <div className="grid max-w-[1080px] grid-cols-[minmax(0,1fr)] gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <Segmented
-                label={t('usage.timeframe')}
-                value={timeframeKey}
-                onChange={handleTimeframe}
-                options={{
-                  '7': t('usage.range7d'),
-                  '30': t('usage.range30d'),
-                  '0': t('usage.rangeAll'),
-                }}
-              />
-              {scannedAt && (
-                <span className="flex items-center gap-1.5 text-[11.5px] text-[var(--ink-3)]">
-                  <span>{t('usage.scannedAt', { time: formatClock(scannedAt) })}</span>
-                  <Dot />
-                  <span className="font-mono text-[11px]">{effectiveTimeZone}</span>
-                </span>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <TimeZonePicker
-                selection={timeZoneSelection}
-                localTimeZone={localTimeZone}
-                effectiveTimeZone={effectiveTimeZone}
-                onSelect={setTimeZoneSelection}
-              />
-              {localLogsEnabled && (
-                <Button disabled={busy} onClick={refresh} className="h-[36px] rounded-[10px] border-[var(--line)] px-3">
-                  <RefreshCw size={13} className={busy ? 'animate-spin' : ''} aria-hidden="true" />
-                  {t(busy ? 'usage.refreshing' : 'usage.refresh')}
-                </Button>
-              )}
-            </div>
           </div>
 
-          {!localLogsEnabled && (
-            <div className="card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-              <div className="min-w-0 flex-1">
-                <p className="text-[12.5px] font-medium text-[var(--ink)]">{t('usage.optInTitle')}</p>
-                <p className="mt-0.5 text-[12px] text-[var(--ink-2)]">{t('usage.optInBody')}</p>
-              </div>
-              {onOpenSettings && (
-                <Button onClick={onOpenSettings}>
-                  <Settings2 size={13} aria-hidden="true" />
-                  {t('usage.openSettings')}
-                </Button>
-              )}
-            </div>
-          )}
-
-          {error && (
-            <p className="note" data-tone="bad" role="alert">
-              {error}
-            </p>
-          )}
-          {progressNotice && (
-            <div className="note flex items-center gap-2" role="status">
-              {scanning && <i className="led" />}
-              <span>{progressNotice}</span>
-            </div>
-          )}
-          {warningNotes.length > 0 && (
-            <div className="note" data-tone="warn" role="status">
-              {warningNotes.join(' · ')}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 gap-[10px] sm:grid-cols-2 lg:grid-cols-4">
-            <KpiCard
-              label={t('usage.kpiValue')}
-              value={
-                initialScan ? (
-                  <span className="text-[var(--ink-4)]">—</span>
-                ) : allUnpriced ? (
-                  <span className="text-[18px] text-[var(--warn)]">{t('usage.unpriced')}</span>
-                ) : (
-                  <Usd value={totals.usd} />
-                )
-              }
-              sub={initialScan ? t('usage.chartLoading') : valueSub}
-              warn={!initialScan && totals.unpricedRequests > 0}
+          <div className="flex flex-wrap items-center gap-2">
+            <TimeZonePicker
+              selection={timeZoneSelection}
+              localTimeZone={localTimeZone}
+              effectiveTimeZone={effectiveTimeZone}
+              onSelect={setTimeZoneSelection}
             />
-            <KpiCard
-              label={t('usage.kpiTokens')}
-              value={initialScan ? <span className="text-[var(--ink-4)]">—</span> : compactNumber(totals.totalTokens)}
-              sub={initialScan ? '—' : tokensSub}
-            />
-            <KpiCard
-              label={t('usage.kpiCacheSavings')}
-              value={
-                initialScan ? <span className="text-[var(--ink-4)]">—</span> : <Usd value={totals.cacheSavingsUsd} />
-              }
-              sub={initialScan ? '—' : cacheSub}
-            />
-            <KpiCard
-              label={activityLabel}
-              value={initialScan ? <span className="text-[var(--ink-4)]">—</span> : totals.requests.toLocaleString()}
-              sub={initialScan ? '—' : activitySub}
-            />
+            {localLogsEnabled && (
+              <Button disabled={busy} onClick={refresh} className="h-[36px] rounded-[10px] border-[var(--line)] px-3">
+                <RefreshCw size={13} className={busy ? 'animate-spin' : ''} aria-hidden="true" />
+                {t(busy ? 'usage.refreshing' : 'usage.refresh')}
+              </Button>
+            )}
           </div>
-
-          <DailyStackedChart
-            daily={daily}
-            measurement={measurement}
-            metric={chartMetric}
-            onMetricChange={setChartMetric}
-            loading={busy}
-          />
-
-          <AgentTable
-            agents={byAgent}
-            totalUsd={totals.usd}
-            measurement={measurement}
-            loading={initialScan}
-            footnote={missingTokensFootnote}
-          />
-          <ModelTable models={byModel} measurement={measurement} loading={initialScan} />
-
-          <p className="px-1 text-[11px] leading-[1.55] text-pretty text-[var(--ink-3)]">{t('usage.disclaimer')}</p>
         </div>
-      )}
+
+        {!localLogsEnabled && (
+          <div className="card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+            <div className="min-w-0 flex-1">
+              <p className="text-[12.5px] font-medium text-[var(--ink)]">{t('usage.optInTitle')}</p>
+              <p className="mt-0.5 text-[12px] text-[var(--ink-2)]">
+                {t(localLogsLocked ? 'usage.lockedBanner' : 'usage.optInBody')}
+              </p>
+            </div>
+            {!localLogsLocked && onOpenSettings && (
+              <Button onClick={onOpenSettings}>
+                <Settings2 size={13} aria-hidden="true" />
+                {t('usage.openSettings')}
+              </Button>
+            )}
+          </div>
+        )}
+
+        {error && (
+          <p className="note" data-tone="bad" role="alert">
+            {error}
+          </p>
+        )}
+        {progressNotice && (
+          <div className="note flex items-center gap-2" role="status">
+            {scanning && <i className="led" />}
+            <span>{progressNotice}</span>
+          </div>
+        )}
+        {warningNotes.length > 0 && (
+          <div className="note" data-tone="warn" role="status">
+            {warningNotes.join(' · ')}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-[10px] sm:grid-cols-2 lg:grid-cols-4">
+          <KpiCard
+            label={t('usage.kpiValue')}
+            value={
+              initialScan ? (
+                <span className="text-[var(--ink-4)]">—</span>
+              ) : allUnpriced ? (
+                <span className="text-[18px] text-[var(--warn)]">{t('usage.unpriced')}</span>
+              ) : (
+                <Usd value={totals.usd} />
+              )
+            }
+            sub={initialScan ? t('usage.chartLoading') : valueSub}
+            warn={!initialScan && totals.unpricedRequests > 0}
+          />
+          <KpiCard
+            label={t('usage.kpiTokens')}
+            value={initialScan ? <span className="text-[var(--ink-4)]">—</span> : compactNumber(totals.totalTokens)}
+            sub={initialScan ? '—' : tokensSub}
+          />
+          <KpiCard
+            label={t('usage.kpiCacheSavings')}
+            value={
+              initialScan ? <span className="text-[var(--ink-4)]">—</span> : <Usd value={totals.cacheSavingsUsd} />
+            }
+            sub={initialScan ? '—' : cacheSub}
+          />
+          <KpiCard
+            label={activityLabel}
+            value={initialScan ? <span className="text-[var(--ink-4)]">—</span> : totals.requests.toLocaleString()}
+            sub={initialScan ? '—' : activitySub}
+          />
+        </div>
+
+        <DailyStackedChart
+          daily={daily}
+          measurement={measurement}
+          metric={chartMetric}
+          onMetricChange={setChartMetric}
+          loading={busy}
+        />
+
+        <AgentTable
+          agents={byAgent}
+          totalUsd={totals.usd}
+          measurement={measurement}
+          loading={initialScan}
+          footnote={missingTokensFootnote}
+        />
+        <ModelTable models={byModel} measurement={measurement} loading={initialScan} />
+
+        <p className="px-1 text-[11px] leading-[1.55] text-pretty text-[var(--ink-3)]">{t('usage.disclaimer')}</p>
+      </div>
     </Page>
   )
 }

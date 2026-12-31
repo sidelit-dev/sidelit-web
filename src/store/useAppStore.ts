@@ -1,9 +1,9 @@
-// Composes the app's state: startup, settings, and selection, handed to each page as ready-made props.
-import type { Bootstrap, Session, WebSettings } from '@shared/contract.ts'
+// Composes the app's state: startup, settings, skill management, filtering, and selection.
+import type { Agent, Bootstrap, Session, SkillStatusPayload, SkillTargetId, WebSettings } from '@shared/contract.ts'
 import { buildMainSessions, buildProjects } from '@shared/main-sessions.ts'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { setLocale, t } from '../i18n'
-import { api, initAuthToken } from './api'
+import { ApiError, api, initAuthToken } from './api'
 import { agentDisplayName, errorText } from './format'
 import { useEnvironments } from './useEnvironments'
 import { useNavigation } from './useNavigation'
@@ -13,6 +13,8 @@ import { useUsage } from './useUsage'
 
 const TOAST_MS = 2800
 
+export type AgentFilter = 'all' | Agent
+
 export interface ToastItem {
   id: number
   text: string
@@ -21,23 +23,18 @@ export interface ToastItem {
 const BEFORE_START: Bootstrap = {
   platform: '',
   capabilities: {
-    sessions: false,
-    stop: false,
-    environments: false,
+    localLogs: 'off',
     coreSettings: false,
-    localLogsUsage: false,
-    localLogsTitles: false,
+    externalSources: [],
   },
-  discovery: { selected: null, candidates: [], versionMismatch: false },
   settings: {
     theme: 'system',
     lang: 'auto',
-    sidelitPath: null,
     wslDistros: [],
-    localLogsUsage: false,
-    localLogsTitles: false,
+    localLogs: false,
   },
   settingsPath: '',
+  engineVersion: '',
   settingsError: null,
   quotaCache: {},
   modelsCache: {},
@@ -48,9 +45,14 @@ export function useAppStore() {
   const [bootError, setBootError] = useState('')
   const [boot, setBoot] = useState(BEFORE_START)
   const [syncingModels, setSyncingModels] = useState(false)
+  const [skillStatus, setSkillStatus] = useState<SkillStatusPayload | null>(null)
+  const [skillLoading, setSkillLoading] = useState(false)
+  const [skillError, setSkillError] = useState<string | null>(null)
+  const [skillBusyTarget, setSkillBusyTarget] = useState<SkillTargetId | null>(null)
+  const [agentFilter, setAgentFilter] = useState<AgentFilter>('all')
   const [language, setLanguage] = useState('')
   const [toasts, setToasts] = useState<ToastItem[]>([])
-  const { platform, capabilities, discovery, settings, settingsPath, settingsError, quotaCache, modelsCache } = boot
+  const { platform, capabilities, settings, settingsPath, engineVersion, settingsError, quotaCache, modelsCache } = boot
 
   const lastToast = useRef(0)
   const notify = useCallback((text: string) => {
@@ -59,22 +61,17 @@ export function useAppStore() {
     setTimeout(() => setToasts((prev) => prev.filter((item) => item.id !== id)), TOAST_MS)
   }, [])
 
-  const { tab: requestedTab, explicitTab, selectedKey, switchTab, selectKey } = useNavigation()
-  const tab =
-    requestedTab === 'settings' || requestedTab === 'usage' || capabilities[requestedTab]
-      ? requestedTab
-      : !explicitTab && capabilities.localLogsUsage
-        ? 'usage'
-        : 'settings'
-  const { sessions, now, reload } = useSessions(capabilities.sessions, notify)
+  const ready = bootState === 'ready'
+  const { tab, selectedKey, switchTab, selectKey } = useNavigation()
+  const { sessions, now, reload } = useSessions(ready, notify)
   const { reads, logs, load } = useTranscripts()
   const usage = useUsage({
-    localLogsEnabled: capabilities.localLogsUsage,
+    localLogsEnabled: ready && capabilities.localLogs === 'on',
     sessions: sessions ?? [],
     wslDistros: settings.wslDistros,
   })
   const { lowestQuota, environments } = useEnvironments({
-    enabled: capabilities.environments,
+    active: ready && tab === 'environments',
     platform,
     wslDistros: settings.wslDistros,
     quotaCache,
@@ -98,6 +95,7 @@ export function useAppStore() {
         const data = await api.bootstrap()
         await applyAppearance(data.settings)
         setBoot(data)
+        if (data.skillStatus) setSkillStatus(data.skillStatus)
         setBootState('ready')
       } catch (err) {
         await applyAppearance(BEFORE_START.settings)
@@ -108,8 +106,63 @@ export function useAppStore() {
     void start()
   }, [applyAppearance])
 
+  const loadSkillStatus = useCallback(async () => {
+    setSkillLoading(true)
+    setSkillError(null)
+    try {
+      setSkillStatus(await api.skillStatus())
+    } catch (err) {
+      setSkillError(errorText(err))
+    } finally {
+      setSkillLoading(false)
+    }
+  }, [])
+
+  // Lazily check installed skill status only when Settings is open.
+  useEffect(() => {
+    if (ready && tab === 'settings') void loadSkillStatus()
+  }, [ready, tab, loadSkillStatus])
+
+  const runSkillAction = useCallback(
+    async (target: SkillTargetId, action: 'install' | 'update' | 'uninstall', stamp: string) => {
+      const targetName = t(target === 'claude' ? 'skill.claude' : 'skill.agents')
+      if (action === 'update' && !window.confirm(t('skill.confirmUpdate', { target: targetName }))) return
+      if (action === 'uninstall' && !window.confirm(t('skill.confirmUninstall', { target: targetName }))) return
+      setSkillBusyTarget(target)
+      try {
+        const updated = await api.skillAction({ target, action, stamp, confirm: true })
+        setSkillStatus(updated)
+        setSkillError(null)
+        const toastKey =
+          action === 'install'
+            ? 'skill.installedToast'
+            : action === 'update'
+              ? 'skill.updatedToast'
+              : 'skill.uninstalledToast'
+        notify(t(toastKey, { target: targetName }))
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409) {
+          notify(t('skill.conflict'))
+          void loadSkillStatus()
+        } else {
+          notify(t('skill.actionFailed', { error: errorText(err) }))
+        }
+      } finally {
+        setSkillBusyTarget(null)
+      }
+    },
+    [notify, loadSkillStatus],
+  )
+
   const mainSessions = useMemo(() => buildMainSessions(sessions ?? []), [sessions])
-  const projects = useMemo(() => buildProjects(mainSessions), [mainSessions])
+  const filteredMainSessions = useMemo(
+    () =>
+      agentFilter === 'all'
+        ? mainSessions
+        : mainSessions.filter((main) => main.agents.includes(agentFilter) || main.root?.agent === agentFilter),
+    [mainSessions, agentFilter],
+  )
+  const projects = useMemo(() => buildProjects(filteredMainSessions), [filteredMainSessions])
 
   // Without a selection, newer activity elsewhere must not swap the session someone is reading.
   const shownKey = useRef('')
@@ -119,12 +172,19 @@ export function useAppStore() {
       rounds.find((round) => round.key === selectedKey) ??
       rounds.find((round) => round.runs.some((run) => run.session.id === selectedKey))
     const active =
-      mainSessions.find((main) => main.key === selectedKey || (focused && main.rounds.includes(focused))) ??
+      mainSessions.find(
+        (main) =>
+          main.key === selectedKey ||
+          main.root?.id === selectedKey ||
+          (focused !== undefined && main.rounds.includes(focused)),
+      ) ??
+      filteredMainSessions.find((main) => main.key === shownKey.current) ??
       mainSessions.find((main) => main.key === shownKey.current) ??
-      mainSessions.find((main) => main.running) ??
+      filteredMainSessions.find((main) => main.running) ??
+      filteredMainSessions[0] ??
       mainSessions[0]
     return { activeSession: active ?? null, focusedKey: focused?.key ?? '' }
-  }, [mainSessions, selectedKey])
+  }, [mainSessions, filteredMainSessions, selectedKey])
   useEffect(() => {
     shownKey.current = activeSession?.key ?? ''
   }, [activeSession])
@@ -145,8 +205,9 @@ export function useAppStore() {
     setBoot((prev) => ({ ...prev, settings: next }))
     await applyAppearance(next)
     try {
-      const { discovery, capabilities } = await api.saveSettings(next)
-      setBoot((prev) => ({ ...prev, discovery, capabilities }))
+      const saved = await api.saveSettings(next)
+      setBoot((prev) => ({ ...prev, ...saved }))
+      if (change.localLogs !== undefined || change.wslDistros !== undefined) void reload()
     } catch (err) {
       notify(t('app.saveFailed', { error: errorText(err) }))
     }
@@ -156,8 +217,7 @@ export function useAppStore() {
     const saved = await api.saveSettings(next)
     setBoot((prev) => ({ ...prev, ...saved }))
     await applyAppearance(saved.settings)
-    // Enabling sessions triggers the initial load in useSessions.
-    if (saved.capabilities.sessions && capabilities.sessions) void reload()
+    void reload()
   }
 
   async function cleanSessions(days: number, dryRun: boolean) {
@@ -207,61 +267,70 @@ export function useAppStore() {
     [notify],
   )
 
-  const loaded = sessions !== null || !capabilities.sessions
+  const loaded = sessions !== null
   return {
     bootState,
     bootError,
     capabilities,
-    discovery,
     settingsPath,
+    engineVersion,
     settingsError,
     toasts,
     tab,
     switchTab,
     selectKey,
-    mainSessions,
+    mainSessions: filteredMainSessions,
     activeSession,
     sidebar: {
-      capabilities,
       tab,
       loaded,
       projects,
+      agentFilter,
       selectedSessionKey: activeSession?.key ?? '',
       theme: settings.theme,
       lang: settings.lang,
       lowestQuota,
+      onAgentFilter: setAgentFilter,
       onSelectKey: selectKey,
       onSwitchTab: switchTab,
       onSavePreference: savePreference,
     },
     collaboration: {
-      canCheck: capabilities.environments,
+      localLogs: capabilities.localLogs,
       loaded,
       session: activeSession,
+      allSessions: mainSessions,
       focusedKey,
       now,
       reads,
       logs,
       onLoad: load,
-      onStop: capabilities.stop ? stopSession : undefined,
+      onStop: stopSession,
       onCopy: copyText,
+      onSelectKey: selectKey,
       onSwitchTab: switchTab,
+      onEnableLocalLogs: capabilities.localLogs === 'off' ? () => void savePreference({ localLogs: true }) : undefined,
     },
     usage: {
       ...usage,
-      hasSessions: capabilities.sessions,
-      localLogsLocked: Boolean(capabilities.localLogsLocked),
+      localLogsState: capabilities.localLogs,
       onOpenSettings: () => switchTab('settings'),
     },
     environments: { ...environments, onCopy: copyText },
     preferences: {
-      discovery,
       capabilities,
       settings,
       settingsPath,
+      engineVersion,
       platform,
       modelsCache,
       syncingModels,
+      skillStatus,
+      skillLoading,
+      skillError,
+      skillBusyTarget,
+      onLoadSkill: loadSkillStatus,
+      onSkillAction: runSkillAction,
       onSyncModels: syncModels,
       onSave: saveSettings,
       onClean: cleanSessions,

@@ -1,4 +1,4 @@
-// Quota and Doctor checks for every agent in every environment, local or WSL.
+// Quota and Doctor checks for every agent in every environment, lazily probed only when Environments is open.
 import { AGENTS, type DoctorReport, type QuotaReport, type WslTarget } from '@shared/contract.ts'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api'
@@ -47,14 +47,15 @@ const isStale = (report?: QuotaReport) =>
   !report?.checkedAt || Date.now() - Date.parse(report.checkedAt) >= QUOTA_STALE_MS
 
 interface EnvironmentOptions {
-  enabled: boolean
+  /** True only while the Environments tab is open, avoiding eager startup CLI spawns. */
+  active: boolean
   platform: string
   wslDistros: WslTarget[]
   /** What the server remembers from before this page was opened. */
   quotaCache: Record<string, QuotaReport>
 }
 
-export function useEnvironments({ enabled, platform, wslDistros, quotaCache }: EnvironmentOptions) {
+export function useEnvironments({ active, platform, wslDistros, quotaCache }: EnvironmentOptions) {
   const { results, busy: loadingQuotas, run: runQuota } = useChecks(failedQuota)
   const { results: doctorResults, busy: doctorLoading, run: runDoctor } = useChecks(failedDoctor)
   const quotas = useMemo(() => ({ ...quotaCache, ...results }), [quotaCache, results])
@@ -67,8 +68,8 @@ export function useEnvironments({ enabled, platform, wslDistros, quotaCache }: E
   const known = useRef(quotas)
   known.current = quotas
   useEffect(() => {
-    if (enabled) targets.filter(({ key }) => isStale(known.current[key])).forEach(checkQuota)
-  }, [enabled, targets, checkQuota])
+    if (active) targets.filter(({ key }) => isStale(known.current[key])).forEach(checkQuota)
+  }, [active, targets, checkQuota])
 
   /** The window closest to running out, once it is low enough to mention. */
   const lowestQuota = useMemo(

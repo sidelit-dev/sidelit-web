@@ -1,5 +1,5 @@
-// Shared wire contract for the opt-in local-log usage and host-title scanner child process.
-import type { Agent, Usage, WslTarget } from './contract.ts'
+// Shared wire contract for the isolated local-logs catalog scanner and lazy single-file transcript reader.
+import type { Agent, LaunchHint, ParentLink, SessionDetail, SessionEvent, Usage, WslTarget } from './contract.ts'
 
 export const LOCAL_LOGS_PROTOCOL_VERSION = 1 as const
 /** Present only when a single request exceeds a tiered model prompt threshold (e.g., Haiku >100K). */
@@ -25,30 +25,67 @@ export interface AgentCoverage {
   earliestTs?: string
 }
 
+/** Lightweight native conversation metadata returned from SQLite catalog (zero raw vendor UUIDs or file paths). */
+export interface ListedNativeSession {
+  /** Safe public ID (`nat-<16-hex>`), valid as a URL/SESSION_ID parameter and resolved inside the child worker. */
+  id: string
+  /** 16-char deterministic ownerKey digest of this conversation's vendor ID. */
+  selfKey: string
+  agent: Agent
+  env?: string
+  cwd: string
+  branch?: string
+  /** Vendor-stored title only (never raw user prompts). */
+  title?: string
+  model?: string
+  effort?: string
+  status: 'running' | 'idle'
+  createdAt: string
+  updatedAt: string
+  turnsCount: number
+  usage?: Usage
+  parent?: ParentLink
+  forkedFrom?: string
+  hint?: LaunchHint
+  nativeEnded: boolean
+}
+
 export interface LocalLogsSnapshot {
   version: typeof LOCAL_LOGS_PROTOCOL_VERSION
   scannedAt: string
   /** True when soft scan time budget expired before older files finished; checkpoint saved for next pass. */
   partial: boolean
   buckets: UsageBucket[]
-  /** Strictly filtered to requested `ownerKeys` (never dumps unrelated machine titles). */
-  titles: Record<string, string>
+  /** Capped newest native conversations plus their parent/child closures. */
+  sessions: ListedNativeSession[]
   coverage: Partial<Record<Agent, AgentCoverage>>
   warnings?: string[]
 }
 
-export interface LocalLogsRequest {
-  version: typeof LOCAL_LOGS_PROTOCOL_VERSION
-  includeUsage: boolean
-  includeTitles: boolean
-  /** Allowlist of 16-char ownerKeys to match titles against. Empty/omitted returns {}. */
-  ownerKeys?: string[]
-  /** Exact per-distro AND per-agent consent from settings.wslDistros. */
-  wslTargets?: WslTarget[]
-  /** Soft scan budget in ms before checkpointing and returning partial:true (default 15_000). */
-  budgetMs?: number
+export interface NativeTranscript {
+  events: SessionEvent[]
+  detail: SessionDetail
 }
 
+export type LocalLogsRequest =
+  | {
+      version: typeof LOCAL_LOGS_PROTOCOL_VERSION
+      op: 'scan'
+      /** Exact per-distro AND per-agent consent from settings.wslDistros. */
+      wslTargets?: WslTarget[]
+      /** Soft scan budget in ms before checkpointing and returning partial:true (default 15_000). */
+      budgetMs?: number
+    }
+  | {
+      version: typeof LOCAL_LOGS_PROTOCOL_VERSION
+      op: 'transcript'
+      /** Public `nat-<16-hex>` ID resolved inside the child against catalog-v1.sqlite. */
+      publicId: string
+      /** Exact per-distro AND per-agent consent used to verify root containment before reading. */
+      wslTargets?: WslTarget[]
+    }
+
 export type LocalLogsResponse =
-  | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: true; data: LocalLogsSnapshot }
+  | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: true; op: 'scan'; data: LocalLogsSnapshot }
+  | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: true; op: 'transcript'; data: NativeTranscript }
   | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: false; error: string }

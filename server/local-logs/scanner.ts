@@ -1,32 +1,31 @@
-// Strictly read-only, offline local-log parser with unified checkpointed caching, fork dedup, and hashed titles.
+// Child-only offline local-log scanner writing usage buckets, native conversation metadata, and proven links to SQLite.
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import zlib from 'node:zlib'
 import type { Agent, Usage, WslTarget } from '../../shared/contract.ts'
 import {
   type AgentCoverage,
+  type ListedNativeSession,
   LOCAL_LOGS_PROTOCOL_VERSION,
   type LocalLogsSnapshot,
   type PriceTier,
   type UsageBucket,
 } from '../../shared/local-logs.ts'
 import {
-  CACHE_VERSION,
-  type CachedClaudeRecord,
-  type CachedCodexEvent,
-  type CacheEntry,
-  type FileFingerprint,
-  loadCache,
-  purgeCachedTitles,
-  purgeCachedUsage,
-  saveCache,
-} from './cache.ts'
-import { type AgentRoots, type DiscoveredRoot, discoverRoots, resolveCachePath } from './paths.ts'
-
-export { purgeCachedTitles, purgeCachedUsage }
+  CATALOG_PARSER_VERSION,
+  type FileRow,
+  openCatalogDb,
+  type StoredClaudeRecord,
+  type StoredCodexEvent,
+  type StoredConversation,
+  type StoredMetaTitle,
+  type StoredShellLink,
+} from './catalog-db.ts'
+import { type AgentRoots, type DiscoveredRoot, discoverRoots, resolveCatalogPath } from './paths.ts'
 
 const SLOT_MS = 900_000
 const DEFAULT_BUDGET_MS = 15_000
@@ -38,25 +37,31 @@ const MAX_TITLE_CHARS = 160
 const MAX_LOG_FILE_BYTES = 128 * 1024 * 1024
 const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024
 const MAX_SQLITE_COPY_BYTES = 256 * 1024 * 1024
-const OWNER_KEY_PATTERN = /^[0-9a-f]{16}$/
+const MAX_RETURNED_SESSIONS = 500
+const LIVE_WINDOW_MS = 5 * 60_000
+const SHELL_LINK_WINDOW_MS = 5_000
+const CANONICAL_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+const SHELL_CLI_PATTERN = /\b(codex|claude|agy)\b/i
 
 export interface ScanOptions {
-  includeUsage?: boolean
-  includeTitles?: boolean
-  ownerKeys?: string[]
   wslTargets?: WslTarget[]
   budgetMs?: number
   /** Explicit roots for isolated testing; omits real host discovery when provided. */
   roots?: Partial<AgentRoots>
-  /** Optional cache file override for direct unit tests; pass null to disable disk cache. */
-  cachePath?: string | null
+  /** Optional catalog DB path override for unit tests; pass null for in-memory SQLite. */
+  catalogPath?: string | null
 }
 
-interface UsageWorkItem {
+interface FileFingerprint {
+  mtimeMs: number
+  size: number
+}
+
+interface WorkItem {
   agent: Agent
   filePath: string
   fileKey: string
-  env?: string
+  env: string
   fp: FileFingerprint
 }
 
@@ -67,6 +72,11 @@ export function ownerKey(rawId: string): string {
 
 function hash24(input: string): string {
   return crypto.createHash('sha256').update(input).digest('hex').slice(0, 24)
+}
+
+/** Safe public session ID (`nat-<16-hex>`) matching SESSION_ID regex `[a-z0-9][a-z0-9_-]{0,63}`. */
+function publicIdOf(agent: Agent, env: string, selfKey: string): string {
+  return `nat-${crypto.createHash('sha256').update(`${agent}\0${env}\0${selfKey}`).digest('hex').slice(0, 16)}`
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -103,6 +113,32 @@ function sanitizeTitle(raw: string): string {
   return cleaned.replace(/\s+/g, ' ').trim().slice(0, MAX_TITLE_CHARS)
 }
 
+/** Decodes Antigravity `workspace_uris` (`["file:///d%3A/..."]` or string) into a clean OS path. */
+export function decodeWorkspaceUri(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw.trim()) return ''
+  let uri = raw.trim()
+  if (uri.startsWith('[')) {
+    try {
+      const arr: unknown = JSON.parse(uri)
+      if (Array.isArray(arr) && typeof arr[0] === 'string') uri = arr[0]
+      else return ''
+    } catch {
+      return ''
+    }
+  }
+  if (!uri.startsWith('file://')) return uri
+  try {
+    return fileURLToPath(uri)
+  } catch {
+    try {
+      const decoded = decodeURIComponent(uri.replace(/^file:\/\//i, ''))
+      return /^\/[a-zA-Z]:\//.test(decoded) ? decoded.slice(1) : decoded
+    } catch {
+      return ''
+    }
+  }
+}
+
 function statFile(file: string): FileFingerprint | null {
   try {
     const stat = fs.statSync(file)
@@ -120,8 +156,10 @@ function statSqliteDb(dbPath: string): FileFingerprint | null {
   return { mtimeMs: Math.max(base.mtimeMs, wal.mtimeMs), size: base.size + wal.size }
 }
 
-function sameFingerprint(a: FileFingerprint, b: FileFingerprint): boolean {
-  return a.mtimeMs === b.mtimeMs && a.size === b.size
+function sameFile(cached: FileRow | undefined, fp: FileFingerprint): boolean {
+  return Boolean(
+    cached && cached.parserVer === CATALOG_PARSER_VERSION && cached.mtimeMs === fp.mtimeMs && cached.size === fp.size,
+  )
 }
 
 function listFilesRecursive(rootDir: string, suffixes: readonly string[]): string[] {
@@ -138,11 +176,8 @@ function listFilesRecursive(rootDir: string, suffixes: readonly string[]): strin
     }
     for (const entry of entries) {
       const full = path.join(dir, entry.name)
-      if (entry.isDirectory()) {
-        stack.push(full)
-      } else if (entry.isFile() && suffixes.some((suffix) => entry.name.endsWith(suffix))) {
-        results.push(full)
-      }
+      if (entry.isDirectory()) stack.push(full)
+      else if (entry.isFile() && suffixes.some((suffix) => entry.name.endsWith(suffix))) results.push(full)
     }
   }
   return results
@@ -175,6 +210,30 @@ function readTextOrZst(filePath: string): string | null {
     return text.startsWith('\uFEFF') ? text.slice(1) : text
   } catch {
     return null
+  }
+}
+
+/** Extracts Shell Rule A candidates (CLI invocation + canonical UUID) without retaining raw shell text. */
+function collectShellLinks(
+  text: string,
+  parentSelfKey: string,
+  toolStartMs: number,
+  toolEndMs: number,
+  out: StoredShellLink[],
+  seen: Set<string>,
+): void {
+  const cliMatch = text.match(SHELL_CLI_PATTERN)
+  if (!cliMatch) return
+  const targetAgent = cliMatch[1].toLowerCase() as Agent
+  const uuids = text.match(CANONICAL_UUID)
+  if (!uuids) return
+  for (const uuid of uuids) {
+    const targetSelfKey = ownerKey(uuid.toLowerCase())
+    if (targetSelfKey === parentSelfKey) continue
+    const key = `${targetAgent}\0${targetSelfKey}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ parentSelfKey, targetAgent, targetSelfKey, toolStartMs, toolEndMs })
   }
 }
 
@@ -226,53 +285,56 @@ function mergeBucket(
   })
 }
 
-function pickBetterClaudeRecord(prev: CachedClaudeRecord, next: CachedClaudeRecord): CachedClaudeRecord {
+function pickBetterClaudeRecord(prev: StoredClaudeRecord, next: StoredClaudeRecord): StoredClaudeRecord {
   if (next.usage.outputTokens > prev.usage.outputTokens) return next
   if (next.usage.outputTokens < prev.usage.outputTokens) return prev
   return next.usage.inputTokens >= prev.usage.inputTokens ? next : prev
 }
 
-function filterAllowedTitles(source: Record<string, string>, allowedOwnerKeys: Set<string>): Record<string, string> {
-  const filtered: Record<string, string> = {}
-  for (const [key, title] of Object.entries(source)) {
-    if (allowedOwnerKeys.has(key)) filtered[key] = title
-  }
-  return filtered
-}
-
-function coversOwnerKeys(checked: string[] | undefined, required: Set<string>): boolean {
-  if (!Array.isArray(checked) || checked.length < required.size) return false
-  const have = new Set(checked)
-  for (const key of required) {
-    if (!have.has(key)) return false
-  }
-  return true
+function claudeSubagentParentUuid(filePath: string): string | null {
+  const parentDir = path.dirname(filePath)
+  if (path.basename(parentDir) !== 'subagents') return null
+  const grandparent = path.basename(path.dirname(parentDir))
+  return grandparent ? grandparent : null
 }
 
 function parseClaudeFile(
   filePath: string,
+  fileKey: string,
+  env: string,
   maxValidMs: number,
-  includeUsage: boolean,
-  allowedOwnerKeys: Set<string> | null,
-): { records: CachedClaudeRecord[]; titles: Record<string, string> } | null {
+): {
+  records: StoredClaudeRecord[]
+  conversation: StoredConversation | null
+  shellLinks: StoredShellLink[]
+  earliestMs: number | null
+} | null {
   const content = readTextOrZst(filePath)
   if (content === null) return null
 
-  const hasUsage = includeUsage && content.includes('"usage"')
-  const hasTitle = allowedOwnerKeys !== null && allowedOwnerKeys.size > 0 && content.includes('"custom-title"')
-  if (!hasUsage && !hasTitle) return { records: [], titles: {} }
+  const globalKeyed = new Map<string, StoredClaudeRecord>()
+  const fileKeyed = new Map<string, StoredClaudeRecord>()
+  const unkeyed: StoredClaudeRecord[] = []
+  const shellLinks: StoredShellLink[] = []
+  const seenShell = new Set<string>()
+  const pendingBash = new Map<string, { targetAgent: Agent; startMs: number }>()
 
-  const globalKeyed = new Map<string, CachedClaudeRecord>()
-  const fileKeyed = new Map<string, CachedClaudeRecord>()
-  const unkeyed: CachedClaudeRecord[] = []
-  const titles: Record<string, string> = {}
-  const fileSessionId = path.basename(path.dirname(filePath)) === 'subagents' ? '' : path.basename(filePath, '.jsonl')
+  const parentUuid = claudeSubagentParentUuid(filePath)
+  const fileStem = path.basename(filePath, '.jsonl')
+  let rawSessionId = parentUuid ? `${parentUuid}:${fileStem}` : fileStem
+  let cwd = ''
+  let branch: string | null = null
+  let vendorTitle: string | null = null
+  let agentNameTitle: string | null = null
+  let lastModel: string | null = null
+  let lastEffort: string | null = null
+  let createdAtMs: number | null = null
+  let updatedAtMs: number | null = null
+  let turnsCount = 0
+  let lastTurnOpen = false
 
   for (const line of content.split(/\r?\n/)) {
-    const lineHasUsage = hasUsage && line.includes('"usage"')
-    const lineHasTitle = hasTitle && line.includes('"custom-title"')
-    if (!lineHasUsage && !lineHasTitle) continue
-
+    if (!line.trim()) continue
     let obj: unknown
     try {
       obj = JSON.parse(line)
@@ -281,63 +343,165 @@ function parseClaudeFile(
     }
     if (!isRecord(obj)) continue
 
-    if (lineHasTitle && obj.type === 'custom-title' && typeof obj.customTitle === 'string') {
-      const title = sanitizeTitle(obj.customTitle)
-      const rawId = (typeof obj.sessionId === 'string' && obj.sessionId.trim()) || fileSessionId
-      if (title && rawId) {
-        const key = ownerKey(rawId)
-        if (allowedOwnerKeys?.has(key)) titles[key] = title
-      }
+    if (!parentUuid && typeof obj.sessionId === 'string' && obj.sessionId.trim()) {
+      rawSessionId = obj.sessionId.trim()
+    }
+    if (!cwd && typeof obj.cwd === 'string' && obj.cwd.trim()) cwd = obj.cwd.trim()
+    if (typeof obj.gitBranch === 'string' && obj.gitBranch.trim()) branch = obj.gitBranch.trim()
+    if (typeof obj.effort === 'string' && obj.effort.trim()) lastEffort = obj.effort.trim()
+
+    if (obj.type === 'custom-title' && typeof obj.customTitle === 'string') {
+      const cleaned = sanitizeTitle(obj.customTitle)
+      if (cleaned) vendorTitle = cleaned
+    } else if (typeof obj.agentName === 'string' && obj.agentName.trim() && !agentNameTitle) {
+      const cleaned = sanitizeTitle(obj.agentName)
+      if (cleaned) agentNameTitle = cleaned
     }
 
-    if (!lineHasUsage || !isRecord(obj.message)) continue
-    const msg = obj.message
-    if (!isRecord(msg.usage)) continue
-    const model = typeof msg.model === 'string' ? msg.model.trim() : ''
-    if (!model || model === '<synthetic>') continue
     const tsMs = parseTimestampMs(obj.timestamp, maxValidMs)
-    if (tsMs === null) continue
-
-    const u = msg.usage
-    const rawInput = nonNegInt(u.input_tokens)
-    const cacheRead = nonNegInt(u.cache_read_input_tokens)
-    const cacheCreation = isRecord(u.cache_creation) ? u.cache_creation : null
-    const cacheWrite5m = nonNegInt(cacheCreation?.ephemeral_5m_input_tokens)
-    const cacheWrite1hRaw = nonNegInt(cacheCreation?.ephemeral_1h_input_tokens)
-    const cacheWrite = nonNegInt(u.cache_creation_input_tokens) || cacheWrite5m + cacheWrite1hRaw
-    const cacheWrite1h = Math.min(cacheWrite, cacheWrite1hRaw)
-    const inputTokens = rawInput + cacheRead + cacheWrite
-    const outputTokens = nonNegInt(u.output_tokens)
-    if (inputTokens === 0 && outputTokens === 0) continue
-
-    const tier: PriceTier | undefined =
-      /haiku/i.test(model) && inputTokens > HAIKU_HIGH_TIER_TOKENS ? 'high' : undefined
-    const usage: Usage = {
-      inputTokens,
-      outputTokens,
-      cachedInputTokens: cacheRead,
-      ...(cacheWrite > 0 ? { cacheWriteInputTokens: cacheWrite } : {}),
-      ...(cacheWrite1h > 0 ? { cacheWrite1hInputTokens: cacheWrite1h } : {}),
+    if (tsMs !== null) {
+      if (createdAtMs === null || tsMs < createdAtMs) createdAtMs = tsMs
+      if (updatedAtMs === null || tsMs > updatedAtMs) updatedAtMs = tsMs
     }
-    const slot = Math.floor(tsMs / SLOT_MS)
-    const msgId = typeof msg.id === 'string' ? msg.id : ''
-    const reqId = typeof obj.requestId === 'string' ? obj.requestId : ''
 
-    if (msgId && reqId) {
-      const dedupHash = hash24(`claude:${msgId}\0${reqId}`)
-      const rec: CachedClaudeRecord = { dedupHash, slot, tsMs, model, ...(tier ? { tier } : {}), usage }
-      const existing = globalKeyed.get(dedupHash)
-      globalKeyed.set(dedupHash, existing ? pickBetterClaudeRecord(existing, rec) : rec)
-    } else if (msgId) {
-      const rec: CachedClaudeRecord = { slot, tsMs, model, ...(tier ? { tier } : {}), usage }
-      const existing = fileKeyed.get(msgId)
-      fileKeyed.set(msgId, existing ? pickBetterClaudeRecord(existing, rec) : rec)
-    } else {
-      unkeyed.push({ slot, tsMs, model, ...(tier ? { tier } : {}), usage })
+    if (obj.type === 'user' && isRecord(obj.message)) {
+      const c = obj.message.content
+      let hasUserText = false
+      let hasToolResult = false
+      if (typeof c === 'string' && c.trim()) {
+        hasUserText = true
+      } else if (Array.isArray(c)) {
+        for (const block of c) {
+          if (!isRecord(block)) continue
+          if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) hasUserText = true
+          if (block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+            hasToolResult = true
+            const pending = pendingBash.get(block.tool_use_id)
+            if (pending && tsMs !== null) {
+              const resText =
+                typeof block.content === 'string'
+                  ? block.content
+                  : Array.isArray(block.content)
+                    ? block.content.map((b) => (isRecord(b) && typeof b.text === 'string' ? b.text : '')).join(' ')
+                    : ''
+              if (resText) {
+                collectShellLinks(
+                  `${pending.targetAgent} ${resText}`,
+                  ownerKey(rawSessionId),
+                  pending.startMs,
+                  tsMs,
+                  shellLinks,
+                  seenShell,
+                )
+              }
+              pendingBash.delete(block.tool_use_id)
+            }
+          }
+        }
+      }
+      if (hasUserText && !hasToolResult) {
+        turnsCount += 1
+        lastTurnOpen = true
+      }
+      continue
+    }
+
+    if (obj.type === 'assistant' && isRecord(obj.message)) {
+      const msg = obj.message
+      const model = typeof msg.model === 'string' ? msg.model.trim() : ''
+      if (model && model !== '<synthetic>') lastModel = model
+
+      if (Array.isArray(msg.content) && tsMs !== null) {
+        const hasTools = msg.content.some((b) => isRecord(b) && b.type === 'tool_use')
+        if (!hasTools) lastTurnOpen = false
+        for (const block of msg.content) {
+          if (!isRecord(block) || block.type !== 'tool_use') continue
+          const cmd = isRecord(block.input) && typeof block.input.command === 'string' ? block.input.command : ''
+          if (!cmd) continue
+          const m = cmd.match(SHELL_CLI_PATTERN)
+          if (m) {
+            const targetAgent = m[1].toLowerCase() as Agent
+            if (typeof block.id === 'string') pendingBash.set(block.id, { targetAgent, startMs: tsMs })
+            collectShellLinks(cmd, ownerKey(rawSessionId), tsMs, tsMs, shellLinks, seenShell)
+          }
+        }
+      }
+
+      if (!isRecord(msg.usage) || !model || model === '<synthetic>' || tsMs === null) continue
+      const u = msg.usage
+      const rawInput = nonNegInt(u.input_tokens)
+      const cacheRead = nonNegInt(u.cache_read_input_tokens)
+      const cc = isRecord(u.cache_creation) ? u.cache_creation : null
+      const cw5m = nonNegInt(cc?.ephemeral_5m_input_tokens)
+      const cw1hRaw = nonNegInt(cc?.ephemeral_1h_input_tokens)
+      const cw = nonNegInt(u.cache_creation_input_tokens) || cw5m + cw1hRaw
+      const cw1h = Math.min(cw, cw1hRaw)
+      const inputTokens = rawInput + cacheRead + cw
+      const outputTokens = nonNegInt(u.output_tokens)
+      if (inputTokens === 0 && outputTokens === 0) continue
+
+      const tier: PriceTier | null = /haiku/i.test(model) && inputTokens > HAIKU_HIGH_TIER_TOKENS ? 'high' : null
+      const usage: Usage = {
+        inputTokens,
+        outputTokens,
+        cachedInputTokens: cacheRead,
+        ...(cw > 0 ? { cacheWriteInputTokens: cw } : {}),
+        ...(cw1h > 0 ? { cacheWrite1hInputTokens: cw1h } : {}),
+      }
+      const slot = Math.floor(tsMs / SLOT_MS)
+      const msgId = typeof msg.id === 'string' ? msg.id : ''
+      const reqId = typeof obj.requestId === 'string' ? obj.requestId : ''
+
+      if (msgId && reqId) {
+        const dedupHash = hash24(`claude:${msgId}\0${reqId}`)
+        const rec: StoredClaudeRecord = { dedupHash, slot, tsMs, model, tier, usage }
+        const existing = globalKeyed.get(dedupHash)
+        globalKeyed.set(dedupHash, existing ? pickBetterClaudeRecord(existing, rec) : rec)
+      } else if (msgId) {
+        const rec: StoredClaudeRecord = { dedupHash: null, slot, tsMs, model, tier, usage }
+        const existing = fileKeyed.get(msgId)
+        fileKeyed.set(msgId, existing ? pickBetterClaudeRecord(existing, rec) : rec)
+      } else {
+        unkeyed.push({ dedupHash: null, slot, tsMs, model, tier, usage })
+      }
     }
   }
 
-  return { records: [...globalKeyed.values(), ...fileKeyed.values(), ...unkeyed], titles }
+  const records = [...globalKeyed.values(), ...fileKeyed.values(), ...unkeyed]
+  const totalUsage: Usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }
+  let earliestMs: number | null = null
+  for (const r of records) {
+    addUsage(totalUsage, r.usage)
+    if (earliestMs === null || r.tsMs < earliestMs) earliestMs = r.tsMs
+  }
+
+  const selfKey = ownerKey(rawSessionId)
+  const conversation: StoredConversation | null =
+    createdAtMs !== null && updatedAtMs !== null && (turnsCount > 0 || records.length > 0)
+      ? {
+          publicId: publicIdOf('claude', env, selfKey),
+          fileKey,
+          selfKey,
+          agent: 'claude',
+          env,
+          filePath,
+          cwd,
+          branch,
+          vendorTitle: vendorTitle ?? agentNameTitle,
+          model: lastModel,
+          effort: lastEffort,
+          createdAtMs,
+          updatedAtMs,
+          lastTurnOpen,
+          turnsCount: Math.max(turnsCount, records.length > 0 ? 1 : 0),
+          usage: totalUsage,
+          parentSelfKey: parentUuid ? ownerKey(parentUuid) : null,
+          parentVia: parentUuid ? 'subagent' : null,
+          forkedFromSelfKey: null,
+        }
+      : null
+
+  return { records, conversation, shellLinks, earliestMs }
 }
 
 interface CodexCounters {
@@ -362,25 +526,56 @@ function sameCodexCounters(a: CodexCounters, b: CodexCounters): boolean {
   return a.input === b.input && a.cached === b.cached && a.cacheWrite === b.cacheWrite && a.output === b.output
 }
 
+function extractCodexParentId(payload: Record<string, unknown>): string {
+  if (typeof payload.parent_thread_id === 'string' && payload.parent_thread_id.trim()) {
+    return payload.parent_thread_id.trim()
+  }
+  if (isRecord(payload.source) && isRecord(payload.source.subagent)) {
+    const sub = payload.source.subagent
+    if (typeof sub.parent_thread_id === 'string' && sub.parent_thread_id.trim()) {
+      return sub.parent_thread_id.trim()
+    }
+  }
+  return ''
+}
+
 function parseCodexFile(
   filePath: string,
+  fileKey: string,
+  env: string,
   maxValidMs: number,
-): { sessionHash?: string; forkedFromHash?: string; events: CachedCodexEvent[] } | null {
+): {
+  sessionHash: string | null
+  forkedFromHash: string | null
+  events: StoredCodexEvent[]
+  conversation: StoredConversation | null
+  shellLinks: StoredShellLink[]
+  earliestMs: number | null
+} | null {
   const content = readTextOrZst(filePath)
   if (content === null) return null
-  if (!content.includes('"token_count"')) return { events: [] }
 
-  const events: CachedCodexEvent[] = []
+  const events: StoredCodexEvent[] = []
   const sigCounts = new Map<string, number>()
-  let sessionHash: string | undefined
-  let forkedFromHash: string | undefined
+  const shellLinks: StoredShellLink[] = []
+  const seenShell = new Set<string>()
+  const pendingShell = new Map<string, { targetAgent: Agent; startMs: number }>()
+
+  let rawSessionId = ''
+  let rawParentId = ''
+  let rawForkedFromId = ''
+  let cwd = ''
+  let branch: string | null = null
   let currentModel = ''
+  let effort: string | null = null
   let baseline: CodexCounters | null = null
+  let createdAtMs: number | null = null
+  let updatedAtMs: number | null = null
+  let turnsCount = 0
+  let lastTurnOpen = false
 
   for (const line of content.split(/\r?\n/)) {
-    if (!line.includes('"token_count"') && !line.includes('"turn_context"') && !line.includes('"session_meta"')) {
-      continue
-    }
+    if (!line.trim()) continue
     let obj: unknown
     try {
       obj = JSON.parse(line)
@@ -389,18 +584,26 @@ function parseCodexFile(
     }
     if (!isRecord(obj)) continue
     const payload = isRecord(obj.payload) ? obj.payload : null
+    const tsMs = parseTimestampMs(obj.timestamp, maxValidMs)
+    if (tsMs !== null) {
+      if (createdAtMs === null || tsMs < createdAtMs) createdAtMs = tsMs
+      if (updatedAtMs === null || tsMs > updatedAtMs) updatedAtMs = tsMs
+    }
 
     if (obj.type === 'session_meta' && payload) {
       const sid =
         (typeof payload.id === 'string' && payload.id.trim()) ||
         (typeof payload.session_id === 'string' && payload.session_id.trim()) ||
         ''
-      const forkId =
-        (typeof payload.forked_from_id === 'string' && payload.forked_from_id.trim()) ||
-        (typeof payload.parent_thread_id === 'string' && payload.parent_thread_id.trim()) ||
-        ''
-      if (sid && !sessionHash) sessionHash = hash24(`codex-session:${sid}`)
-      if (forkId && !forkedFromHash) forkedFromHash = hash24(`codex-session:${forkId}`)
+      if (sid && !rawSessionId) rawSessionId = sid
+      const parentId = extractCodexParentId(payload)
+      if (parentId && !rawParentId) rawParentId = parentId
+      const forkId = typeof payload.forked_from_id === 'string' ? payload.forked_from_id.trim() : ''
+      if (forkId && !rawForkedFromId) rawForkedFromId = forkId
+      if (!cwd && typeof payload.cwd === 'string' && payload.cwd.trim()) cwd = payload.cwd.trim()
+      if (!branch && isRecord(payload.git) && typeof payload.git.branch === 'string' && payload.git.branch.trim()) {
+        branch = payload.git.branch.trim()
+      }
       const model = typeof payload.model === 'string' ? payload.model.trim() : ''
       if (model && !currentModel) currentModel = model
       continue
@@ -414,6 +617,56 @@ function parseCodexFile(
             ? obj.model.trim()
             : ''
       if (model) currentModel = model
+      if (typeof payload?.effort === 'string' && payload.effort.trim()) effort = payload.effort.trim()
+      if (!cwd && typeof payload?.cwd === 'string' && payload.cwd.trim()) cwd = payload.cwd.trim()
+      continue
+    }
+
+    if (obj.type === 'response_item' && payload) {
+      if (payload.type === 'message') {
+        if (payload.role === 'user') {
+          turnsCount += 1
+          lastTurnOpen = true
+        } else if (payload.role === 'assistant') {
+          lastTurnOpen = false
+        }
+      } else if (
+        (payload.type === 'function_call' || payload.type === 'custom_tool_call') &&
+        tsMs !== null &&
+        rawSessionId
+      ) {
+        const argText =
+          typeof payload.arguments === 'string'
+            ? payload.arguments
+            : typeof payload.input === 'string'
+              ? payload.input
+              : ''
+        const m = argText.match(SHELL_CLI_PATTERN)
+        if (m) {
+          const targetAgent = m[1].toLowerCase() as Agent
+          const callId = typeof payload.call_id === 'string' ? payload.call_id : ''
+          if (callId) pendingShell.set(callId, { targetAgent, startMs: tsMs })
+          collectShellLinks(argText, ownerKey(rawSessionId), tsMs, tsMs, shellLinks, seenShell)
+        }
+      } else if (
+        (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') &&
+        tsMs !== null &&
+        rawSessionId
+      ) {
+        const callId = typeof payload.call_id === 'string' ? payload.call_id : ''
+        const pending = callId ? pendingShell.get(callId) : undefined
+        if (pending && typeof payload.output === 'string') {
+          collectShellLinks(
+            `${pending.targetAgent} ${payload.output}`,
+            ownerKey(rawSessionId),
+            pending.startMs,
+            tsMs,
+            shellLinks,
+            seenShell,
+          )
+          pendingShell.delete(callId)
+        }
+      }
       continue
     }
 
@@ -429,7 +682,6 @@ function parseCodexFile(
     if (total) {
       if (baseline) {
         if (sameCodexCounters(total, baseline)) continue
-        // Reset baseline on counter drop (e.g., compacted/restarted counter).
         if (total.input < baseline.input || total.output < baseline.output) {
           delta = last ?? total
         } else {
@@ -459,7 +711,6 @@ function parseCodexFile(
     }
 
     if (!delta || (delta.input === 0 && delta.output === 0)) continue
-    const tsMs = parseTimestampMs(obj.timestamp, maxValidMs)
     if (tsMs === null) continue
 
     const model = (typeof info.model === 'string' && info.model.trim()) || currentModel || 'unknown'
@@ -485,35 +736,127 @@ function parseCodexFile(
     })
   }
 
+  const totalUsage: Usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }
+  let earliestMs: number | null = null
+  for (const ev of events) {
+    addUsage(totalUsage, ev.usage)
+    if (earliestMs === null || ev.tsMs < earliestMs) earliestMs = ev.tsMs
+  }
+
+  const effectiveId = rawSessionId || path.basename(filePath).replace(/\.jsonl(?:\.zst)?$/, '')
+  const selfKey = ownerKey(effectiveId)
+  // Note: forked_from_id is recorded on `forkedFromSelfKey` (NEVER as `parentSelfKey`).
+  const parentSelfKey = rawParentId && rawParentId !== rawForkedFromId ? ownerKey(rawParentId) : null
+
+  const conversation: StoredConversation | null =
+    createdAtMs !== null && updatedAtMs !== null && (turnsCount > 0 || events.length > 0)
+      ? {
+          publicId: publicIdOf('codex', env, selfKey),
+          fileKey,
+          selfKey,
+          agent: 'codex',
+          env,
+          filePath,
+          cwd,
+          branch,
+          vendorTitle: null,
+          model: currentModel || null,
+          effort,
+          createdAtMs,
+          updatedAtMs,
+          lastTurnOpen,
+          turnsCount: Math.max(turnsCount, events.length > 0 ? 1 : 0),
+          usage: totalUsage,
+          parentSelfKey,
+          parentVia: parentSelfKey ? 'subagent' : null,
+          forkedFromSelfKey: rawForkedFromId ? ownerKey(rawForkedFromId) : null,
+        }
+      : null
+
+  // Lineage union-find links forked threads and same-session archives for cross-file usage dedup.
+  const lineageParentId = rawForkedFromId || ''
   return {
-    ...(sessionHash ? { sessionHash } : {}),
-    ...(forkedFromHash ? { forkedFromHash } : {}),
+    sessionHash: rawSessionId ? hash24(`codex-session:${rawSessionId}`) : null,
+    forkedFromHash: lineageParentId ? hash24(`codex-session:${lineageParentId}`) : null,
     events,
+    conversation,
+    shellLinks,
+    earliestMs,
   }
 }
 
 function parseAgyTranscriptFile(
   filePath: string,
-  env: string | undefined,
+  fileKey: string,
+  env: string,
   maxValidMs: number,
-): { buckets: UsageBucket[]; rowsWithoutTokens: number; earliestMs?: number } | null {
+): {
+  buckets: UsageBucket[]
+  rowsWithoutTokens: number
+  earliestMs: number | null
+  conversation: StoredConversation | null
+  shellLinks: StoredShellLink[]
+} | null {
   const content = readTextOrZst(filePath)
   if (content === null) return null
-  if (!content.includes('"PLANNER_RESPONSE"')) return { buckets: [], rowsWithoutTokens: 0 }
 
+  const convId = path.basename(path.dirname(path.dirname(path.dirname(filePath))))
+  const selfKey = ownerKey(convId)
   const buckets = new Map<string, UsageBucket>()
+  const shellLinks: StoredShellLink[] = []
+  const seenShell = new Set<string>()
+  const totalUsage: Usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }
+
   let rowsWithoutTokens = 0
-  let earliestMs: number | undefined
+  let earliestMs: number | null = null
+  let createdAtMs: number | null = null
+  let updatedAtMs: number | null = null
+  let lastModel: string | null = null
+  let turnsCount = 0
+  let lastTurnOpen = false
 
   for (const line of content.split(/\r?\n/)) {
-    if (!line.includes('"PLANNER_RESPONSE"')) continue
+    if (!line.trim()) continue
     let obj: unknown
     try {
       obj = JSON.parse(line)
     } catch {
       continue
     }
-    if (!isRecord(obj) || obj.type !== 'PLANNER_RESPONSE') continue
+    if (!isRecord(obj) || typeof obj.type !== 'string') continue
+    const tsMs = parseTimestampMs(obj.created_at ?? obj.timestamp, maxValidMs)
+    if (tsMs !== null) {
+      if (createdAtMs === null || tsMs < createdAtMs) createdAtMs = tsMs
+      if (updatedAtMs === null || tsMs > updatedAtMs) updatedAtMs = tsMs
+    }
+
+    if (obj.type === 'USER_INPUT') {
+      turnsCount += 1
+      lastTurnOpen = true
+      continue
+    }
+
+    if (obj.type === 'GENERIC' && tsMs !== null && typeof obj.content === 'string') {
+      collectShellLinks(obj.content, selfKey, tsMs, tsMs, shellLinks, seenShell)
+      continue
+    }
+
+    if (obj.type !== 'PLANNER_RESPONSE') continue
+
+    const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : []
+    if (toolCalls.length === 0) lastTurnOpen = false
+    if (tsMs !== null) {
+      for (const call of toolCalls) {
+        if (!isRecord(call) || !isRecord(call.args)) continue
+        const cmd =
+          typeof call.args.CommandLine === 'string'
+            ? call.args.CommandLine
+            : typeof call.args.command === 'string'
+              ? call.args.command
+              : ''
+        if (cmd) collectShellLinks(cmd, selfKey, tsMs, tsMs, shellLinks, seenShell)
+      }
+    }
 
     const hasAnyTokenField =
       typeof obj.input_tokens === 'number' ||
@@ -523,8 +866,6 @@ function parseAgyTranscriptFile(
       rowsWithoutTokens += 1
       continue
     }
-
-    const tsMs = parseTimestampMs(obj.created_at ?? obj.timestamp, maxValidMs)
     if (tsMs === null) continue
 
     const uncachedInput = nonNegInt(obj.input_tokens)
@@ -534,27 +875,48 @@ function parseAgyTranscriptFile(
     const outputTokens = nonNegInt(obj.output_tokens)
     if (inputTokens === 0 && outputTokens === 0) continue
 
-    if (earliestMs === undefined || tsMs < earliestMs) earliestMs = tsMs
+    if (earliestMs === null || tsMs < earliestMs) earliestMs = tsMs
     const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : 'unknown'
-    mergeBucket(buckets, Math.floor(tsMs / SLOT_MS), 'agy', model, undefined, env, {
-      inputTokens,
-      outputTokens,
-      cachedInputTokens: cacheRead,
-    })
+    if (model !== 'unknown') lastModel = model
+    const usage: Usage = { inputTokens, outputTokens, cachedInputTokens: cacheRead }
+    addUsage(totalUsage, usage)
+    mergeBucket(buckets, Math.floor(tsMs / SLOT_MS), 'agy', model, undefined, env || undefined, usage)
   }
 
-  return {
-    buckets: [...buckets.values()],
-    rowsWithoutTokens,
-    ...(earliestMs !== undefined ? { earliestMs } : {}),
-  }
+  const conversation: StoredConversation | null =
+    createdAtMs !== null &&
+    updatedAtMs !== null &&
+    (turnsCount > 0 || totalUsage.inputTokens > 0 || totalUsage.outputTokens > 0)
+      ? {
+          publicId: publicIdOf('agy', env, selfKey),
+          fileKey,
+          selfKey,
+          agent: 'agy',
+          env,
+          filePath,
+          cwd: '',
+          branch: null,
+          vendorTitle: null,
+          model: lastModel,
+          effort: null,
+          createdAtMs,
+          updatedAtMs,
+          lastTurnOpen,
+          turnsCount: Math.max(turnsCount, 1),
+          usage: totalUsage,
+          parentSelfKey: null,
+          parentVia: null,
+          forkedFromSelfKey: null,
+        }
+      : null
+
+  return { buckets: [...buckets.values()], rowsWithoutTokens, earliestMs, conversation, shellLinks }
 }
 
-function parseCodexIndexFile(filePath: string): Record<string, string> | null {
+function parseCodexIndexMeta(filePath: string, env: string): StoredMetaTitle[] | null {
   const content = readTextOrZst(filePath)
   if (content === null) return null
-
-  const titles: Record<string, string> = {}
+  const byKey = new Map<string, string>()
   for (const line of content.split(/\r?\n/)) {
     if (!line.trim()) continue
     let obj: unknown
@@ -566,13 +928,20 @@ function parseCodexIndexFile(filePath: string): Record<string, string> | null {
     if (!isRecord(obj)) continue
     const rawId = typeof obj.id === 'string' ? obj.id.trim() : ''
     const title = typeof obj.thread_name === 'string' ? sanitizeTitle(obj.thread_name) : ''
-    if (rawId && title) titles[ownerKey(rawId)] = title
+    if (rawId && title) byKey.set(ownerKey(rawId), title)
   }
-  return titles
+  return [...byKey.entries()].map(([selfKey, title]) => ({
+    selfKey,
+    agent: 'codex',
+    env,
+    title,
+    cwd: null,
+    parentSelfKey: null,
+  }))
 }
 
-/** Copies the vendor DB (and optional -wal) into a private temp dir so opening SQLite never mutates vendor dirs. */
-function parseAgyTitlesDb(dbPath: string, rootLabel: string, warnings: string[]): Record<string, string> | null {
+/** Copies vendor SQLite DB (+ optional -wal) to private temp dir and reads only title, workspace_uris, and parent IDs (zero preview). */
+function parseAgyMetaDb(dbPath: string, env: string, rootLabel: string, warnings: string[]): StoredMetaTitle[] | null {
   let tmpDir: string | null = null
   let db: DatabaseSync | null = null
   try {
@@ -585,27 +954,61 @@ function parseAgyTitlesDb(dbPath: string, rootLabel: string, warnings: string[])
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sidelit-logs-db-'))
     const copyDb = path.join(tmpDir, 'summaries.db')
     fs.copyFileSync(dbPath, copyDb)
-    if (walStat) {
-      fs.copyFileSync(`${dbPath}-wal`, `${copyDb}-wal`)
-    }
+    if (walStat) fs.copyFileSync(`${dbPath}-wal`, `${copyDb}-wal`)
+
     db = new DatabaseSync(copyDb, { readOnly: true })
-    const rows = db.prepare("SELECT conversation_id, title FROM conversation_summaries WHERE title != ''").all()
-    const titles: Record<string, string> = {}
+    const byKey = new Map<string, StoredMetaTitle>()
+    const rows = db
+      .prepare('SELECT conversation_id, title, workspace_uris, parent_conversation_id FROM conversation_summaries')
+      .all() as Array<Record<string, unknown>>
     for (const row of rows) {
-      if (!isRecord(row)) continue
       const rawId = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : ''
+      if (!rawId) continue
+      const selfKey = ownerKey(rawId)
       const title = typeof row.title === 'string' ? sanitizeTitle(row.title) : ''
-      if (rawId && title) titles[ownerKey(rawId)] = title
+      const cwd = decodeWorkspaceUri(row.workspace_uris)
+      const parentRaw = typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : ''
+      byKey.set(selfKey, {
+        selfKey,
+        agent: 'agy',
+        env,
+        title: title || null,
+        cwd: cwd || null,
+        parentSelfKey: parentRaw ? ownerKey(parentRaw) : null,
+      })
     }
-    return titles
+
+    // Also inspect conversation_parents(conversation_id, parent_id) when present.
+    try {
+      const parentRows = db.prepare('SELECT conversation_id, parent_id FROM conversation_parents').all() as Array<
+        Record<string, unknown>
+      >
+      for (const row of parentRows) {
+        const rawId = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : ''
+        const parentRaw = typeof row.parent_id === 'string' ? row.parent_id.trim() : ''
+        if (!rawId || !parentRaw) continue
+        const selfKey = ownerKey(rawId)
+        const parentSelfKey = ownerKey(parentRaw)
+        const existing = byKey.get(selfKey)
+        if (existing) {
+          if (!existing.parentSelfKey) existing.parentSelfKey = parentSelfKey
+        } else {
+          byKey.set(selfKey, { selfKey, agent: 'agy', env, title: null, cwd: null, parentSelfKey })
+        }
+      }
+    } catch {
+      // Older Antigravity DBs may not have a conversation_parents table.
+    }
+
+    return [...byKey.values()]
   } catch (err) {
-    warnings.push(`Skipped Antigravity titles DB (${rootLabel}): ${err instanceof Error ? err.message : String(err)}`)
+    warnings.push(`Skipped Antigravity metadata DB (${rootLabel}): ${err instanceof Error ? err.message : String(err)}`)
     return null
   } finally {
     try {
       db?.close()
     } catch {
-      // Ignore close error after failed open/read.
+      // Ignore close error.
     }
     if (tmpDir) {
       try {
@@ -617,71 +1020,13 @@ function parseAgyTitlesDb(dbPath: string, rootLabel: string, warnings: string[])
   }
 }
 
-function resolveRoots(options: ScanOptions): AgentRoots {
-  if (options.roots) {
-    return {
-      claude: options.roots.claude ?? [],
-      codex: options.roots.codex ?? [],
-      agy: options.roots.agy ?? [],
-    }
-  }
-  return discoverRoots({ wslTargets: options.wslTargets })
-}
-
-function resolveEffectiveCachePath(options: ScanOptions): string | null {
-  if (options.cachePath === null) return null
-  if (typeof options.cachePath === 'string') return options.cachePath
-  if (options.roots) return process.env.SIDELIT_WEB_LOCAL_LOGS_CACHE?.trim() || null
-  return resolveCachePath()
-}
-
-function collectCodexFiles(root: DiscoveredRoot): string[] {
-  const suffixes = ['.jsonl', '.jsonl.zst'] as const
-  return [
-    ...listFilesRecursive(path.join(root.dir, 'sessions'), suffixes),
-    ...listFilesRecursive(path.join(root.dir, 'archived_sessions'), suffixes),
-  ]
-}
-
-function sortBuckets(buckets: UsageBucket[]): UsageBucket[] {
-  return buckets.sort(
-    (a, b) =>
-      a.slot - b.slot ||
-      a.agent.localeCompare(b.agent) ||
-      a.model.localeCompare(b.model) ||
-      (a.tier ?? '').localeCompare(b.tier ?? '') ||
-      (a.env ?? '').localeCompare(b.env ?? ''),
-  )
-}
-
-function isValidEntry(entry: unknown, kind: CacheEntry['kind']): boolean {
-  return isRecord(entry) && entry.kind === kind && typeof entry.mtimeMs === 'number' && typeof entry.size === 'number'
-}
-
-function ensureCoverage(map: Partial<Record<Agent, AgentCoverage>>, agent: Agent): AgentCoverage {
-  let cov = map[agent]
-  if (!cov) {
-    cov = { filesSeen: 0, filesRead: 0, filesSkipped: 0 }
-    map[agent] = cov
-  }
-  return cov
-}
-
-function recordEarliest(earliestByAgent: Partial<Record<Agent, number>>, agent: Agent, tsMs: number): void {
-  const prev = earliestByAgent[agent]
-  if (prev === undefined || tsMs < prev) earliestByAgent[agent] = tsMs
-}
-
-/** Union-find linking Codex session hashes across fork chains (`forked_from_id`) for cross-file dedup. */
 function buildLineageFinder(
-  entries: Array<{ fileKey: string; sessionHash?: string; forkedFromHash?: string }>,
-): (entry: { fileKey: string; sessionHash?: string }) => string {
+  entries: Array<{ fileKey: string; sessionHash: string | null; forkedFromHash: string | null }>,
+): (entry: { fileKey: string; sessionHash: string | null }) => string {
   const parent = new Map<string, string>()
   const find = (x: string): string => {
     let cur = x
-    while (parent.has(cur) && parent.get(cur) !== cur) {
-      cur = parent.get(cur) as string
-    }
+    while (parent.has(cur) && parent.get(cur) !== cur) cur = parent.get(cur) as string
     let node = x
     while (parent.has(node) && parent.get(node) !== cur) {
       const next = parent.get(node) as string
@@ -697,7 +1042,6 @@ function buildLineageFinder(
     if (ra < rb) parent.set(rb, ra)
     else parent.set(ra, rb)
   }
-
   for (const item of entries) {
     const selfKey = item.sessionHash ?? item.fileKey
     if (!parent.has(selfKey)) parent.set(selfKey, selfKey)
@@ -706,12 +1050,10 @@ function buildLineageFinder(
       union(selfKey, item.forkedFromHash)
     }
   }
-
   return (entry) => find(entry.sessionHash ?? entry.fileKey)
 }
 
-function pickBetterCodexEvent(prev: CachedCodexEvent, next: CachedCodexEvent): CachedCodexEvent {
-  // Prefer deltas computed from a known predecessor baseline so file mtime order cannot inflate counts.
+function pickBetterCodexEvent(prev: StoredCodexEvent, next: StoredCodexEvent): StoredCodexEvent {
   const chosen =
     next.hasPredecessor && !prev.hasPredecessor
       ? next
@@ -722,424 +1064,478 @@ function pickBetterCodexEvent(prev: CachedCodexEvent, next: CachedCodexEvent): C
           : prev
   const earliestTs = Math.min(prev.tsMs, next.tsMs)
   const model = chosen.model !== 'unknown' ? chosen.model : prev.model !== 'unknown' ? prev.model : next.model
-  return {
-    ...chosen,
-    tsMs: earliestTs,
-    slot: Math.floor(earliestTs / SLOT_MS),
-    model,
-  }
+  return { ...chosen, tsMs: earliestTs, slot: Math.floor(earliestTs / SLOT_MS), model }
 }
 
-/** Runs one unified, time-budgeted, incrementally checkpointed local-logs scan for usage and/or allowlisted titles. */
+function collectCodexFiles(root: DiscoveredRoot): string[] {
+  const suffixes = ['.jsonl', '.jsonl.zst'] as const
+  return [
+    ...listFilesRecursive(path.join(root.dir, 'sessions'), suffixes),
+    ...listFilesRecursive(path.join(root.dir, 'archived_sessions'), suffixes),
+  ]
+}
+
+function resolveRoots(options: ScanOptions): AgentRoots {
+  if (options.roots) {
+    return {
+      claude: options.roots.claude ?? [],
+      codex: options.roots.codex ?? [],
+      agy: options.roots.agy ?? [],
+    }
+  }
+  return discoverRoots({ wslTargets: options.wslTargets })
+}
+
+function resolveEffectiveCatalogPath(options: ScanOptions): string | null {
+  if (options.catalogPath === null) return null
+  if (typeof options.catalogPath === 'string') return options.catalogPath
+  if (options.roots) return process.env.SIDELIT_WEB_LOCAL_LOGS_CACHE?.trim() || null
+  return resolveCatalogPath()
+}
+
+function ensureCoverage(map: Partial<Record<Agent, AgentCoverage>>, agent: Agent): AgentCoverage {
+  let cov = map[agent]
+  if (!cov) {
+    cov = { filesSeen: 0, filesRead: 0, filesSkipped: 0 }
+    map[agent] = cov
+  }
+  return cov
+}
+
+function sortBuckets(buckets: UsageBucket[]): UsageBucket[] {
+  return buckets.sort(
+    (a, b) =>
+      a.slot - b.slot ||
+      a.agent.localeCompare(b.agent) ||
+      a.model.localeCompare(b.model) ||
+      (a.tier ?? '').localeCompare(b.tier ?? '') ||
+      (a.env ?? '').localeCompare(b.env ?? ''),
+  )
+}
+
+/** Runs one unified time-budgeted scan into SQLite catalog-v1.sqlite, returning usage buckets and capped native sessions. */
 export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
-  const includeUsage = options.includeUsage ?? true
-  const includeTitles = options.includeTitles ?? true
   const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS
   const nowMs = Date.now()
   const maxValidMs = nowMs + FUTURE_SLACK_MS
   const warnings: string[] = []
   const coverage: Partial<Record<Agent, AgentCoverage>> = {}
-  const earliestByAgent: Partial<Record<Agent, number>> = {}
-
-  const allowedOwnerKeys = new Set(
-    includeTitles ? (options.ownerKeys ?? []).filter((key) => OWNER_KEY_PATTERN.test(key)) : [],
-  )
-  const wantTitles = includeTitles && allowedOwnerKeys.size > 0
-  const requestedOwnerKeyList = wantTitles ? [...allowedOwnerKeys].sort() : undefined
-
   const roots = resolveRoots(options)
-  const cachePath = resolveEffectiveCachePath(options)
-  const cache = loadCache(cachePath, warnings)
-  const nextEntries: Record<string, CacheEntry> = { ...cache.entries }
-  const seenUsageKeys = new Set<string>()
-  const seenTitleKeys = new Set<string>()
+  const catalogPath = resolveEffectiveCatalogPath(options)
 
-  const mergedBuckets = new Map<string, UsageBucket>()
-  const matchedTitles: Record<string, string> = {}
-  const applyAllowedTitles = (source: Record<string, string> | undefined): void => {
-    if (!wantTitles || !source) return
-    for (const [key, title] of Object.entries(source)) {
-      if (allowedOwnerKeys.has(key)) matchedTitles[key] = title
+  const db = openCatalogDb(catalogPath)
+  try {
+    const existingFiles = db.loadFiles()
+    const seenKeys = new Set<string>()
+    const workItems: WorkItem[] = []
+
+    const addWork = (agent: Agent, filePath: string, env = ''): void => {
+      const fp = statFile(filePath)
+      if (!fp) return
+      const fileKey = hash24(`${agent}\0${env}\0${filePath}`)
+      seenKeys.add(fileKey)
+      ensureCoverage(coverage, agent).filesSeen += 1
+      workItems.push({ agent, filePath, fileKey, env, fp })
     }
-  }
 
-  let partial = false
-  let newlyParsed = 0
-  let cacheDirty = false
-
-  const maybeCheckpoint = (): void => {
-    if (newlyParsed > 0 && newlyParsed % CHECKPOINT_EVERY === 0) {
-      saveCache(cachePath, { version: CACHE_VERSION, entries: nextEntries }, warnings)
-      cacheDirty = false
-    }
-  }
-
-  // 1. Collect all usage/claude files across agents and sort newest-first so recent days complete first.
-  const workItems: UsageWorkItem[] = []
-  const addWork = (agent: Agent, filePath: string, env?: string): void => {
-    const fp = statFile(filePath)
-    if (!fp) return
-    const fileKey = hash24(`${agent}\0${env ?? ''}\0${filePath}`)
-    seenUsageKeys.add(fileKey)
-    ensureCoverage(coverage, agent).filesSeen += 1
-    workItems.push({ agent, filePath, fileKey, env, fp })
-  }
-
-  if (includeUsage || wantTitles) {
     for (const root of roots.claude) {
       for (const file of listFilesRecursive(path.join(root.dir, 'projects'), ['.jsonl'])) {
-        addWork('claude', file, root.env)
+        addWork('claude', file, root.env ?? '')
       }
     }
-  }
-  if (includeUsage) {
     for (const root of roots.codex) {
       for (const file of collectCodexFiles(root)) {
-        addWork('codex', file, root.env)
+        addWork('codex', file, root.env ?? '')
       }
     }
     for (const root of roots.agy) {
       for (const file of listAgyTranscripts(root.dir)) {
-        addWork('agy', file, root.env)
+        addWork('agy', file, root.env ?? '')
       }
     }
-  }
 
-  workItems.sort((a, b) => b.fp.mtimeMs - a.fp.mtimeMs)
+    workItems.sort((a, b) => b.fp.mtimeMs - a.fp.mtimeMs)
 
-  const claudeGlobalDedup = new Map<string, { record: CachedClaudeRecord; env?: string }>()
-  const claudeUnkeyed: Array<{ record: CachedClaudeRecord; env?: string }> = []
-  const codexLoaded: Array<{
-    fileKey: string
-    env?: string
-    sessionHash?: string
-    forkedFromHash?: string
-    events: CachedCodexEvent[]
-  }> = []
-
-  const consumeClaudeEntry = (entry: Extract<CacheEntry, { kind: 'claude' }>, env: string | undefined): void => {
-    applyAllowedTitles(entry.titles)
-    if (!includeUsage) return
-    for (const rec of entry.records) {
-      recordEarliest(earliestByAgent, 'claude', rec.tsMs)
-      if (rec.dedupHash) {
-        const existing = claudeGlobalDedup.get(rec.dedupHash)
-        if (!existing) {
-          claudeGlobalDedup.set(rec.dedupHash, { record: rec, env })
-        } else {
-          const better = pickBetterClaudeRecord(existing.record, rec)
-          claudeGlobalDedup.set(rec.dedupHash, {
-            record: better,
-            env: better === existing.record ? existing.env : env,
-          })
-        }
-      } else {
-        claudeUnkeyed.push({ record: rec, env })
+    let partial = false
+    let newlyParsed = 0
+    let inTx = false
+    const ensureTx = (): void => {
+      if (!inTx) {
+        db.begin()
+        inTx = true
       }
     }
-  }
-
-  const consumeAgyEntry = (entry: Extract<CacheEntry, { kind: 'agy' }>): void => {
-    const cov = ensureCoverage(coverage, 'agy')
-    if (entry.rowsWithoutTokens) cov.rowsWithoutTokens = (cov.rowsWithoutTokens ?? 0) + entry.rowsWithoutTokens
-    if (entry.earliestMs !== undefined) recordEarliest(earliestByAgent, 'agy', entry.earliestMs)
-    for (const b of entry.buckets) {
-      mergeBucket(mergedBuckets, b.slot, b.agent, b.model, b.tier, b.env, b.usage, b.requests)
+    const flushTx = (): void => {
+      if (inTx) {
+        db.commit()
+        inTx = false
+      }
     }
-  }
 
-  for (const item of workItems) {
-    const cov = ensureCoverage(coverage, item.agent)
-    const cached = cache.entries[item.fileKey]
+    // 1. Parse uncached/changed conversation log files newest-first under budgetMs.
+    for (const item of workItems) {
+      const cov = ensureCoverage(coverage, item.agent)
+      const cached = existingFiles.get(item.fileKey)
+      if (sameFile(cached, item.fp)) {
+        cov.filesRead += 1
+        continue
+      }
+      if (Date.now() - nowMs >= budgetMs) {
+        partial = true
+        cov.filesRemaining = (cov.filesRemaining ?? 0) + 1
+        continue
+      }
 
-    if (item.agent === 'claude') {
-      if (isValidEntry(cached, 'claude') && sameFingerprint(cached, item.fp)) {
-        const entry = cached as Extract<CacheEntry, { kind: 'claude' }>
-        const usageCovered = !includeUsage || !entry.usagePurged
-        const titlesCovered = !wantTitles || coversOwnerKeys(entry.checkedOwnerKeys, allowedOwnerKeys)
-        if (usageCovered && titlesCovered) {
-          cov.filesRead += 1
-          consumeClaudeEntry(entry, item.env)
+      if (item.agent === 'claude') {
+        const parsed = parseClaudeFile(item.filePath, item.fileKey, item.env, maxValidMs)
+        if (!parsed) {
+          cov.filesSkipped += 1
+          warnings.push('Skipped unreadable Claude log file.')
           continue
         }
-      }
-      if (Date.now() - nowMs >= budgetMs) {
-        partial = true
-        cov.filesRemaining = (cov.filesRemaining ?? 0) + 1
-        if (isValidEntry(cached, 'claude'))
-          consumeClaudeEntry(cached as Extract<CacheEntry, { kind: 'claude' }>, item.env)
-        continue
-      }
-      const parsed = parseClaudeFile(item.filePath, maxValidMs, includeUsage, wantTitles ? allowedOwnerKeys : null)
-      if (parsed === null) {
-        cov.filesSkipped += 1
-        warnings.push('Skipped unreadable Claude log file.')
-        if (isValidEntry(cached, 'claude'))
-          consumeClaudeEntry(cached as Extract<CacheEntry, { kind: 'claude' }>, item.env)
-        continue
-      }
-      const prevSame =
-        isValidEntry(cached, 'claude') && sameFingerprint(cached, item.fp)
-          ? (cached as Extract<CacheEntry, { kind: 'claude' }>)
-          : null
-      const keepPrevRecords = !includeUsage && prevSame !== null && !prevSame.usagePurged
-      const entry: Extract<CacheEntry, { kind: 'claude' }> = {
-        kind: 'claude',
-        mtimeMs: item.fp.mtimeMs,
-        size: item.fp.size,
-        records: includeUsage ? parsed.records : keepPrevRecords ? prevSame.records : [],
-        ...(!includeUsage && !keepPrevRecords ? { usagePurged: true as const } : {}),
-        ...(wantTitles
-          ? {
-              ...(Object.keys(parsed.titles).length > 0 ? { titles: parsed.titles } : {}),
-              ...(requestedOwnerKeyList ? { checkedOwnerKeys: requestedOwnerKeyList } : {}),
-            }
-          : {
-              ...(prevSame?.titles ? { titles: prevSame.titles } : {}),
-              ...(prevSame?.checkedOwnerKeys ? { checkedOwnerKeys: prevSame.checkedOwnerKeys } : {}),
-            }),
-      }
-      nextEntries[item.fileKey] = entry
-      cov.filesRead += 1
-      newlyParsed += 1
-      cacheDirty = true
-      consumeClaudeEntry(entry, item.env)
-      maybeCheckpoint()
-      continue
-    }
-
-    if (item.agent === 'codex') {
-      if (isValidEntry(cached, 'codex') && sameFingerprint(cached, item.fp)) {
-        const entry = cached as Extract<CacheEntry, { kind: 'codex' }>
-        cov.filesRead += 1
-        codexLoaded.push({
+        ensureTx()
+        const fileRow: FileRow = {
           fileKey: item.fileKey,
+          agent: 'claude',
           env: item.env,
-          sessionHash: entry.sessionHash,
-          forkedFromHash: entry.forkedFromHash,
-          events: entry.events,
-        })
-        continue
-      }
-      if (Date.now() - nowMs >= budgetMs) {
-        partial = true
-        cov.filesRemaining = (cov.filesRemaining ?? 0) + 1
-        if (isValidEntry(cached, 'codex')) {
-          const entry = cached as Extract<CacheEntry, { kind: 'codex' }>
-          codexLoaded.push({
-            fileKey: item.fileKey,
-            env: item.env,
-            sessionHash: entry.sessionHash,
-            forkedFromHash: entry.forkedFromHash,
-            events: entry.events,
-          })
+          filePath: item.filePath,
+          mtimeMs: item.fp.mtimeMs,
+          size: item.fp.size,
+          parserVer: CATALOG_PARSER_VERSION,
+          rowsWithoutTokens: 0,
+          earliestMs: parsed.earliestMs,
+          sessionHash: null,
+          forkedFromHash: null,
         }
-        continue
-      }
-      const parsed = parseCodexFile(item.filePath, maxValidMs)
-      if (parsed === null) {
-        cov.filesSkipped += 1
-        warnings.push('Skipped unreadable Codex log file.')
-        if (isValidEntry(cached, 'codex')) {
-          const entry = cached as Extract<CacheEntry, { kind: 'codex' }>
-          codexLoaded.push({
-            fileKey: item.fileKey,
-            env: item.env,
-            sessionHash: entry.sessionHash,
-            forkedFromHash: entry.forkedFromHash,
-            events: entry.events,
-          })
+        db.saveClaudeFile(fileRow, parsed.records, parsed.conversation, parsed.shellLinks)
+        existingFiles.set(item.fileKey, fileRow)
+      } else if (item.agent === 'codex') {
+        const parsed = parseCodexFile(item.filePath, item.fileKey, item.env, maxValidMs)
+        if (!parsed) {
+          cov.filesSkipped += 1
+          warnings.push('Skipped unreadable Codex log file.')
+          continue
         }
-        continue
+        ensureTx()
+        const fileRow: FileRow = {
+          fileKey: item.fileKey,
+          agent: 'codex',
+          env: item.env,
+          filePath: item.filePath,
+          mtimeMs: item.fp.mtimeMs,
+          size: item.fp.size,
+          parserVer: CATALOG_PARSER_VERSION,
+          rowsWithoutTokens: 0,
+          earliestMs: parsed.earliestMs,
+          sessionHash: parsed.sessionHash,
+          forkedFromHash: parsed.forkedFromHash,
+        }
+        db.saveCodexFile(fileRow, parsed.events, parsed.conversation, parsed.shellLinks)
+        existingFiles.set(item.fileKey, fileRow)
+      } else {
+        const parsed = parseAgyTranscriptFile(item.filePath, item.fileKey, item.env, maxValidMs)
+        if (!parsed) {
+          cov.filesSkipped += 1
+          warnings.push('Skipped unreadable Antigravity transcript.')
+          continue
+        }
+        ensureTx()
+        const fileRow: FileRow = {
+          fileKey: item.fileKey,
+          agent: 'agy',
+          env: item.env,
+          filePath: item.filePath,
+          mtimeMs: item.fp.mtimeMs,
+          size: item.fp.size,
+          parserVer: CATALOG_PARSER_VERSION,
+          rowsWithoutTokens: parsed.rowsWithoutTokens,
+          earliestMs: parsed.earliestMs,
+          sessionHash: null,
+          forkedFromHash: null,
+        }
+        db.saveAgyFile(fileRow, parsed.buckets, parsed.conversation, parsed.shellLinks)
+        existingFiles.set(item.fileKey, fileRow)
       }
-      const entry: Extract<CacheEntry, { kind: 'codex' }> = {
-        kind: 'codex',
-        mtimeMs: item.fp.mtimeMs,
-        size: item.fp.size,
-        ...(parsed.sessionHash ? { sessionHash: parsed.sessionHash } : {}),
-        ...(parsed.forkedFromHash ? { forkedFromHash: parsed.forkedFromHash } : {}),
-        events: parsed.events,
-      }
-      nextEntries[item.fileKey] = entry
+
       cov.filesRead += 1
       newlyParsed += 1
-      cacheDirty = true
-      codexLoaded.push({
-        fileKey: item.fileKey,
-        env: item.env,
-        sessionHash: entry.sessionHash,
-        forkedFromHash: entry.forkedFromHash,
-        events: entry.events,
-      })
-      maybeCheckpoint()
-      continue
+      if (newlyParsed % CHECKPOINT_EVERY === 0) flushTx()
     }
 
-    // Antigravity transcript
-    if (isValidEntry(cached, 'agy') && sameFingerprint(cached, item.fp)) {
-      cov.filesRead += 1
-      consumeAgyEntry(cached as Extract<CacheEntry, { kind: 'agy' }>)
-      continue
-    }
-    if (Date.now() - nowMs >= budgetMs) {
-      partial = true
-      cov.filesRemaining = (cov.filesRemaining ?? 0) + 1
-      if (isValidEntry(cached, 'agy')) consumeAgyEntry(cached as Extract<CacheEntry, { kind: 'agy' }>)
-      continue
-    }
-    const parsed = parseAgyTranscriptFile(item.filePath, item.env, maxValidMs)
-    if (parsed === null) {
-      cov.filesSkipped += 1
-      warnings.push('Skipped unreadable Antigravity transcript.')
-      if (isValidEntry(cached, 'agy')) consumeAgyEntry(cached as Extract<CacheEntry, { kind: 'agy' }>)
-      continue
-    }
-    const entry: Extract<CacheEntry, { kind: 'agy' }> = {
-      kind: 'agy',
-      mtimeMs: item.fp.mtimeMs,
-      size: item.fp.size,
-      buckets: parsed.buckets,
-      ...(parsed.rowsWithoutTokens > 0 ? { rowsWithoutTokens: parsed.rowsWithoutTokens } : {}),
-      ...(parsed.earliestMs !== undefined ? { earliestMs: parsed.earliestMs } : {}),
-    }
-    nextEntries[item.fileKey] = entry
-    cov.filesRead += 1
-    newlyParsed += 1
-    cacheDirty = true
-    consumeAgyEntry(entry)
-    maybeCheckpoint()
-  }
-
-  // Merge deduplicated Claude usage records.
-  if (includeUsage) {
-    for (const { record, env } of [...claudeGlobalDedup.values(), ...claudeUnkeyed]) {
-      mergeBucket(mergedBuckets, record.slot, 'claude', record.model, record.tier, env, record.usage)
-    }
-
-    // Merge lineage-deduplicated Codex rollout events (file-order independent, re-stamp resilient).
-    const lineageOf = buildLineageFinder(codexLoaded)
-    const codexDedup = new Map<string, { event: CachedCodexEvent; env?: string }>()
-    for (const file of codexLoaded) {
-      const lineage = lineageOf(file)
-      for (const event of file.events) {
-        const key = `${lineage}\0${file.env ?? ''}\0${event.eventSig}`
-        const existing = codexDedup.get(key)
-        if (!existing) {
-          codexDedup.set(key, { event, env: file.env })
-        } else {
-          codexDedup.set(key, { event: pickBetterCodexEvent(existing.event, event), env: existing.env ?? file.env })
-        }
-      }
-    }
-    for (const { event, env } of codexDedup.values()) {
-      recordEarliest(earliestByAgent, 'codex', event.tsMs)
-      mergeBucket(mergedBuckets, event.slot, 'codex', event.model, undefined, env, event.usage)
-    }
-  }
-
-  // 2. Title-only stores (Codex session_index.jsonl & Antigravity conversation_summaries.db) when requested.
-  if (wantTitles) {
+    // 2. Refresh lightweight vendor metadata stores (Codex session_index.jsonl & Antigravity conversation_summaries.db).
     for (const root of roots.codex) {
       const indexFile = path.join(root.dir, 'session_index.jsonl')
       const fp = statFile(indexFile)
       if (!fp) continue
-      const fileKey = hash24(`codex-titles\0${indexFile}`)
-      seenTitleKeys.add(fileKey)
-      const cached = cache.entries[fileKey]
-      if (
-        isValidEntry(cached, 'codex-titles') &&
-        sameFingerprint(cached, fp) &&
-        coversOwnerKeys((cached as Extract<CacheEntry, { kind: 'codex-titles' }>).checkedOwnerKeys, allowedOwnerKeys)
-      ) {
-        applyAllowedTitles((cached as Extract<CacheEntry, { kind: 'codex-titles' }>).titles)
-        continue
-      }
-      const parsed = parseCodexIndexFile(indexFile)
-      if (parsed === null) {
+      const env = root.env ?? ''
+      const fileKey = hash24(`codex-meta\0${env}\0${indexFile}`)
+      seenKeys.add(fileKey)
+      if (sameFile(existingFiles.get(fileKey), fp)) continue
+      const items = parseCodexIndexMeta(indexFile, env)
+      if (!items) {
         warnings.push(`Skipped unreadable Codex session index (${path.basename(root.dir)}).`)
-        if (isValidEntry(cached, 'codex-titles')) {
-          applyAllowedTitles((cached as Extract<CacheEntry, { kind: 'codex-titles' }>).titles)
-        }
         continue
       }
-      const filtered = filterAllowedTitles(parsed, allowedOwnerKeys)
-      nextEntries[fileKey] = {
-        kind: 'codex-titles',
+      ensureTx()
+      const fileRow: FileRow = {
+        fileKey,
+        agent: 'codex',
+        env,
+        filePath: indexFile,
         mtimeMs: fp.mtimeMs,
         size: fp.size,
-        titles: filtered,
-        checkedOwnerKeys: requestedOwnerKeyList,
+        parserVer: CATALOG_PARSER_VERSION,
+        rowsWithoutTokens: 0,
+        earliestMs: null,
+        sessionHash: null,
+        forkedFromHash: null,
       }
-      cacheDirty = true
-      applyAllowedTitles(filtered)
+      db.saveMetaTitlesFile(fileRow, items)
+      existingFiles.set(fileKey, fileRow)
     }
 
     for (const root of roots.agy) {
       const dbPath = path.join(root.dir, 'conversation_summaries.db')
       const fp = statSqliteDb(dbPath)
       if (!fp) continue
-      const fileKey = hash24(`agy-titles\0${dbPath}`)
-      seenTitleKeys.add(fileKey)
-      const cached = cache.entries[fileKey]
-      if (
-        isValidEntry(cached, 'agy-titles') &&
-        sameFingerprint(cached, fp) &&
-        coversOwnerKeys((cached as Extract<CacheEntry, { kind: 'agy-titles' }>).checkedOwnerKeys, allowedOwnerKeys)
-      ) {
-        applyAllowedTitles((cached as Extract<CacheEntry, { kind: 'agy-titles' }>).titles)
-        continue
+      const env = root.env ?? ''
+      const fileKey = hash24(`agy-meta\0${env}\0${dbPath}`)
+      seenKeys.add(fileKey)
+      if (sameFile(existingFiles.get(fileKey), fp)) continue
+      const label = env ? `${env}/${path.basename(root.dir)}` : path.basename(root.dir)
+      const items = parseAgyMetaDb(dbPath, env, label, warnings)
+      if (!items) continue
+      ensureTx()
+      const fileRow: FileRow = {
+        fileKey,
+        agent: 'agy',
+        env,
+        filePath: dbPath,
+        mtimeMs: fp.mtimeMs,
+        size: fp.size,
+        parserVer: CATALOG_PARSER_VERSION,
+        rowsWithoutTokens: 0,
+        earliestMs: null,
+        sessionHash: null,
+        forkedFromHash: null,
       }
-      const label = root.env ? `${root.env}/${path.basename(root.dir)}` : path.basename(root.dir)
-      const parsed = parseAgyTitlesDb(dbPath, label, warnings)
-      if (parsed !== null) {
-        const filtered = filterAllowedTitles(parsed, allowedOwnerKeys)
-        nextEntries[fileKey] = {
-          kind: 'agy-titles',
-          mtimeMs: fp.mtimeMs,
-          size: fp.size,
-          titles: filtered,
-          checkedOwnerKeys: requestedOwnerKeyList,
+      db.saveMetaTitlesFile(fileRow, items)
+      existingFiles.set(fileKey, fileRow)
+    }
+
+    if (!partial) {
+      ensureTx()
+      db.pruneMissingFiles(seenKeys)
+    }
+    flushTx()
+
+    // 3. Aggregate deduplicated usage buckets and coverage from SQLite for active seen files.
+    const mergedBuckets = new Map<string, UsageBucket>()
+    const earliestByAgent: Partial<Record<Agent, number>> = {}
+    const recordEarliest = (agent: Agent, tsMs: number): void => {
+      const prev = earliestByAgent[agent]
+      if (prev === undefined || tsMs < prev) earliestByAgent[agent] = tsMs
+    }
+
+    for (const fk of seenKeys) {
+      const row = existingFiles.get(fk)
+      if (!row) continue
+      if (row.agent === 'agy' && row.rowsWithoutTokens > 0) {
+        const cov = ensureCoverage(coverage, 'agy')
+        cov.rowsWithoutTokens = (cov.rowsWithoutTokens ?? 0) + row.rowsWithoutTokens
+      }
+      if (row.earliestMs !== null) recordEarliest(row.agent, row.earliestMs)
+    }
+
+    // Claude global dedup across all active Claude files.
+    const claudeDedup = new Map<string, { record: StoredClaudeRecord; env: string }>()
+    const claudeUnkeyed: Array<{ record: StoredClaudeRecord; env: string }> = []
+    for (const { record, env } of db.readClaudeRecords(seenKeys)) {
+      recordEarliest('claude', record.tsMs)
+      if (record.dedupHash) {
+        const existing = claudeDedup.get(record.dedupHash)
+        if (!existing) claudeDedup.set(record.dedupHash, { record, env })
+        else {
+          const better = pickBetterClaudeRecord(existing.record, record)
+          claudeDedup.set(record.dedupHash, { record: better, env: better === existing.record ? existing.env : env })
         }
-        cacheDirty = true
-        applyAllowedTitles(filtered)
-      } else if (isValidEntry(cached, 'agy-titles')) {
-        applyAllowedTitles((cached as Extract<CacheEntry, { kind: 'agy-titles' }>).titles)
+      } else {
+        claudeUnkeyed.push({ record, env })
+      }
+    }
+    for (const { record, env } of [...claudeDedup.values(), ...claudeUnkeyed]) {
+      mergeBucket(
+        mergedBuckets,
+        record.slot,
+        'claude',
+        record.model,
+        record.tier ?? undefined,
+        env || undefined,
+        record.usage,
+      )
+    }
+
+    // Codex lineage-dedup across all active Codex files.
+    const codexEventsByFile = db.readCodexEvents(seenKeys)
+    const codexFileMeta = [...codexEventsByFile.keys()].map((fk) => {
+      const row = existingFiles.get(fk)
+      return {
+        fileKey: fk,
+        env: row?.env ?? '',
+        sessionHash: row?.sessionHash ?? null,
+        forkedFromHash: row?.forkedFromHash ?? null,
+      }
+    })
+    const lineageOf = buildLineageFinder(codexFileMeta)
+    const codexDedup = new Map<string, { event: StoredCodexEvent; env: string }>()
+    for (const meta of codexFileMeta) {
+      const lineage = lineageOf(meta)
+      for (const ev of codexEventsByFile.get(meta.fileKey) ?? []) {
+        const key = `${lineage}\0${meta.env}\0${ev.eventSig}`
+        const existing = codexDedup.get(key)
+        if (!existing) codexDedup.set(key, { event: ev, env: meta.env })
+        else codexDedup.set(key, { event: pickBetterCodexEvent(existing.event, ev), env: existing.env || meta.env })
+      }
+    }
+    for (const { event, env } of codexDedup.values()) {
+      recordEarliest('codex', event.tsMs)
+      mergeBucket(mergedBuckets, event.slot, 'codex', event.model, undefined, env || undefined, event.usage)
+    }
+
+    // Antigravity buckets.
+    for (const b of db.readAgyBuckets(seenKeys)) {
+      mergeBucket(mergedBuckets, b.slot, 'agy', b.model, undefined, b.env, b.usage, b.requests)
+    }
+
+    for (const agent of ['claude', 'codex', 'agy'] as const) {
+      const cov = coverage[agent]
+      const earliest = earliestByAgent[agent]
+      if (cov && earliest !== undefined) cov.earliestTs = new Date(earliest).toISOString()
+    }
+
+    // 4. Build capped native sessions list with overlaid vendor metadata + proven Shell Rule A links.
+    const metaOverlay = new Map<string, StoredMetaTitle>()
+    for (const m of db.readMetaTitles(seenKeys)) {
+      const key = `${m.agent}\0${m.env}\0${m.selfKey}`
+      const prev = metaOverlay.get(key)
+      metaOverlay.set(key, {
+        selfKey: m.selfKey,
+        agent: m.agent,
+        env: m.env,
+        title: m.title ?? prev?.title ?? null,
+        cwd: m.cwd ?? prev?.cwd ?? null,
+        parentSelfKey: m.parentSelfKey ?? prev?.parentSelfKey ?? null,
+      })
+    }
+
+    const shellLinksByTarget = new Map<string, StoredShellLink[]>()
+    for (const link of db.readShellLinks(seenKeys)) {
+      const key = `${link.targetAgent}\0${link.targetSelfKey}`
+      const list = shellLinksByTarget.get(key)
+      if (list) list.push(link)
+      else shellLinksByTarget.set(key, [link])
+    }
+
+    const allConvs = db.readConversations(seenKeys)
+    const enriched: ListedNativeSession[] = allConvs.map((conv) => {
+      const meta = metaOverlay.get(`${conv.agent}\0${conv.env}\0${conv.selfKey}`)
+      const title = conv.vendorTitle || meta?.title || undefined
+      const cwd = conv.cwd || meta?.cwd || ''
+      let parentSelfKey = conv.parentSelfKey ?? meta?.parentSelfKey ?? null
+      let parentVia: 'subagent' | 'shell' | null = parentSelfKey ? (conv.parentVia ?? 'subagent') : null
+
+      if (!parentSelfKey) {
+        const candidates = shellLinksByTarget.get(`${conv.agent}\0${conv.selfKey}`)
+        if (candidates) {
+          const match = candidates.find(
+            (link) =>
+              conv.createdAtMs >= link.toolStartMs - SHELL_LINK_WINDOW_MS &&
+              conv.createdAtMs <= link.toolEndMs + SHELL_LINK_WINDOW_MS,
+          )
+          if (match) {
+            parentSelfKey = match.parentSelfKey
+            parentVia = 'shell'
+          }
+        }
+      }
+
+      const isLive = conv.lastTurnOpen && nowMs - conv.updatedAtMs < LIVE_WINDOW_MS
+      const hasUsage = conv.usage.inputTokens > 0 || conv.usage.outputTokens > 0
+      return {
+        id: conv.publicId,
+        selfKey: conv.selfKey,
+        agent: conv.agent,
+        ...(conv.env ? { env: conv.env } : {}),
+        cwd,
+        ...(conv.branch ? { branch: conv.branch } : {}),
+        ...(title ? { title } : {}),
+        ...(conv.model ? { model: conv.model } : {}),
+        ...(conv.effort ? { effort: conv.effort } : {}),
+        status: isLive ? 'running' : 'idle',
+        createdAt: new Date(conv.createdAtMs).toISOString(),
+        updatedAt: new Date(conv.updatedAtMs).toISOString(),
+        turnsCount: conv.turnsCount,
+        ...(hasUsage ? { usage: conv.usage } : {}),
+        ...(parentSelfKey && parentVia ? { parent: { selfKey: parentSelfKey, via: parentVia } } : {}),
+        ...(conv.forkedFromSelfKey ? { forkedFrom: conv.forkedFromSelfKey } : {}),
+        nativeEnded: !isLive,
+      }
+    })
+
+    // Cap to newest MAX_RETURNED_SESSIONS plus parent/child closure so IPC stays small and sub-100ms.
+    const selected = selectCappedWithClosure(enriched, MAX_RETURNED_SESSIONS)
+
+    return {
+      version: LOCAL_LOGS_PROTOCOL_VERSION,
+      scannedAt: new Date(nowMs).toISOString(),
+      partial,
+      buckets: sortBuckets([...mergedBuckets.values()]),
+      sessions: selected,
+      coverage,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    }
+  } finally {
+    db.close()
+  }
+}
+
+function selectCappedWithClosure(sessions: ListedNativeSession[], limit: number): ListedNativeSession[] {
+  if (sessions.length <= limit) return sessions
+  const bySelfKey = new Map<string, ListedNativeSession[]>()
+  const childrenByParent = new Map<string, ListedNativeSession[]>()
+  for (const s of sessions) {
+    const sk = bySelfKey.get(s.selfKey)
+    if (sk) sk.push(s)
+    else bySelfKey.set(s.selfKey, [s])
+    if (s.parent?.selfKey) {
+      const ch = childrenByParent.get(s.parent.selfKey)
+      if (ch) ch.push(s)
+      else childrenByParent.set(s.parent.selfKey, [s])
+    }
+  }
+
+  const kept = new Map<string, ListedNativeSession>()
+  const queue: ListedNativeSession[] = sessions.slice(0, limit)
+  for (const s of queue) kept.set(s.id, s)
+
+  while (queue.length > 0) {
+    const cur = queue.pop()
+    if (!cur) break
+    if (cur.parent?.selfKey) {
+      for (const p of bySelfKey.get(cur.parent.selfKey) ?? []) {
+        if (!kept.has(p.id)) {
+          kept.set(p.id, p)
+          queue.push(p)
+        }
+      }
+    }
+    for (const child of childrenByParent.get(cur.selfKey) ?? []) {
+      if (!kept.has(child.id)) {
+        kept.set(child.id, child)
+        queue.push(child)
       }
     }
   }
 
-  // Prune removed files from cache only when a full non-partial pass completed for that section.
-  if (!partial) {
-    for (const [key, entry] of Object.entries(nextEntries)) {
-      const isUsageKind = entry.kind === 'claude' || entry.kind === 'codex' || entry.kind === 'agy'
-      if (isUsageKind && includeUsage && !seenUsageKeys.has(key)) {
-        delete nextEntries[key]
-        cacheDirty = true
-      } else if (!isUsageKind && wantTitles && !seenTitleKeys.has(key)) {
-        delete nextEntries[key]
-        cacheDirty = true
-      }
-    }
-  }
-
-  // Attach earliestTs to each agent's coverage.
-  for (const agent of ['claude', 'codex', 'agy'] as const) {
-    const earliest = earliestByAgent[agent]
-    const cov = coverage[agent]
-    if (cov && earliest !== undefined) cov.earliestTs = new Date(earliest).toISOString()
-  }
-
-  if (cachePath && (cacheDirty || partial || !fs.existsSync(cachePath))) {
-    saveCache(cachePath, { version: CACHE_VERSION, entries: nextEntries }, warnings)
-  }
-
-  return {
-    version: LOCAL_LOGS_PROTOCOL_VERSION,
-    scannedAt: new Date(nowMs).toISOString(),
-    partial,
-    buckets: includeUsage ? sortBuckets([...mergedBuckets.values()]) : [],
-    titles: matchedTitles,
-    coverage,
-    ...(warnings.length > 0 ? { warnings } : {}),
-  }
+  return [...kept.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }

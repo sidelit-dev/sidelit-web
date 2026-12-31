@@ -2,13 +2,12 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { AGENTS, type SidelitInstall, type WebSettings, type WslTarget } from '../shared/contract.ts'
+import { AGENTS, type WebSettings, type WslTarget } from '../shared/contract.ts'
 import { HttpError } from './errors.ts'
 import { writePrivateFile } from './private-file.ts'
 
 const THEMES = ['system', 'light', 'dark'] as const
 const MAX_LANG_CHARS = 35
-const MAX_PATH_CHARS = 512
 const DISTRO = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
 
 function configPath(home = process.env.SIDELIT_WEB_HOME?.trim() || path.join(os.homedir(), '.sidelit-web')): string {
@@ -41,19 +40,6 @@ function validLang(value: unknown): string {
   throw new HttpError(400, 'lang must be "auto" or a BCP-47 language tag such as "en" or "zh-CN".')
 }
 
-function validPath(value: unknown): string | null {
-  if (value === null) return null
-  if (typeof value === 'string' && value.trim().length <= MAX_PATH_CHARS) return value.trim() || null
-  throw new HttpError(400, 'sidelitPath must be a valid path string or null.')
-}
-
-/** Check the exact browser value before path normalization, persistence or discovery. */
-export function checkBrowserPath(value: unknown, saved: string | null, candidates: SidelitInstall[]): void {
-  if (value === undefined || value === null || value === saved) return
-  if (candidates.some(({ ok, path }) => ok && path === value && path.trim() === path)) return
-  throw new HttpError(403, 'Choose an installed sidelit from discovery or use --sidelit for a custom path.')
-}
-
 function validDistro(value: unknown): WslTarget {
   const entry = asObject(value, 'Each wslDistros entry')
   const distro = String(entry.distro ?? '').trim()
@@ -81,23 +67,29 @@ function validBool(value: unknown, field: string): boolean {
   throw new HttpError(400, `${field} must be a boolean.`)
 }
 
+function resolveLocalLogs(raw: Record<string, unknown>, migrateLegacy: boolean): boolean {
+  if (raw.localLogs !== undefined) return validBool(raw.localLogs, 'localLogs')
+  if (migrateLegacy) {
+    if (raw.localLogsUsage !== undefined && typeof raw.localLogsUsage !== 'boolean') {
+      throw new HttpError(400, 'localLogsUsage must be a boolean.')
+    }
+    if (raw.localLogsTitles !== undefined && typeof raw.localLogsTitles !== 'boolean') {
+      throw new HttpError(400, 'localLogsTitles must be a boolean.')
+    }
+    if (raw.localLogsUsage === false || raw.localLogsTitles === false) return false
+  }
+  return true
+}
+
 /** Missing settings take their defaults, and unknown ones are dropped. */
-function validateSettings(raw: unknown): WebSettings {
-  const {
-    theme = 'system',
-    lang = 'auto',
-    sidelitPath = null,
-    wslDistros = [],
-    localLogsUsage = true,
-    localLogsTitles = true,
-  } = asObject(raw, 'Settings')
+function validateSettings(raw: unknown, migrateLegacy = false): WebSettings {
+  const obj = asObject(raw, 'Settings')
+  const { theme = 'system', lang = 'auto', wslDistros = [] } = obj
   return {
     theme: validTheme(theme),
     lang: validLang(lang),
-    sidelitPath: validPath(sidelitPath),
     wslDistros: validDistros(wslDistros),
-    localLogsUsage: validBool(localLogsUsage, 'localLogsUsage'),
-    localLogsTitles: validBool(localLogsTitles, 'localLogsTitles'),
+    localLogs: resolveLocalLogs(obj, migrateLegacy),
   }
 }
 
@@ -106,10 +98,10 @@ export function loadSettings(home?: string): { settings: WebSettings; path: stri
   const file = configPath(home)
   try {
     const raw: unknown = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {}
-    return { settings: validateSettings(raw), path: file, loadError: null }
+    return { settings: validateSettings(raw, true), path: file, loadError: null }
   } catch (err) {
     return {
-      settings: validateSettings({ localLogsUsage: false, localLogsTitles: false }),
+      settings: validateSettings({ localLogs: false }),
       path: file,
       loadError: err instanceof Error ? err.message : String(err),
     }
@@ -122,7 +114,7 @@ export function saveSettings(raw: unknown, home?: string): { settings: WebSettin
   if (loadError) {
     throw new HttpError(409, `Refusing to overwrite unreadable ${file}: ${loadError}. Fix or remove the file first.`)
   }
-  const settings = validateSettings(raw)
+  const settings = validateSettings(raw, false)
   writePrivateFile(file, `${JSON.stringify(settings, null, 2)}\n`)
   return { settings, path: file }
 }

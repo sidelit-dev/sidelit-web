@@ -1,9 +1,12 @@
-// Child-process stdio entrypoint for opt-in local-log usage and host-title scanning.
+// Child-process stdio entrypoint for local-logs catalog scanning and lazy single-file transcript reading.
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AGENTS, type Agent, type WslTarget } from '../../shared/contract.ts'
 import { LOCAL_LOGS_PROTOCOL_VERSION, type LocalLogsRequest, type LocalLogsResponse } from '../../shared/local-logs.ts'
 import { scanLocalLogs } from './scanner.ts'
+import { readNativeTranscript } from './transcripts.ts'
+
+const PUBLIC_ID_PATTERN = /^nat-[0-9a-f]{16}$/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -29,37 +32,45 @@ function parseRequest(raw: unknown): { ok: true; request: LocalLogsRequest } | {
   if (raw.version !== LOCAL_LOGS_PROTOCOL_VERSION) {
     return { ok: false, error: `Unsupported protocol version: ${String(raw.version)}.` }
   }
-  if (typeof raw.includeUsage !== 'boolean' || typeof raw.includeTitles !== 'boolean') {
-    return { ok: false, error: 'includeUsage and includeTitles must be booleans.' }
-  }
-  if (
-    raw.ownerKeys !== undefined &&
-    (!Array.isArray(raw.ownerKeys) || raw.ownerKeys.some((item) => typeof item !== 'string'))
-  ) {
-    return { ok: false, error: 'ownerKeys must be an array of strings.' }
-  }
   const wslTargets = raw.wslTargets === undefined ? undefined : parseWslTargets(raw.wslTargets)
   if (raw.wslTargets !== undefined && wslTargets === null) {
     return { ok: false, error: 'wslTargets must be an array of { distro, agents }.' }
   }
-  if (
-    raw.budgetMs !== undefined &&
-    (typeof raw.budgetMs !== 'number' || !Number.isFinite(raw.budgetMs) || raw.budgetMs < 0)
-  ) {
-    return { ok: false, error: 'budgetMs must be a non-negative finite number.' }
+
+  if (raw.op === 'scan') {
+    if (
+      raw.budgetMs !== undefined &&
+      (typeof raw.budgetMs !== 'number' || !Number.isFinite(raw.budgetMs) || raw.budgetMs < 0)
+    ) {
+      return { ok: false, error: 'budgetMs must be a non-negative finite number.' }
+    }
+    return {
+      ok: true,
+      request: {
+        version: LOCAL_LOGS_PROTOCOL_VERSION,
+        op: 'scan',
+        ...(wslTargets ? { wslTargets } : {}),
+        ...(raw.budgetMs !== undefined ? { budgetMs: raw.budgetMs } : {}),
+      },
+    }
   }
 
-  return {
-    ok: true,
-    request: {
-      version: LOCAL_LOGS_PROTOCOL_VERSION,
-      includeUsage: raw.includeUsage,
-      includeTitles: raw.includeTitles,
-      ...(raw.ownerKeys !== undefined ? { ownerKeys: raw.ownerKeys as string[] } : {}),
-      ...(wslTargets ? { wslTargets } : {}),
-      ...(raw.budgetMs !== undefined ? { budgetMs: raw.budgetMs } : {}),
-    },
+  if (raw.op === 'transcript') {
+    if (typeof raw.publicId !== 'string' || !PUBLIC_ID_PATTERN.test(raw.publicId)) {
+      return { ok: false, error: 'publicId must be a valid native session ID.' }
+    }
+    return {
+      ok: true,
+      request: {
+        version: LOCAL_LOGS_PROTOCOL_VERSION,
+        op: 'transcript',
+        publicId: raw.publicId,
+        ...(wslTargets ? { wslTargets } : {}),
+      },
+    }
   }
+
+  return { ok: false, error: `Unsupported request op: ${String(raw.op)}.` }
 }
 
 /** Validates and executes one LocalLogsRequest, always returning a versioned LocalLogsResponse. */
@@ -68,12 +79,21 @@ export function handleLocalLogsRequest(raw: unknown): LocalLogsResponse {
   if (!parsed.ok) {
     return { version: LOCAL_LOGS_PROTOCOL_VERSION, ok: false, error: parsed.error }
   }
-  const { includeUsage, includeTitles, ownerKeys, wslTargets, budgetMs } = parsed.request
+  const req = parsed.request
   try {
+    if (req.op === 'scan') {
+      return {
+        version: LOCAL_LOGS_PROTOCOL_VERSION,
+        ok: true,
+        op: 'scan',
+        data: scanLocalLogs({ wslTargets: req.wslTargets, budgetMs: req.budgetMs }),
+      }
+    }
     return {
       version: LOCAL_LOGS_PROTOCOL_VERSION,
       ok: true,
-      data: scanLocalLogs({ includeUsage, includeTitles, ownerKeys, wslTargets, budgetMs }),
+      op: 'transcript',
+      data: readNativeTranscript(req.publicId, { wslTargets: req.wslTargets }),
     }
   } catch (err) {
     return {

@@ -1,10 +1,25 @@
-// The data that crosses a boundary: what sidelit reports through --json, and what the server sends the browser.
+// The data that crosses a boundary: what sidelit and local-logs report, and what the server sends the browser.
 import type { LocalLogsSnapshot } from './local-logs.ts'
 
 /** Every CLI sidelit can drive, in display order. */
 export const AGENTS = ['codex', 'agy', 'claude'] as const
 
 export type Agent = (typeof AGENTS)[number]
+
+export type SessionOrigin = 'sidelit' | 'native' | `ext:${string}`
+
+export interface ParentLink {
+  selfKey: string
+  via: 'sidelit' | 'subagent' | 'shell' | 'reported'
+  turn?: number
+}
+
+export interface LaunchHint {
+  selfKey: string
+  parentTitle?: string
+  at: string
+  command: Agent
+}
 
 export interface Usage {
   inputTokens: number
@@ -43,13 +58,23 @@ export interface TurnSummary {
   briefId?: string
 }
 
-/** What sidelit lists about a session. */
+/** What sidelit or a session source lists about a session. */
 export interface ListedSession {
   id: string
   agent: string
   cwd: string
   /** Optional environment tag for non-local sessions (e.g. `wsl:Ubuntu-24.04`). */
   env?: string
+  /** Origin of this session; defaults to `'sidelit'` when omitted by CLI. */
+  origin?: SessionOrigin
+  /** 16-char deterministic ownerKey digest of this session's own vendor conversation ID. */
+  selfKey?: string
+  branch?: string
+  parent?: ParentLink
+  forkedFrom?: string
+  hint?: LaunchHint
+  /** True for historical native logs whose turns ended without an explicit CLI success/failure verdict. */
+  nativeEnded?: boolean
   status: 'starting' | 'running' | 'idle'
   createdAt: string
   updatedAt: string
@@ -66,7 +91,6 @@ export interface ListedSession {
 /** Always has at least one turn. */
 export type Session = Omit<ListedSession, 'lastTurn'> & {
   turns: TurnSummary[]
-  hostTitle?: string
   canStop?: boolean
 }
 
@@ -182,20 +206,6 @@ export interface CoreConfig {
   configError?: string
 }
 
-export interface SidelitInstall {
-  path: string
-  ok: boolean
-  version?: string
-  wslPath?: string
-  error?: string
-}
-
-export interface Discovery {
-  selected: SidelitInstall | null
-  candidates: SidelitInstall[]
-  versionMismatch: boolean
-}
-
 export interface ModelOption {
   id: string
   name?: string
@@ -216,24 +226,34 @@ export interface WslTarget {
   agents: Agent[]
 }
 
+export type SkillTargetId = 'claude' | 'agents'
+
+export interface SkillTargetStatus {
+  id: SkillTargetId
+  folder: string
+  path: string
+  state: 'absent' | 'installed' | 'outdated' | 'newer' | 'linked' | 'blocked'
+  installedVersion?: string
+  stamp: string
+  reason?: string
+}
+
+export interface SkillStatusPayload {
+  bundledVersion: string
+  targets: SkillTargetStatus[]
+}
+
 export interface WebSettings {
   theme: 'system' | 'light' | 'dark'
   lang: string
-  sidelitPath: string | null
   wslDistros: WslTarget[]
-  localLogsUsage?: boolean
-  localLogsTitles?: boolean
+  localLogs: boolean
 }
 
 export interface Capabilities {
-  sessions: boolean
-  stop: boolean
-  environments: boolean
+  localLogs: 'on' | 'off' | 'locked'
   coreSettings: boolean
-  localLogsUsage: boolean
-  localLogsTitles: boolean
-  localLogsLocked?: boolean
-  externalSources?: string[]
+  externalSources: string[]
 }
 
 export interface UsageApiPayload {
@@ -247,7 +267,8 @@ export interface SavedSettings {
   capabilities: Capabilities
   settings: WebSettings
   settingsPath: string
-  discovery: Discovery
+  engineVersion: string
+  skillStatus?: SkillStatusPayload
 }
 
 export interface Bootstrap extends SavedSettings {

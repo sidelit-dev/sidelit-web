@@ -1,4 +1,4 @@
-// Groups sessions by the coordinator that launched them, and their turns into rounds launched together.
+// Groups native and orchestrated sessions by proven parent/owner lineage, and turns into rounds launched together.
 import type { Session, TurnSummary, Usage } from './contract.ts'
 import { estimateCost, sumUsage } from './pricing.ts'
 
@@ -35,8 +35,8 @@ export interface MainSession {
   key: string
   title: string
   subtitle: string
-  /** True when `title` came from an exact server-joined host coordinator title (`ownerKey` match). */
-  hasHostTitle?: boolean
+  /** The coordinator's own native conversation when present in the session list. */
+  root?: Session
   project: string
   cwd: string
   rounds: Round[]
@@ -78,8 +78,8 @@ export const sessionKey = ({ id, env }: Pick<Session, 'id' | 'env'>): string => 
 function normalizeCwd(cwd: string): string {
   const wsl = cwd.match(/^\/mnt\/([a-z])(?:\/(.*))?$/i)
   const raw = wsl ? `${wsl[1]}:/${wsl[2] ?? ''}` : cwd
-  const path = raw.replaceAll('\\', '/').replace(/\/+$/, '')
-  return /^[a-z]:/i.test(path) ? path.toLowerCase() : path
+  const normalized = raw.replaceAll('\\', '/').replace(/\/+$/, '')
+  return /^[a-z]:/i.test(normalized) ? normalized.toLowerCase() : normalized
 }
 
 const withoutMarkup = (line: string): string => line.replace(/^\s*#{1,6}\s+/, '').replace(/\*\*|`/g, '')
@@ -91,7 +91,7 @@ export function briefHeadline(brief = ''): string {
 
 /** Splits "[Aurora] Upload Audit (Codex)" into tag and subject. */
 function titleOf({ id, title, turns }: Session): { tag: string; subject: string } {
-  const raw = withoutMarkup(title || briefHeadline(turns[0].brief).slice(0, MAX_TITLE_CHARS) || id)
+  const raw = withoutMarkup(title || briefHeadline(turns[0]?.brief).slice(0, MAX_TITLE_CHARS) || id)
   const [prefix = '', tag = ''] = raw.match(/^\s*\[([^\]]{1,60})\]\s*/) ?? []
   const subject = raw.slice(prefix.length).replace(/\s*\([^()]{1,40}\)\s*$/, '')
   return { tag: tag.trim(), subject: subject.trim() || raw.trim() }
@@ -197,71 +197,160 @@ function buildRounds(sessions: Session[]): Round[] {
   })
 }
 
-/** Matches an unowned session (e.g. launched via WSL without ownerKey) to an owned session launched together. */
-function matchOwnerKey(session: Session, owned: Session[]): string | null {
-  const startMs = Date.parse(session.turns[0]?.startedAt ?? session.createdAt)
-  if (!Number.isFinite(startMs)) return null
-  const cwd = normalizeCwd(session.cwd)
-  const { tag } = titleOf(session)
-  let bestKey: string | null = null
-  let bestDelta = PARALLEL_WINDOW_MS + 1
-  for (const peer of owned) {
-    if (!peer.ownerKey) continue
-    const sameCwd = normalizeCwd(peer.cwd) === cwd
-    const sameTag = Boolean(tag) && titleOf(peer).tag === tag
-    if (!sameCwd && !sameTag) continue
-    for (const turn of peer.turns) {
-      const delta = Math.abs(Date.parse(turn.startedAt) - startMs)
-      if (delta <= PARALLEL_WINDOW_MS && delta < bestDelta) {
-        bestDelta = delta
-        bestKey = peer.ownerKey
-      }
-    }
-  }
-  return bestKey
+function projectNameOf(cwd: string): string {
+  return cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? ''
 }
 
-/** Sessions share a Main Session when the same coordinator launched them; those without one, when they share a directory. */
+function parentSelfKeyOf(session: Session): string | null {
+  return session.parent?.selfKey ?? session.ownerKey ?? null
+}
+
+/**
+ * Groups sessions by proven parent/owner lineage (`parent.selfKey` or `ownerKey`):
+ * - Native roots with children hold `root` + `rounds` (child sessions).
+ * - Standalone native sessions form a `MainSession` with `root` and `rounds: []`.
+ * - Unowned `sidelit`/`ext:*` sessions stand alone as `session:<id>` (never merged by `cwd`).
+ */
 export function buildMainSessions(sessions: Session[]): MainSession[] {
-  const withOwner = sessions.filter((session) => Boolean(session.ownerKey))
-  const owned = Map.groupBy(sessions, (session) => {
-    const owner = session.ownerKey ?? matchOwnerKey(session, withOwner)
-    return owner ? `owner:${owner}` : `cwd:${normalizeCwd(session.cwd)}`
-  })
-  return [...owned]
-    .map(([key, members]) => {
-      const rounds = buildRounds(members).reverse()
-      const localCwds = members.filter((session) => !session.env).map((session) => session.cwd)
-      const cwd = mostCommon(localCwds.length > 0 ? localCwds : members.map((session) => session.cwd))
-      const project = cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? ''
-      const tag = mostCommon(rounds.map((round) => round.tag))
-      const single = rounds.length === 1
-      const [{ title }] = rounds
-      // Only trust server-joined host titles on sessions with an exact ownerKey (never heuristic unowned peers).
-      const hostTitle = members
-        .filter((session) => Boolean(session.ownerKey) && Boolean(session.hostTitle?.trim()))
-        .sort(newestFirst)[0]
-        ?.hostTitle?.trim()
-      const derivedTitle = single ? [tag, title].filter(Boolean).join(' · ') : tag || project || title
-      return {
-        key,
-        title: hostTitle ?? derivedTitle,
-        subtitle: hostTitle ? (title === hostTitle ? '' : title) : single ? '' : title,
-        ...(hostTitle && { hasHostTitle: true }),
-        project,
-        cwd,
-        rounds,
-        agents: [...new Set(members.map((session) => session.agent))].sort(),
-        running: rounds.some((round) => round.running),
-        // A failure someone already followed up on is history.
-        tone: mostUrgent(members.flatMap((session) => sessionRuns(session).slice(-1))),
-        updatedAt: latest(rounds),
-        // Runs carry their own usage, so summing them counts nothing twice.
-        usage: sumUsage(rounds.flatMap((round) => round.runs.map((run) => run.usage))),
-        estimatedUsd: rounds.reduce((sum, round) => sum + round.estimatedUsd, 0),
-      }
+  const byEnvSelfKey = new Map<string, Session>()
+  const bySelfKeyAll = new Map<string, Session[]>()
+  for (const session of sessions) {
+    if (!session.selfKey) continue
+    const scoped = `${session.env ?? ''}\0${session.selfKey}`
+    if (!byEnvSelfKey.has(scoped)) byEnvSelfKey.set(scoped, session)
+    const list = bySelfKeyAll.get(session.selfKey)
+    if (list) list.push(session)
+    else bySelfKeyAll.set(session.selfKey, [session])
+  }
+
+  const resolveRoot = (parentKey: string, env?: string): Session | undefined => {
+    const exact = byEnvSelfKey.get(`${env ?? ''}\0${parentKey}`)
+    if (exact) return exact
+    const globalMatches = bySelfKeyAll.get(parentKey)
+    return globalMatches?.length === 1 ? globalMatches[0] : undefined
+  }
+
+  const childrenByOwner = new Map<string, Session[]>()
+  const unownedSessions: Session[] = []
+  const attachedRoots = new Set<Session>()
+
+  for (const session of sessions) {
+    const parentKey = parentSelfKeyOf(session)
+    if (parentKey && parentKey !== session.selfKey) {
+      const list = childrenByOwner.get(parentKey)
+      if (list) list.push(session)
+      else childrenByOwner.set(parentKey, [session])
+      const root = resolveRoot(parentKey, session.env)
+      if (root) attachedRoots.add(root)
+    } else {
+      unownedSessions.push(session)
+    }
+  }
+
+  const results: MainSession[] = []
+
+  // 1. Owned/parented groups (with optional native coordinator `root`).
+  for (const [ownerKey, children] of childrenByOwner) {
+    const preferredEnv = children.find((c) => !c.env)?.env ?? children[0]?.env
+    const root = resolveRoot(ownerKey, preferredEnv)
+    if (root) attachedRoots.add(root)
+    const rounds = buildRounds(children).reverse()
+    const allMembers = root ? [root, ...children] : children
+    const localCwds = allMembers.filter((s) => !s.env && s.cwd).map((s) => s.cwd)
+    const cwd = root?.cwd || mostCommon(localCwds.length > 0 ? localCwds : allMembers.map((s) => s.cwd))
+    const project = projectNameOf(cwd)
+    const tag = mostCommon(rounds.map((round) => round.tag))
+    const single = rounds.length === 1
+    const latestRoundTitle = rounds[0]?.title ?? ''
+    const rootTitle = root?.title?.trim() || ''
+    const derivedTitle = single
+      ? [tag, latestRoundTitle].filter(Boolean).join(' · ')
+      : tag || project || latestRoundTitle
+    const title = rootTitle || derivedTitle
+    const subtitle = rootTitle
+      ? latestRoundTitle === rootTitle
+        ? ''
+        : latestRoundTitle
+      : single
+        ? ''
+        : latestRoundTitle
+
+    // Avoid double-counting same-vendor subagent children when root already carries whole-tree CLI `costUsd`.
+    const rootHasNativeCost = root?.turns.some((t) => t.usage?.costUsd !== undefined) ?? false
+    const rootRuns = root ? sessionRuns(root) : []
+    const billableChildRuns = rounds.flatMap((round) =>
+      round.runs.filter(
+        (run) => !(rootHasNativeCost && run.session.parent?.via === 'subagent' && run.session.agent === root?.agent),
+      ),
+    )
+    const billableRuns = [...rootRuns, ...billableChildRuns]
+
+    const latestRuns = allMembers.flatMap((s) => sessionRuns(s).slice(-1))
+    results.push({
+      key: `owner:${ownerKey}`,
+      title,
+      subtitle,
+      ...(root && { root }),
+      project,
+      cwd,
+      rounds,
+      agents: [...new Set(allMembers.map((s) => s.agent))].sort(),
+      running: root?.status === 'running' || rounds.some((round) => round.running),
+      tone: mostUrgent(latestRuns),
+      updatedAt: latest(root ? [{ updatedAt: root.updatedAt }, ...rounds] : rounds),
+      usage: sumUsage(billableRuns.map((run) => run.usage)),
+      estimatedUsd: billableRuns.reduce((sum, run) => sum + (run.cost?.usd ?? 0), 0),
     })
-    .sort(newestFirst)
+  }
+
+  // 2. Remaining sessions not attached as a child or already serving as a group's `root`.
+  for (const session of unownedSessions) {
+    if (attachedRoots.has(session)) continue
+    const key = `session:${sessionKey(session)}`
+    const project = projectNameOf(session.cwd)
+
+    if (session.origin === 'native') {
+      const runs = sessionRuns(session)
+      results.push({
+        key,
+        title: session.title?.trim() || project || session.agent,
+        subtitle: '',
+        root: session,
+        project,
+        cwd: session.cwd,
+        rounds: [],
+        agents: [session.agent],
+        running: session.status === 'running',
+        tone: session.status === 'running' ? 'live' : 'good',
+        updatedAt: session.updatedAt,
+        usage: sumUsage(runs.map((run) => run.usage)),
+        estimatedUsd: runs.reduce((sum, run) => sum + (run.cost?.usd ?? 0), 0),
+      })
+      continue
+    }
+
+    // Unowned sidelit or ext:* session stands on its own instead of merging unrelated sessions by cwd.
+    const rounds = buildRounds([session]).reverse()
+    const tag = mostCommon(rounds.map((round) => round.tag))
+    const latestTitle = rounds[0]?.title ?? ''
+    const single = rounds.length === 1
+    results.push({
+      key,
+      title: single ? [tag, latestTitle].filter(Boolean).join(' · ') : tag || project || latestTitle,
+      subtitle: single ? '' : latestTitle,
+      project,
+      cwd: session.cwd,
+      rounds,
+      agents: [session.agent],
+      running: rounds.some((round) => round.running),
+      tone: mostUrgent(sessionRuns(session).slice(-1)),
+      updatedAt: latest(rounds),
+      usage: sumUsage(rounds.flatMap((round) => round.runs.map((run) => run.usage))),
+      estimatedUsd: rounds.reduce((sum, round) => sum + round.estimatedUsd, 0),
+    })
+  }
+
+  return results.sort(newestFirst)
 }
 
 /** Groups Main Sessions by directory, newest activity first. */

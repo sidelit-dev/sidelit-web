@@ -1,55 +1,76 @@
-// Finds installed copies of sidelit and picks the one to use.
+// Resolves the sidelit core engine: either an explicit --sidelit override or the bundled sidelit package.
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
-import type { Discovery, SidelitInstall } from '../shared/contract.ts'
+import { fileURLToPath } from 'node:url'
 import { execSidelitJson } from './sidelit.ts'
 
 const VERSION_TIMEOUT_MS = 8_000
-/** Accepts the script itself or an installed skill folder. */
-const scriptIn = (location: string): string =>
-  path.resolve(location.endsWith('.mjs') ? location : path.join(location, 'scripts/sidelit.mjs'))
 
-async function inspect(file: string): Promise<SidelitInstall> {
-  if (!fs.existsSync(file)) {
-    return { path: file, ok: false, error: `Configured sidelit path does not exist: ${file}` }
-  }
-  const wslPath = path.join(path.dirname(file), 'wsl.mjs')
-  const install = { path: file, ...(fs.existsSync(wslPath) && { wslPath }) }
-  const envelope = await execSidelitJson<{ version: string }>(file, ['version'], { timeoutMs: VERSION_TIMEOUT_MS })
-  return envelope.ok
-    ? { ...install, ok: true, version: envelope.result.version }
-    : { ...install, ok: false, error: envelope.error.message }
+export interface ResolvedEngine {
+  scriptPath: string
+  wslScriptPath: string | null
+  packageRoot: string
+  version: string
 }
 
-export async function discoverSidelit({
-  explicitPath,
-  savedPath,
-  homeDir = os.homedir(),
-  includeSibling = false,
-}: {
-  explicitPath?: string | null
-  savedPath?: string | null
-  homeDir?: string
-  includeSibling?: boolean
-} = {}): Promise<Discovery> {
-  const pinned = explicitPath?.trim() || savedPath?.trim()
-  const installed = [
-    path.join(homeDir, '.agents/skills/sidelit'),
-    path.join(homeDir, '.claude/skills/sidelit'),
-    ...(includeSibling ? [path.resolve(import.meta.dirname, '../../sidelit/sidelit')] : []),
-  ]
-    .map(scriptIn)
-    .filter((file) => fs.existsSync(file))
-  const found = pinned ? [scriptIn(pinned), ...installed] : installed
-  // Skill folders are often links to one another, so installs are told apart by where they really are.
-  const files = new Set(found.map((file) => (fs.existsSync(file) ? fs.realpathSync.native(file) : file)))
-  const candidates = await Promise.all([...files].map(inspect))
-  const working = candidates.filter((candidate) => candidate.ok)
+function resolveBundledRoot(): string {
+  return path.dirname(fileURLToPath(import.meta.resolve('sidelit/package.json')))
+}
+
+function resolveOverrideScript(location: string): string {
+  const resolved = path.resolve(location)
+  if (resolved.endsWith('.mjs')) return resolved
+  const distScript = path.join(resolved, 'dist', 'scripts', 'sidelit.mjs')
+  if (fs.existsSync(distScript)) return distScript
+  return path.join(resolved, 'scripts', 'sidelit.mjs')
+}
+
+function findPackageRootFor(scriptPath: string, fallbackRoot: string): string {
+  let probe = path.dirname(scriptPath)
+  for (let i = 0; i < 4; i += 1) {
+    if (fs.existsSync(path.join(probe, 'tools', 'install.mjs'))) return probe
+    const parent = path.dirname(probe)
+    if (parent === probe) break
+    probe = parent
+  }
+  return fallbackRoot
+}
+
+/** Resolves explicit override (--sidelit / SIDELIT_WEB_SIDELIT_PATH) or the bundled sidelit dependency. */
+export async function resolveEngine(overridePath?: string | null): Promise<ResolvedEngine> {
+  const bundledRoot = resolveBundledRoot()
+  const explicit = overridePath?.trim()
+  if (explicit) {
+    const scriptPath = resolveOverrideScript(explicit)
+    if (!fs.existsSync(scriptPath)) {
+      throw new Error(`Configured sidelit path does not exist: ${scriptPath}`)
+    }
+    const envelope = await execSidelitJson<{ version: string }>(scriptPath, ['version'], {
+      timeoutMs: VERSION_TIMEOUT_MS,
+    })
+    if (!envelope.ok || typeof envelope.result?.version !== 'string' || !envelope.result.version) {
+      const reason = envelope.ok ? 'missing version in response' : envelope.error.message
+      throw new Error(`Configured sidelit path failed verification (${scriptPath}): ${reason}`)
+    }
+    const wslCandidate = path.join(path.dirname(scriptPath), 'wsl.mjs')
+    return {
+      scriptPath,
+      wslScriptPath: fs.existsSync(wslCandidate) ? wslCandidate : null,
+      packageRoot: findPackageRootFor(scriptPath, bundledRoot),
+      version: envelope.result.version,
+    }
+  }
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(bundledRoot, 'package.json'), 'utf8')) as { version?: string }
+  const scriptPath = path.join(bundledRoot, 'dist', 'scripts', 'sidelit.mjs')
+  if (!fs.existsSync(scriptPath)) {
+    throw new Error(`Bundled sidelit engine is missing: ${scriptPath}`)
+  }
+  const wslCandidate = path.join(bundledRoot, 'dist', 'scripts', 'wsl.mjs')
   return {
-    // A path someone chose must never silently give way to another install.
-    selected: (pinned && !candidates[0].ok ? null : working[0]) ?? null,
-    candidates,
-    versionMismatch: new Set(working.map((candidate) => candidate.version)).size > 1,
+    scriptPath,
+    wslScriptPath: fs.existsSync(wslCandidate) ? wslCandidate : null,
+    packageRoot: bundledRoot,
+    version: typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0',
   }
 }

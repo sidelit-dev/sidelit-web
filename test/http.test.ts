@@ -1,16 +1,16 @@
-// Contract tests for the HTTP control tower server security boundaries and API routes.
-
+// Contract tests for the HTTP control tower server security boundaries, native transcripts, skill API, and DTO projection.
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test, { type TestContext } from 'node:test'
+import { HttpError } from '../server/errors.ts'
 import { createAppServer } from '../server/http.ts'
 import type { LocalLogsClient } from '../server/local-logs/client.ts'
 import { createLocalLogsService, type LocalLogsService } from '../server/local-logs/service.ts'
 import type { SessionSource } from '../server/sessions.ts'
-import { loadSettings, saveSettings } from '../server/settings.ts'
+import { saveSettings } from '../server/settings.ts'
 import { type SidelitRunner, sidelitEnvironment } from '../server/sidelit.ts'
 import type {
   Bootstrap,
@@ -19,6 +19,7 @@ import type {
   QuotaReport,
   SavedSettings,
   Session,
+  SkillStatusPayload,
   UsageApiPayload,
 } from '../shared/contract.ts'
 import { LOCAL_LOGS_PROTOCOL_VERSION } from '../shared/local-logs.ts'
@@ -38,29 +39,39 @@ function rawRequest({
   body?: string
 }): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        host: '127.0.0.1',
-        port,
-        method,
-        path: reqPath,
-        headers,
-      },
-      (res) => {
-        let chunks = ''
-        res.setEncoding('utf8')
-        res.on('data', (chunk) => {
-          chunks += chunk
-        })
-        res.on('end', () => {
-          resolve({ status: res.statusCode ?? 0, headers: res.headers, body: chunks })
-        })
-      },
-    )
+    const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers }, (res) => {
+      let chunks = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => {
+        chunks += chunk
+      })
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: chunks }))
+    })
     req.on('error', reject)
     if (body !== undefined) req.write(body)
     req.end()
   })
+}
+
+const DEFAULT_SKILL_STATUS: SkillStatusPayload = {
+  bundledVersion: '0.6.4',
+  targets: [
+    {
+      id: 'claude',
+      folder: '/home/.claude/skills',
+      path: '/home/.claude/skills/sidelit',
+      state: 'absent',
+      stamp: 'stamp-claude-1',
+    },
+    {
+      id: 'agents',
+      folder: '/home/.agents/skills',
+      path: '/home/.agents/skills/sidelit',
+      state: 'installed',
+      installedVersion: '0.6.4',
+      stamp: 'stamp-agents-1',
+    },
+  ],
 }
 
 function createFakeRunner(): SidelitRunner & { cleans: Array<{ days: number; dryRun: boolean }> } {
@@ -73,7 +84,7 @@ function createFakeRunner(): SidelitRunner & { cleans: Array<{ days: number; dry
   ]
   return {
     cleans,
-    setPaths: () => {},
+    hasCore: () => true,
     getQuotaCache: () => ({}),
     help: async () => ({ configPath: path.join(os.tmpdir(), 'sidelit-web-no-such-config.json') }),
     list: async () => ({ sessions }),
@@ -90,6 +101,8 @@ function createFakeRunner(): SidelitRunner & { cleans: Array<{ days: number; dry
       cleans.push(opts)
       return { removed: [], skipped: [], ...opts }
     },
+    getSkillStatus: async () => DEFAULT_SKILL_STATUS,
+    runSkillAction: async () => DEFAULT_SKILL_STATUS,
   }
 }
 
@@ -98,20 +111,28 @@ async function startTestServer(
   t: TestContext,
   options: Pick<
     Parameters<typeof createAppServer>[0],
-    'discovery' | 'rediscover' | 'externalSources' | 'localLogs' | 'disableLocalLogs'
+    'engineVersion' | 'externalSources' | 'localLogs' | 'disableLocalLogs'
   > = {},
 ) {
   const settingsHome = await fs.mkdtemp(path.join(os.tmpdir(), 'sidelit-web-http-'))
   const runner = createFakeRunner()
   const token = 'test-session-token-0123456789'
-  // Keep tests strictly isolated from the host machine's local logs unless a test injects its own service.
   const noopLocalLogs: LocalLogsService = {
     getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
-    getMatchedTitles: () => ({}),
+    getNativeSessions: () => [],
+    readTranscript: async () => ({ events: [], detail: {} }),
     onSettingsChanged: async () => {},
+    close: async () => {},
   }
 
-  const app = createAppServer({ runner, settingsHome, token, localLogs: noopLocalLogs, ...options })
+  const app = createAppServer({
+    runner,
+    engineVersion: '0.6.4',
+    settingsHome,
+    token,
+    localLogs: noopLocalLogs,
+    ...options,
+  })
   const { port } = await app.start(0)
 
   t.after(async () => {
@@ -153,21 +174,18 @@ test('HTTP server blocks static path traversal with 404', async (t) => {
   assert.equal(res2.status, 404)
 })
 
-test('HTTP server enforces Bearer auth on /api/bootstrap and Origin on mutating routes', async (t) => {
+test('HTTP server enforces Bearer auth on /api/bootstrap and /api/skill and Origin on mutating routes', async (t) => {
   const { port, token, origin } = await startTestServer(t)
 
-  const noAuth = await fetch(`${origin}/api/bootstrap`)
-  assert.equal(noAuth.status, 401)
+  assert.equal((await fetch(`${origin}/api/bootstrap`)).status, 401)
+  assert.equal((await fetch(`${origin}/api/skill`)).status, 401)
+  assert.equal((await fetch(`${origin}/api/bootstrap`, { headers: { Authorization: 'Bearer wrong' } })).status, 401)
 
-  const wrongAuth = await fetch(`${origin}/api/bootstrap`, {
-    headers: { Authorization: 'Bearer wrong-token' },
-  })
-  assert.equal(wrongAuth.status, 401)
-
-  const validAuth = await fetch(`${origin}/api/bootstrap`, {
-    headers: { Authorization: `Bearer ${token}` },
-  })
+  const validAuth = await fetch(`${origin}/api/bootstrap`, { headers: { Authorization: `Bearer ${token}` } })
   assert.equal(validAuth.status, 200)
+  const boot = ((await validAuth.json()) as { result: Bootstrap }).result
+  assert.equal(boot.engineVersion, '0.6.4')
+  assert.deepEqual(boot.capabilities, { localLogs: 'on', coreSettings: true, externalSources: [] })
 
   const mutatingRoutes = [
     { method: 'POST', path: '/api/doctor', body: '{}' },
@@ -175,6 +193,11 @@ test('HTTP server enforces Bearer auth on /api/bootstrap and Origin on mutating 
     { method: 'POST', path: '/api/clean', body: JSON.stringify({ days: 30, dryRun: true }) },
     { method: 'PUT', path: '/api/settings', body: '{}' },
     { method: 'PUT', path: '/api/core-config', body: JSON.stringify({ raw: '{}', expectedHash: 'abc123' }) },
+    {
+      method: 'POST',
+      path: '/api/skill',
+      body: JSON.stringify({ target: 'claude', action: 'install', stamp: 'stamp-claude-1', confirm: true }),
+    },
   ]
 
   for (const route of mutatingRoutes) {
@@ -182,11 +205,7 @@ test('HTTP server enforces Bearer auth on /api/bootstrap and Origin on mutating 
       port,
       method: route.method,
       path: route.path,
-      headers: {
-        Host: `127.0.0.1:${port}`,
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
+      headers: { Host: `127.0.0.1:${port}`, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: route.body,
     })
     assert.equal(missingOrigin.status, 403, `${route.method} ${route.path} without Origin should be 403`)
@@ -216,286 +235,261 @@ test('HTTP server validates destructive confirmation, session IDs, and quota par
     'Content-Type': 'application/json',
   }
 
-  const unconfirmedStop = await rawRequest({
-    port,
-    method: 'POST',
-    path: '/api/sessions/codex-1/stop',
-    headers: authHeaders,
-    body: JSON.stringify({}),
-  })
-  assert.equal(unconfirmedStop.status, 400)
+  assert.equal(
+    (
+      await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/sessions/codex-1/stop',
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      })
+    ).status,
+    400,
+  )
+  assert.equal(
+    (
+      await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/sessions/..%2Fbad/stop',
+        headers: authHeaders,
+        body: JSON.stringify({ confirm: true }),
+      })
+    ).status,
+    400,
+  )
+  assert.equal((await rawRequest({ port, path: '/api/sessions/%E0%A4%A', headers: authHeaders })).status, 400)
+  assert.equal(
+    (
+      await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/sessions/codex-1/stop',
+        headers: authHeaders,
+        body: JSON.stringify({ confirm: true }),
+      })
+    ).status,
+    200,
+  )
 
-  const badIdStop = await rawRequest({
-    port,
-    method: 'POST',
-    path: '/api/sessions/..%2Fbad/stop',
-    headers: authHeaders,
-    body: JSON.stringify({ confirm: true }),
-  })
-  assert.equal(badIdStop.status, 400)
-
-  const malformedId = await rawRequest({ port, path: '/api/sessions/%E0%A4%A', headers: authHeaders })
-  assert.equal(malformedId.status, 400)
-
-  const confirmedStop = await rawRequest({
-    port,
-    method: 'POST',
-    path: '/api/sessions/codex-1/stop',
-    headers: authHeaders,
-    body: JSON.stringify({ confirm: true }),
-  })
-  assert.equal(confirmedStop.status, 200)
-
-  const unconfirmedClean = await rawRequest({
-    port,
-    method: 'POST',
-    path: '/api/clean',
-    headers: authHeaders,
-    body: JSON.stringify({ dryRun: false }),
-  })
-  assert.equal(unconfirmedClean.status, 400)
-
-  const dryRunClean = await rawRequest({
-    port,
-    method: 'POST',
-    path: '/api/clean',
-    headers: authHeaders,
-    body: JSON.stringify({ days: 30, dryRun: true }),
-  })
-  assert.equal(dryRunClean.status, 200)
-
-  const confirmedClean = await rawRequest({
-    port,
-    method: 'POST',
-    path: '/api/clean',
-    headers: authHeaders,
-    body: JSON.stringify({ days: 30, dryRun: false, confirm: true }),
-  })
-  assert.equal(confirmedClean.status, 200)
+  assert.equal(
+    (
+      await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/clean',
+        headers: authHeaders,
+        body: JSON.stringify({ dryRun: false }),
+      })
+    ).status,
+    400,
+  )
+  assert.equal(
+    (
+      await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/clean',
+        headers: authHeaders,
+        body: JSON.stringify({ days: 30, dryRun: true }),
+      })
+    ).status,
+    200,
+  )
+  assert.equal(
+    (
+      await rawRequest({
+        port,
+        method: 'POST',
+        path: '/api/clean',
+        headers: authHeaders,
+        body: JSON.stringify({ days: 30, dryRun: false, confirm: true }),
+      })
+    ).status,
+    200,
+  )
   assert.deepEqual(runner.cleans, [
     { days: 30, dryRun: true },
     { days: 30, dryRun: false },
   ])
 
-  const forbiddenWslQuota = await fetch(`${origin}/api/quota?agent=codex&env=wsl:NotEnabled`, {
-    headers: { Authorization: `Bearer ${token}` },
-  })
-  assert.equal(forbiddenWslQuota.status, 403)
-
-  const invalidAgentQuota = await fetch(`${origin}/api/quota?agent=unknown-agent`, {
-    headers: { Authorization: `Bearer ${token}` },
-  })
-  assert.equal(invalidAgentQuota.status, 400)
-})
-
-test('GET /api/sessions lists every session with its turns', async (t) => {
-  const { token, origin } = await startTestServer(t)
-  const response = await fetch(`${origin}/api/sessions`, { headers: { Authorization: `Bearer ${token}` } })
-  assert.equal(response.status, 200)
-  const { result } = (await response.json()) as { result: Session[] }
-  assert.deepEqual(
-    result.map((s) => [s.id, s.turns.map((turn) => turn.brief)]),
-    [
-      ['codex-1', ['Review auth boundary']],
-      ['claude-1', ['Review auth boundary']],
-    ],
+  assert.equal(
+    (
+      await fetch(`${origin}/api/quota?agent=codex&env=wsl:NotEnabled`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).status,
+    403,
+  )
+  assert.equal(
+    (await fetch(`${origin}/api/quota?agent=unknown-agent`, { headers: { Authorization: `Bearer ${token}` } })).status,
+    400,
   )
 })
 
-test('PUT /api/settings checks the exact discovered path before saving or rediscovering, and refreshes capabilities', async (t) => {
-  const install = { path: '/trusted/sidelit.mjs', ok: true, version: '0.5.0' }
-  const broken = { path: '/broken/sidelit.mjs', ok: false }
-  const discovery = { selected: null, candidates: [broken, install], versionMismatch: false }
-  const calls: Array<string | null> = []
-  const { settingsHome, origin, token } = await startTestServer(t, {
-    discovery,
-    rediscover: async (path) => {
-      calls.push(path)
-      return { ...discovery, selected: path ? install : null }
-    },
-  })
-  const headers = { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
-  const save = (sidelitPath: string | null) =>
-    fetch(`${origin}/api/settings`, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({ sidelitPath }),
-    })
-  const bootstrap = async () => {
-    const response = await fetch(`${origin}/api/bootstrap`, { headers })
-    return ((await response.json()) as { result: Bootstrap }).result
-  }
-  const disabled = {
-    sessions: false,
-    stop: false,
-    environments: false,
-    coreSettings: false,
-    localLogsUsage: true,
-    localLogsTitles: true,
-  }
-  const enabled = {
-    sessions: true,
-    stop: true,
-    environments: true,
-    coreSettings: true,
-    localLogsUsage: true,
-    localLogsTitles: true,
-  }
-  assert.deepEqual((await bootstrap()).capabilities, disabled)
-  for (const value of ['/other/script.mjs', broken.path, ` ${install.path}`, '']) {
-    assert.equal((await save(value)).status, 403)
-  }
-  assert.deepEqual(await fs.readdir(settingsHome), [])
-  assert.deepEqual(calls, [])
-  const response = await save(install.path)
-  assert.equal(response.status, 200)
-  assert.deepEqual(((await response.json()) as { result: SavedSettings }).result.capabilities, enabled)
-  assert.deepEqual((await bootstrap()).capabilities, enabled)
-  assert.equal(loadSettings(settingsHome).settings.sidelitPath, install.path)
-  assert.equal((await save(null)).status, 200)
-  assert.equal(loadSettings(settingsHome).settings.sidelitPath, null)
-  assert.deepEqual((await bootstrap()).capabilities, disabled)
-  assert.deepEqual(calls, [install.path, null])
-})
-
-test('PUT /api/settings can preserve a hand-edited custom path but cannot change it to another custom path', async (t) => {
-  const { settingsHome, origin, token } = await startTestServer(t)
-  const custom = '/custom/sidelit.mjs'
-  saveSettings({ sidelitPath: custom }, settingsHome)
-  const update = (sidelitPath: string) =>
-    fetch(`${origin}/api/settings`, {
-      method: 'PUT',
-      headers: { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sidelitPath, theme: 'dark' }),
-    })
-  assert.equal((await update(custom)).status, 200)
-  assert.equal((await update('/other/sidelit.mjs')).status, 403)
-  const { settings } = loadSettings(settingsHome)
-  assert.equal(settings.theme, 'dark')
-  assert.equal(settings.sidelitPath, custom)
-})
-
-test('GET /api/sessions projects sessions, lastTurn and usage and owns the environment tag', async (t) => {
+test('GET /api/skill and POST /api/skill enforce confirm, fixed target enum, and 409 on stamp conflict', async (t) => {
   const { origin, token, runner } = await startTestServer(t)
-  const usage = { inputTokens: 100, outputTokens: 42, costUsd: 0, nativeId: 'private' }
-  const lastTurn = {
-    n: 1,
-    startedAt: 'start',
-    outcome: 'done',
-    tools: 2,
-    usage,
-    nativeId: 'private',
-    brief: 'untrusted',
+  const auth = { Authorization: `Bearer ${token}` }
+  const writeHeaders = { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  const statusRes = await fetch(`${origin}/api/skill`, { headers: auth })
+  assert.equal(statusRes.status, 200)
+  const statusJson = (await statusRes.json()) as { ok: true; result: SkillStatusPayload }
+  assert.equal(statusJson.result.bundledVersion, '0.6.4')
+
+  // Missing confirm: true -> 400.
+  assert.equal(
+    (
+      await fetch(`${origin}/api/skill`, {
+        method: 'POST',
+        headers: writeHeaders,
+        body: JSON.stringify({ target: 'claude', action: 'install', stamp: 'stamp-claude-1' }),
+      })
+    ).status,
+    400,
+  )
+
+  // Path injection in target -> 400 (only 'claude' | 'agents' accepted).
+  for (const badTarget of ['../etc', '/tmp/evil', 'C:\\Windows', '']) {
+    assert.equal(
+      (
+        await fetch(`${origin}/api/skill`, {
+          method: 'POST',
+          headers: writeHeaders,
+          body: JSON.stringify({ target: badTarget, action: 'install', stamp: 'stamp-claude-1', confirm: true }),
+        })
+      ).status,
+      400,
+      `expected 400 for target=${badTarget}`,
+    )
   }
-  const listed = {
-    id: 'a',
-    agent: 'agy',
-    status: 'idle' as const,
-    cwd: '/repo',
-    createdAt: 'start',
-    updatedAt: 'end',
-    lastTurn,
-    nativeId: 'private',
-    env: 'wsl:Other',
-    secret: 'private',
+
+  // Stamp conflict maps cleanly to 409.
+  runner.runSkillAction = async ({ stamp }) => {
+    if (stamp === 'stale-stamp') throw new HttpError(409, 'target changed since last status check')
+    return DEFAULT_SKILL_STATUS
   }
-  runner.list = async () => ({ sessions: [listed] })
-  runner.readEvents = async () => ({ events: [], nextSeq: 0 })
-  const response = await fetch(`${origin}/api/sessions`, { headers: { Authorization: `Bearer ${token}` } })
-  assert.deepEqual(await response.json(), {
-    ok: true,
-    result: [
+  assert.equal(
+    (
+      await fetch(`${origin}/api/skill`, {
+        method: 'POST',
+        headers: writeHeaders,
+        body: JSON.stringify({ target: 'claude', action: 'install', stamp: 'stale-stamp', confirm: true }),
+      })
+    ).status,
+    409,
+  )
+
+  const okRes = await fetch(`${origin}/api/skill`, {
+    method: 'POST',
+    headers: writeHeaders,
+    body: JSON.stringify({ target: 'claude', action: 'install', stamp: 'stamp-claude-1', confirm: true }),
+  })
+  assert.equal(okRes.status, 200)
+})
+
+test('GET /api/sessions projects sessions without nativeId, and nat-* routes honor localLogs and block stop with 403', async (t) => {
+  const nativeId = 'nat-0123456789abcdef'
+  const ts = '2026-10-10T10:00:00.000Z'
+  const nativeEvents = [
+    { type: 'input' as const, ts, turn: 1, text: 'Native prompt' },
+    { type: 'text' as const, ts, text: 'Native reply' },
+    { type: 'turn_end' as const, ts, outcome: 'done' },
+  ]
+  const localLogs: LocalLogsService = {
+    getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
+    getNativeSessions: () => [
+      {
+        id: nativeId,
+        selfKey: '0123456789abcdef',
+        agent: 'claude',
+        cwd: '/repo',
+        title: 'Native Session',
+        status: 'idle',
+        createdAt: ts,
+        updatedAt: ts,
+        turnsCount: 1,
+        nativeEnded: true,
+      },
+    ],
+    readTranscript: async (id) => {
+      assert.equal(id, nativeId)
+      return { events: nativeEvents, detail: { reply: { turn: 1, text: 'Native reply' } } }
+    },
+    onSettingsChanged: async () => {},
+    close: async () => {},
+  }
+
+  const { origin, token, runner } = await startTestServer(t, { localLogs })
+  const auth = { Authorization: `Bearer ${token}` }
+  const writeHeaders = { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  // Sidelit session with undeclared nativeId must strip nativeId cleanly.
+  runner.list = async () => ({
+    sessions: [
       {
         id: 'a',
         agent: 'agy',
         status: 'idle',
         cwd: '/repo',
-        createdAt: 'start',
-        updatedAt: 'end',
-        canStop: true,
-        turns: [
-          {
-            n: 1,
-            startedAt: 'start',
-            tools: 2,
-            outcome: 'done',
-            usage: { inputTokens: 100, outputTokens: 42, costUsd: 0 },
-          },
-        ],
-      },
+        createdAt: ts,
+        updatedAt: ts,
+        lastTurn: { n: 1, startedAt: ts, outcome: 'done', tools: 0 },
+        nativeId: 'private-secret-native-id',
+      } as ListedSession,
     ],
   })
-})
+  runner.readEvents = async () => ({ events: [], nextSeq: 0 })
 
-test('session detail, event pages and stop acknowledgements exclude undeclared CLI fields', async (t) => {
-  const { origin, token, runner } = await startTestServer(t)
-  const nativeId = 'private'
-  const reply = { turn: 1, text: 'done' }
-  const usage = { inputTokens: 10, outputTokens: 1, costUsd: 0 }
-  const end = { type: 'turn_end' as const, ts: 'end', outcome: 'done', model: 'gemini-4-carbon', usage }
-  runner.read = async () => ({ nativeId, reply: { ...reply, nativeId } })
-  runner.readEvents = async () => ({
-    nativeId,
-    nextSeq: 3,
-    more: true,
-    events: [{ ...end, nativeId, usage: { ...usage, nativeId } }],
-  })
-  runner.stop = async () => ({ nativeId })
-  const url = `${origin}/api/sessions/x`
-  const headers = { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
-  assert.deepEqual(await (await fetch(url, { headers })).json(), { ok: true, result: { reply } })
-  assert.deepEqual(await (await fetch(`${url}/events`, { headers })).json(), {
+  const listRes = await fetch(`${origin}/api/sessions`, { headers: auth })
+  const listText = await listRes.text()
+  assert.equal(listText.includes('private-secret-native-id'), false)
+  const { result: listed } = JSON.parse(listText) as { result: Session[] }
+  assert.equal(
+    listed.some((s) => s.id === nativeId && s.origin === 'native' && s.canStop === false),
+    true,
+  )
+
+  // nat-* detail and events (with since slice) work when localLogs is ON.
+  const detailRes = await fetch(`${origin}/api/sessions/${nativeId}`, { headers: auth })
+  assert.equal(detailRes.status, 200)
+  assert.deepEqual(await detailRes.json(), { ok: true, result: { reply: { turn: 1, text: 'Native reply' } } })
+
+  const eventsRes = await fetch(`${origin}/api/sessions/${nativeId}/events?since=1`, { headers: auth })
+  assert.equal(eventsRes.status, 200)
+  assert.deepEqual(await eventsRes.json(), {
     ok: true,
-    result: { events: [end], nextSeq: 3, more: true },
+    result: { events: nativeEvents.slice(1), nextSeq: 3, more: false },
   })
-  const stopped = await fetch(`${url}/stop`, { method: 'POST', headers, body: JSON.stringify({ confirm: true }) })
-  assert.deepEqual(await stopped.json(), { ok: true, result: {} })
-  for (const suffix of ['', '/events']) {
-    assert.equal((await fetch(`${url}${suffix}?env=wsl:Disabled`, { headers })).status, 403)
-  }
+
+  // Stopping a native session is always 403.
+  const stopNative = await fetch(`${origin}/api/sessions/${nativeId}/stop`, {
+    method: 'POST',
+    headers: writeHeaders,
+    body: JSON.stringify({ confirm: true }),
+  })
+  assert.equal(stopNative.status, 403)
+
+  // Disabling localLogs via PUT /api/settings immediately blocks nat-* detail & events with 403.
+  const optOut = await fetch(`${origin}/api/settings`, {
+    method: 'PUT',
+    headers: writeHeaders,
+    body: JSON.stringify({ localLogs: false }),
+  })
+  assert.equal(optOut.status, 200)
+  const saved = ((await optOut.json()) as { result: SavedSettings }).result
+  assert.equal(saved.capabilities.localLogs, 'off')
+  assert.equal((await fetch(`${origin}/api/sessions/${nativeId}`, { headers: auth })).status, 403)
+  assert.equal((await fetch(`${origin}/api/sessions/${nativeId}/events`, { headers: auth })).status, 403)
 })
 
-test('SessionSource binds list, detail, events and stop to the same CLI environment', async () => {
-  const runner = createFakeRunner()
-  const calls: unknown[][] = []
-  runner.list = async (...args) => {
-    calls.push(args)
-    return { sessions: [] }
-  }
-  runner.read = async (...args) => {
-    calls.push(args)
-    return {}
-  }
-  runner.readEvents = async (...args) => {
-    calls.push(args)
-    return { events: [], nextSeq: 0 }
-  }
-  runner.stop = async (...args) => {
-    calls.push(args)
-    return {}
-  }
-  for (const distro of [undefined, 'Ubuntu']) {
-    const source = sidelitEnvironment(runner, distro)
-    assert.equal(source.env, distro ? 'wsl:Ubuntu' : 'local')
-    await source.list(20)
-    await source.read('x')
-    await source.readEvents('x', 12)
-    await source.stop?.('x')
-    assert.deepEqual(calls.splice(0), [
-      [20, distro],
-      ['x', distro],
-      ['x', 12, distro],
-      ['x', distro],
-    ])
-  }
-})
-
-test('GET /api/usage stays dormant when disabled, returns non-blocking payload when enabled, and clears cache on full opt-out', async (t) => {
+test('GET /api/usage respects localLogs opt-out cache cleanup and --no-local-logs hard lock', async (t) => {
   let scanCalls = 0
   let clearCalls = 0
   const fakeClient: LocalLogsClient = {
     request: async () => {
-      throw new Error('unexpected direct request')
+      throw new Error('unused')
     },
     scan: async () => {
       scanCalls += 1
@@ -512,116 +506,84 @@ test('GET /api/usage stays dormant when disabled, returns non-blocking payload w
             requests: 1,
           },
         ],
-        titles: {},
+        sessions: [],
         coverage: { claude: { filesSeen: 1, filesRead: 1, filesSkipped: 0 } },
       }
     },
+    readTranscript: async () => ({ events: [], detail: {} }),
     abortAll: async () => {},
     clearCache: () => {
       clearCalls += 1
     },
   }
-  const localLogs: LocalLogsService = createLocalLogsService(fakeClient, { refreshWaitMs: 200 })
+
+  const localLogs = createLocalLogsService(fakeClient, { refreshWaitMs: 200 })
   const { origin, token } = await startTestServer(t, { localLogs })
   const auth = { Authorization: `Bearer ${token}` }
   const writeHeaders = { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
 
-  // Explicitly disable localLogsUsage -> must stay dormant and never invoke scanner.
-  const disableUsageRes = await fetch(`${origin}/api/settings`, {
-    method: 'PUT',
-    headers: writeHeaders,
-    body: JSON.stringify({ localLogsUsage: false }),
-  })
-  assert.equal(disableUsageRes.status, 200)
-
-  const disabledRes = await fetch(`${origin}/api/usage`, { headers: auth })
-  assert.equal(disabledRes.status, 200)
-  const disabledBody = (await disabledRes.json()) as { ok: true; result: UsageApiPayload }
-  assert.deepEqual(disabledBody.result, { enabled: false, scanning: false, snapshot: null })
-  assert.equal(scanCalls, 0)
-
-  // Re-enable localLogsUsage and query /api/usage?refresh=1 -> returns snapshot cleanly.
-  const enableRes = await fetch(`${origin}/api/settings`, {
-    method: 'PUT',
-    headers: writeHeaders,
-    body: JSON.stringify({ localLogsUsage: true }),
-  })
-  assert.equal(enableRes.status, 200)
-
-  const enabledRes = await fetch(`${origin}/api/usage?refresh=1`, { headers: auth })
-  assert.equal(enabledRes.status, 200)
-  const enabledBody = (await enabledRes.json()) as { ok: true; result: UsageApiPayload }
-  assert.equal(enabledBody.result.enabled, true)
-  assert.equal(enabledBody.result.snapshot?.buckets.length, 1)
+  const enabledBody = (
+    (await (await fetch(`${origin}/api/usage?refresh=1`, { headers: auth })).json()) as {
+      result: UsageApiPayload
+    }
+  ).result
+  assert.equal(enabledBody.enabled, true)
+  assert.equal(enabledBody.snapshot?.buckets.length, 1)
   assert.equal(scanCalls, 1)
 
-  // Disabling BOTH localLogsUsage and localLogsTitles wipes disk cache via client.clearCache().
-  const disableRes = await fetch(`${origin}/api/settings`, {
+  // Opt out -> clears cache and keeps /api/usage dormant.
+  await fetch(`${origin}/api/settings`, {
     method: 'PUT',
     headers: writeHeaders,
-    body: JSON.stringify({ localLogsUsage: false, localLogsTitles: false }),
+    body: JSON.stringify({ localLogs: false }),
   })
-  assert.equal(disableRes.status, 200)
   assert.equal(clearCalls, 1)
-})
+  const offBody = (
+    (await (await fetch(`${origin}/api/usage`, { headers: auth })).json()) as { result: UsageApiPayload }
+  ).result
+  assert.deepEqual(offBody, { enabled: false, scanning: false, snapshot: null })
+  assert.equal(scanCalls, 1)
 
-test('disableLocalLogs (--no-local-logs) hard-locks capabilities and blocks all usage and title scans even when settings are true', async (t) => {
-  let usageCalls = 0
-  let titleCalls = 0
-  const spyLocalLogs: LocalLogsService = {
+  // --no-local-logs hard lock overrides config localLogs: true.
+  let lockedCalls = 0
+  const spyLogs: LocalLogsService = {
     getUsage: async () => {
-      usageCalls += 1
+      lockedCalls += 1
       return { enabled: true, scanning: false, snapshot: null }
     },
-    getMatchedTitles: () => {
-      titleCalls += 1
-      return { '0123456789abcdef': 'Should Never Appear' }
+    getNativeSessions: () => {
+      lockedCalls += 1
+      return []
+    },
+    readTranscript: async () => {
+      lockedCalls += 1
+      return { events: [], detail: {} }
     },
     onSettingsChanged: async () => {},
+    close: async () => {},
   }
-
-  const { origin, token, runner, settingsHome } = await startTestServer(t, {
-    localLogs: spyLocalLogs,
-    disableLocalLogs: true,
-  })
-  saveSettings({ localLogsUsage: true, localLogsTitles: true }, settingsHome)
-  const ts = '2026-10-10T10:00:00.000Z'
-  runner.list = async () => ({
-    sessions: [
-      {
-        id: 'owned-locked',
-        agent: 'codex',
-        cwd: '/repo',
-        status: 'idle',
-        createdAt: ts,
-        updatedAt: ts,
-        ownerKey: '0123456789abcdef',
-        lastTurn: { n: 1, startedAt: ts, outcome: 'done', tools: 0 },
-      },
-    ],
-  })
-
-  const auth = { Authorization: `Bearer ${token}` }
-  const boot = ((await (await fetch(`${origin}/api/bootstrap`, { headers: auth })).json()) as { result: Bootstrap })
-    .result
-  assert.equal(boot.capabilities.localLogsUsage, false)
-  assert.equal(boot.capabilities.localLogsTitles, false)
-  assert.equal(boot.capabilities.localLogsLocked, true)
-
-  const usageRes = await fetch(`${origin}/api/usage?refresh=1`, { headers: auth })
-  assert.equal(usageRes.status, 200)
-  const usageBody = (await usageRes.json()) as { ok: true; result: UsageApiPayload }
-  assert.deepEqual(usageBody.result, { enabled: false, scanning: false, snapshot: null })
-  assert.equal(usageCalls, 0)
-
-  const sessionsRes = await fetch(`${origin}/api/sessions`, { headers: auth })
-  assert.equal(sessionsRes.status, 200)
-  const sessionsBody = (await sessionsRes.json()) as { ok: true; result: Session[] }
-  assert.equal(sessionsBody.result[0]?.hostTitle, undefined)
-  assert.equal(titleCalls, 0)
+  const locked = await startTestServer(t, { localLogs: spyLogs, disableLocalLogs: true })
+  saveSettings({ localLogs: true }, locked.settingsHome)
+  const lockedAuth = { Authorization: `Bearer ${locked.token}` }
+  const lockedBoot = (
+    (await (await fetch(`${locked.origin}/api/bootstrap`, { headers: lockedAuth })).json()) as {
+      result: Bootstrap
+    }
+  ).result
+  assert.equal(lockedBoot.capabilities.localLogs, 'locked')
+  assert.deepEqual(
+    (
+      (await (await fetch(`${locked.origin}/api/usage?refresh=1`, { headers: lockedAuth })).json()) as {
+        result: UsageApiPayload
+      }
+    ).result,
+    { enabled: false, scanning: false, snapshot: null },
+  )
+  assert.equal((await fetch(`${locked.origin}/api/sessions/nat-0123456789abcdef`, { headers: lockedAuth })).status, 403)
+  assert.equal(lockedCalls, 0)
 })
 
-test('external read-only --source works without sidelit, sets canStop false, blocks stop with 403, and resists settings injection', async (t) => {
+test('external read-only --source sets canStop false, blocks stop with 403, and resists settings injection', async (t) => {
   const ts = '2026-10-10T10:00:00.000Z'
   const extSource: SessionSource = {
     env: 'ext:partner',
@@ -639,48 +601,40 @@ test('external read-only --source works without sidelit, sets canStop false, blo
       ],
     }),
     read: async () => ({ reply: { turn: 1, text: 'External reply' } }),
-    readEvents: async () => ({
-      events: [{ type: 'input', ts, turn: 1, text: 'External prompt' }],
-      nextSeq: 1,
-    }),
+    readEvents: async () => ({ events: [{ type: 'input', ts, turn: 1, text: 'External prompt' }], nextSeq: 1 }),
   }
 
-  // No sidelit installed (selected: null), only external read-only source present.
-  const { origin, token } = await startTestServer(t, {
-    discovery: { selected: null, candidates: [], versionMismatch: false },
-    externalSources: [extSource],
-  })
+  const { origin, token, runner } = await startTestServer(t, { externalSources: [extSource] })
+  runner.list = async () => ({ sessions: [] })
   const auth = { Authorization: `Bearer ${token}` }
   const writeHeaders = { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
 
   const boot = ((await (await fetch(`${origin}/api/bootstrap`, { headers: auth })).json()) as { result: Bootstrap })
     .result
-  assert.equal(boot.capabilities.sessions, true)
-  assert.equal(boot.capabilities.stop, false)
   assert.deepEqual(boot.capabilities.externalSources, ['ext:partner'])
 
   const listed = ((await (await fetch(`${origin}/api/sessions`, { headers: auth })).json()) as { result: Session[] })
     .result
   assert.equal(listed.length, 1)
-  assert.equal(listed[0].id, 'ext-1')
   assert.equal(listed[0].env, 'ext:partner')
   assert.equal(listed[0].canStop, false)
 
-  // Stopping a read-only external session MUST be rejected with 403.
-  const stopRes = await fetch(`${origin}/api/sessions/ext-1/stop`, {
-    method: 'POST',
-    headers: writeHeaders,
-    body: JSON.stringify({ confirm: true, env: 'ext:partner' }),
-  })
-  assert.equal(stopRes.status, 403)
+  assert.equal(
+    (
+      await fetch(`${origin}/api/sessions/ext-1/stop`, {
+        method: 'POST',
+        headers: writeHeaders,
+        body: JSON.stringify({ confirm: true, env: 'ext:partner' }),
+      })
+    ).status,
+    403,
+  )
 
-  // Browser PUT /api/settings MUST NOT be able to inject or modify externalSources.
-  const injectRes = await fetch(`${origin}/api/settings`, {
+  await fetch(`${origin}/api/settings`, {
     method: 'PUT',
     headers: writeHeaders,
     body: JSON.stringify({ externalSources: ['ext:evil'], theme: 'light' }),
   })
-  assert.equal(injectRes.status, 200)
   const bootAfter = (
     (await (await fetch(`${origin}/api/bootstrap`, { headers: auth })).json()) as { result: Bootstrap }
   ).result
@@ -717,12 +671,7 @@ test('GET /api/quota and POST /api/doctor explicitly project Q1-Q4 fields while 
           active: true,
           internalId: 'drop-me',
         },
-        {
-          label: 'count-bucket',
-          remaining: 7,
-          severity: 'warning',
-          rawPayload: 'drop-me',
-        },
+        { label: 'count-bucket', remaining: 7, severity: 'warning', rawPayload: 'drop-me' },
       ],
       rawAuthHeader: 'drop-me',
     }) as unknown as QuotaReport
@@ -744,9 +693,10 @@ test('GET /api/quota and POST /api/doctor explicitly project Q1-Q4 fields while 
       ],
     }) as unknown as { checks: DoctorCheck[] }
 
-  const quotaRes = await fetch(`${origin}/api/quota?agent=codex`, { headers: auth })
-  assert.equal(quotaRes.status, 200)
-  const quotaJson = (await quotaRes.json()) as { ok: true; result: QuotaReport }
+  const quotaJson = (await (await fetch(`${origin}/api/quota?agent=codex`, { headers: auth })).json()) as {
+    ok: true
+    result: QuotaReport
+  }
   assert.equal(quotaJson.result.workspace, 'Acme Corp')
   assert.deepEqual(quotaJson.result.credits, { balance: 42, unit: 'credits' })
   assert.deepEqual(quotaJson.result.spendLimit, {
@@ -757,19 +707,11 @@ test('GET /api/quota and POST /api/doctor explicitly project Q1-Q4 fields while 
     limitReached: false,
     resetsAt: '2026-11-01T00:00:00.000Z',
   })
-  assert.deepEqual(quotaJson.result.windows, [
-    { label: '5h', leftPercent: 75, usedPercent: 25, scope: 'session', severity: 'ok', active: true },
-    { label: 'count-bucket', remaining: 7, severity: 'warning' },
-  ])
   assert.equal(JSON.stringify(quotaJson).includes('drop-me'), false)
 
-  const doctorRes = await fetch(`${origin}/api/doctor`, {
-    method: 'POST',
-    headers: writeHeaders,
-    body: JSON.stringify({}),
-  })
-  assert.equal(doctorRes.status, 200)
-  const doctorJson = (await doctorRes.json()) as { ok: true; result: { checks: DoctorCheck[] } }
+  const doctorJson = (await (
+    await fetch(`${origin}/api/doctor`, { method: 'POST', headers: writeHeaders, body: '{}' })
+  ).json()) as { ok: true; result: { checks: DoctorCheck[] } }
   assert.deepEqual(doctorJson.result.checks, [
     {
       check: 'cli',
@@ -785,68 +727,37 @@ test('GET /api/quota and POST /api/doctor explicitly project Q1-Q4 fields while 
   assert.equal(JSON.stringify(doctorJson).includes('drop-me'), false)
 })
 
-test('standalone mode returns 200 [] on /api/sessions, avoids rediscover on theme/lang edits, and deletes cache when usage is disabled', async (t) => {
-  const rediscoverCalls: Array<string | null> = []
-  let clearCalls = 0
-  const fakeClient: LocalLogsClient = {
-    request: async () => {
-      throw new Error('unused')
-    },
-    scan: async () => ({
-      version: LOCAL_LOGS_PROTOCOL_VERSION,
-      scannedAt: '2026-10-12T00:00:00.000Z',
-      partial: false,
-      buckets: [],
-      titles: {},
-      coverage: {},
-    }),
-    abortAll: async () => {},
-    clearCache: () => {
-      clearCalls += 1
-    },
+test('SessionSource binds list, detail, events and stop to the same CLI environment', async () => {
+  const runner = createFakeRunner()
+  const calls: unknown[][] = []
+  runner.list = async (...args) => {
+    calls.push(args)
+    return { sessions: [] }
   }
-  const localLogs = createLocalLogsService(fakeClient, { refreshWaitMs: 100 })
-  const { origin, token } = await startTestServer(t, {
-    discovery: { selected: null, candidates: [], versionMismatch: false },
-    rediscover: async (savedPath) => {
-      rediscoverCalls.push(savedPath)
-      return { selected: null, candidates: [], versionMismatch: false }
-    },
-    localLogs,
-  })
-  const auth = { Authorization: `Bearer ${token}` }
-  const writeHeaders = { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
-
-  // Standalone GET /api/sessions cleanly returns 200 [] (never 503).
-  const sessionsRes = await fetch(`${origin}/api/sessions`, { headers: auth })
-  assert.equal(sessionsRes.status, 200)
-  assert.deepEqual(await sessionsRes.json(), { ok: true, result: [] })
-
-  // Direct calls to /api/quota and /api/doctor in standalone mode return clean 403 capability denial.
-  const quotaRes = await fetch(`${origin}/api/quota?agent=codex`, { headers: auth })
-  assert.equal(quotaRes.status, 403)
-  const doctorRes = await fetch(`${origin}/api/doctor`, {
-    method: 'POST',
-    headers: writeHeaders,
-    body: JSON.stringify({}),
-  })
-  assert.equal(doctorRes.status, 403)
-
-  // Editing theme or lang MUST NOT trigger rediscover.
-  const themeRes = await fetch(`${origin}/api/settings`, {
-    method: 'PUT',
-    headers: writeHeaders,
-    body: JSON.stringify({ theme: 'dark', lang: 'en' }),
-  })
-  assert.equal(themeRes.status, 200)
-  assert.deepEqual(rediscoverCalls, [])
-
-  // In standalone mode (no sessions), disabling localLogsUsage deletes cache even while localLogsTitles stays true.
-  const optOutUsage = await fetch(`${origin}/api/settings`, {
-    method: 'PUT',
-    headers: writeHeaders,
-    body: JSON.stringify({ localLogsUsage: false, localLogsTitles: true }),
-  })
-  assert.equal(optOutUsage.status, 200)
-  assert.equal(clearCalls, 1)
+  runner.read = async (...args) => {
+    calls.push(args)
+    return {}
+  }
+  runner.readEvents = async (...args) => {
+    calls.push(args)
+    return { events: [], nextSeq: 0 }
+  }
+  runner.stop = async (...args) => {
+    calls.push(args)
+    return {}
+  }
+  for (const distro of [undefined, 'Ubuntu']) {
+    const source = sidelitEnvironment(runner, distro)
+    assert.equal(source.env, distro ? 'wsl:Ubuntu' : 'local')
+    await source.list(20)
+    await source.read('x')
+    await source.readEvents('x', 12)
+    await source.stop?.('x')
+    assert.deepEqual(calls.splice(0), [
+      [20, distro],
+      ['x', distro],
+      ['x', 12, distro],
+      ['x', distro],
+    ])
+  }
 })

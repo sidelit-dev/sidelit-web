@@ -1,16 +1,24 @@
 // The conversation of one round's agent, docked beside the stream or raised over it as a modal.
-import type { ContextFill } from '@shared/contract.ts'
-import { type Round, type Run, sessionKey } from '@shared/main-sessions.ts'
+import type { ContextFill, Session } from '@shared/contract.ts'
+import { type MainSession, type Round, type Run, sessionKey, sessionRuns } from '@shared/main-sessions.ts'
 import { cacheHitPercent } from '@shared/pricing.ts'
-import { ChevronDown, ChevronUp, Copy, Maximize2, Minimize2, X } from 'lucide-react'
+import { ChevronDown, ChevronLeft, ChevronUp, Copy, GitBranch, Maximize2, Minimize2, X } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
-import { Fragment, useEffect, useId, useLayoutEffect, useRef } from 'react'
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react'
 import { currentLocale, t } from '../i18n'
-import { agentDisplayName, compactModel, compactNumber, distroOf, formatTokens, runStatus } from '../store/format'
+import {
+  agentDisplayName,
+  compactModel,
+  compactNumber,
+  distroOf,
+  formatAge,
+  formatTokens,
+  runStatus,
+} from '../store/format'
 import type { AppStore } from '../store/useAppStore'
 import { ChatThread } from './ChatThread'
 import { AgentMark } from './icons'
-import { Dot, IconButton, StatusMark, Usd } from './kit'
+import { Dot, EnvTag, IconButton, StatusMark, Usd } from './kit'
 
 /** Holding an arrow key passes many rounds; only the one it rests on is read. */
 const LOAD_DELAY_MS = 120
@@ -38,8 +46,17 @@ function kindOf({ runs }: Round): string {
   return run.continuedFrom === null ? '' : t('flow.resumed')
 }
 
-/** Everything measured about the opened run, on one line. */
-function Facts({ run, context, onCopy }: { run: Run; context?: ContextFill } & Pick<InspectorProps, 'onCopy'>) {
+/** Everything measured about an opened run, on one line (shared by Inspector and Stage native view). */
+export function SessionFacts({
+  run,
+  context,
+  onCopy,
+  className = 'pr-3 pl-[var(--chat-pad)]',
+}: {
+  run: Run
+  context?: ContextFill
+  className?: string
+} & Pick<InspectorProps, 'onCopy'>) {
   const { usage, model, session, cost } = run
   const { id, effort } = session
   const cached = cacheHitPercent(usage)
@@ -72,7 +89,9 @@ function Facts({ run, context, onCopy }: { run: Run; context?: ContextFill } & P
     ),
   ].filter(Boolean)
   return (
-    <footer className="flex h-[38px] shrink-0 items-center gap-[5px] pr-3 pl-[var(--chat-pad)] text-[11px] whitespace-nowrap text-[var(--ink-4)]">
+    <footer
+      className={`flex h-[38px] shrink-0 items-center gap-[5px] text-[11px] whitespace-nowrap text-[var(--ink-4)] ${className}`}
+    >
       <div className="quiet-scroll flex min-w-0 flex-1 items-center gap-[5px] overflow-x-auto">
         {facts.map((fact, i) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: fixed order
@@ -141,13 +160,11 @@ export function Inspector(props: InspectorProps) {
   const heading = useRef<HTMLHeadingElement>(null)
   const leaving = useRef(false)
 
-  // Runs are new objects after every poll, which keeps a running agent's transcript moving.
+  // Lazily load ONLY the currently selected conversation, never eagerly fetching every peer in the round.
   useEffect(() => {
-    const timer = setTimeout(() => {
-      for (const { session } of runs) onLoad(session)
-    }, LOAD_DELAY_MS)
+    const timer = setTimeout(() => onLoad(run.session), LOAD_DELAY_MS)
     return () => clearTimeout(timer)
-  }, [runs, onLoad])
+  }, [run.session, onLoad])
 
   // One element serves both places. As a modal it traps focus and makes the page behind inert; docked, it is
   // opened by its attribute, because show() would pull the focus out of the stream.
@@ -189,6 +206,7 @@ export function Inspector(props: InspectorProps) {
     }
   }
   const lower = () => leave(dockable ? () => onModal(false) : onClose)
+  const canStopRun = run.session.origin !== 'native' && run.session.canStop !== false
 
   return (
     <dialog
@@ -256,15 +274,132 @@ export function Inspector(props: InspectorProps) {
           log={logs[key]}
           now={now}
           onLoad={onLoad}
-          onStop={run.session.canStop === false ? undefined : onStop}
+          onStop={canStopRun ? onStop : undefined}
           onCopy={onCopy}
         />
-        <Facts
+        <SessionFacts
           run={run}
           context={logs[key]?.turns.find((item) => item.n === run.n)?.context ?? run.context}
           onCopy={onCopy}
         />
       </div>
     </dialog>
+  )
+}
+
+/** Centered reading stage for a standalone native session or a coordinator's own conversation. */
+export function RootConversationPane({
+  root,
+  title,
+  project,
+  showHeader,
+  parentMain,
+  now,
+  reads,
+  logs,
+  onLoad,
+  onCopy,
+  onBackToParent,
+}: {
+  root: Session
+  title: string
+  project: string
+  showHeader: boolean
+  parentMain?: MainSession
+  now: number
+  reads: AppStore['collaboration']['reads']
+  logs: AppStore['collaboration']['logs']
+  onLoad: AppStore['collaboration']['onLoad']
+  onCopy: AppStore['collaboration']['onCopy']
+  onBackToParent?: () => void
+}) {
+  const key = sessionKey(root)
+  const runs = useMemo(() => sessionRuns(root), [root])
+  const lastRun = runs.at(-1)
+
+  useEffect(() => {
+    onLoad(root)
+  }, [root, onLoad])
+
+  if (!lastRun) return null
+  const log = logs[key]
+  const latestContext = log?.turns.at(-1)?.context ?? lastRun.context
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--canvas)]">
+      {showHeader && parentMain && onBackToParent && (
+        <div className="flex items-center gap-1.5 px-[calc(var(--gutter)+3px)] pt-3 text-[12px] text-[var(--ink-3)]">
+          <button
+            type="button"
+            onClick={onBackToParent}
+            title={t('stage.backTo', { title: parentMain.title })}
+            className="inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 font-medium text-[var(--ink-2)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--ink)]"
+          >
+            <ChevronLeft size={13} className="shrink-0" aria-hidden="true" />
+            <span className="max-w-[240px] truncate">{parentMain.title}</span>
+          </button>
+          <span aria-hidden="true" className="text-[var(--ink-4)]">
+            /
+          </span>
+          <span className="min-w-0 truncate text-[var(--ink-3)]">{title}</span>
+        </div>
+      )}
+      <div className="mx-auto flex min-h-0 w-full max-w-[820px] flex-1 flex-col">
+        {showHeader && (
+          <header className="shrink-0 border-b border-[var(--line)] px-[var(--gutter)] pt-5 pb-3.5">
+            <div className="flex items-center gap-2.5">
+              <AgentMark agent={root.agent} size={18} />
+              <h1 className="min-w-0 flex-1 truncate text-[16px] leading-[1.3] font-semibold tracking-[-0.02em] text-[var(--ink)]">
+                {title}
+              </h1>
+              {root.forkedFrom && <span className="tag tag-micro">{t('native.forkedFrom')}</span>}
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[var(--ink-3)]">
+              {project && (
+                <span className="truncate" title={root.cwd}>
+                  {project}
+                </span>
+              )}
+              {root.branch && (
+                <>
+                  {project && <Dot />}
+                  <span className="inline-flex items-center gap-1 font-mono text-[11.5px]">
+                    <GitBranch size={11} aria-hidden="true" />
+                    {root.branch}
+                  </span>
+                </>
+              )}
+              <Dot />
+              <span>{formatAge(root.updatedAt)}</span>
+              <EnvTag session={root} />
+            </div>
+            {root.hint && (
+              <p className="mt-2 text-[11.5px] text-[var(--ink-3)]">
+                {t('native.launchedFrom', { parent: root.hint.parentTitle || root.hint.selfKey })}
+              </p>
+            )}
+          </header>
+        )}
+
+        <div className="flex min-h-0 flex-1 flex-col [--chat-pad:var(--gutter)]">
+          <ChatThread
+            key={`${key}:${currentLocale()}`}
+            opened={lastRun}
+            read={reads[key]}
+            log={log}
+            now={root.status === 'idle' ? 0 : now}
+            onLoad={onLoad}
+            onStop={undefined}
+            onCopy={onCopy}
+          />
+          <SessionFacts
+            run={lastRun}
+            context={latestContext}
+            onCopy={onCopy}
+            className="border-t border-[var(--line)] px-[var(--gutter)]"
+          />
+        </div>
+      </div>
+    </div>
   )
 }

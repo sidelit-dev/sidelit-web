@@ -6,11 +6,11 @@ import path from 'node:path'
 import {
   AGENTS,
   type Capabilities,
-  type Discovery,
   type DoctorCheck,
   type QuotaReport,
   type QuotaSpendLimit,
   type QuotaWindow,
+  type SkillTargetId,
 } from '../shared/contract.ts'
 import { readCoreConfig, writeCoreConfig } from './core-config.ts'
 import { HttpError } from './errors.ts'
@@ -25,8 +25,8 @@ import {
   responseHeaders,
 } from './security.ts'
 import { createSessionService, projectDetail, projectPage, type SessionSource } from './sessions.ts'
-import { checkBrowserPath, loadSettings, saveSettings } from './settings.ts'
-import { type SidelitRunner, sidelitEnvironment } from './sidelit.ts'
+import { loadSettings, saveSettings } from './settings.ts'
+import { type SidelitRunner, type SkillAction, sidelitEnvironment } from './sidelit.ts'
 
 // Works from compiled dist/server/http.js (../client) and source server/http.ts (../dist/client).
 const DIST =
@@ -38,6 +38,8 @@ const SESSION_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 const MAX_CLEAN_DAYS = 3650
 const DOCTOR_PROBES = new Set(['auth', 'handshake'])
 const WRITE_BOUNDARIES = new Set(['workspace-sandbox', 'auto-mode', 'unrestricted'])
+const SKILL_TARGETS = new Set<SkillTargetId>(['claude', 'agents'])
+const SKILL_ACTIONS = new Set<SkillAction>(['install', 'update', 'uninstall'])
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -236,10 +238,17 @@ function sessionId(encoded: string): string {
   throw new HttpError(400, 'Invalid session id.')
 }
 
+function mapTranscriptError(err: unknown): never {
+  if (err instanceof HttpError) throw err
+  const message = err instanceof Error ? err.message : String(err)
+  if (/not found|ENOENT/i.test(message)) throw new HttpError(404, message)
+  if (/refusing to read/i.test(message)) throw new HttpError(403, message)
+  throw new HttpError(502, message)
+}
+
 export function createAppServer({
   runner,
-  discovery: initialDiscovery,
-  rediscover,
+  engineVersion = '0.0.0',
   externalSources = [],
   localLogs = createLocalLogsService(),
   disableLocalLogs = false,
@@ -247,46 +256,30 @@ export function createAppServer({
   token = generateToken(),
 }: {
   runner: SidelitRunner
-  discovery?: Discovery
-  rediscover?: (savedPath: string | null) => Promise<Discovery>
+  engineVersion?: string
   externalSources?: SessionSource[]
   localLogs?: LocalLogsService
   disableLocalLogs?: boolean
   settingsHome?: string
   token?: string
 }) {
-  let hasExplicitDiscovery = initialDiscovery !== undefined
-  let discovery: Discovery = initialDiscovery ?? { selected: null, candidates: [], versionMismatch: false }
   const local = sidelitEnvironment(runner)
   const enabledTargets = () => (process.platform === 'win32' ? loadSettings(settingsHome).settings.wslDistros : [])
   const sidelitSources = () => [local, ...enabledTargets().map(({ distro }) => sidelitEnvironment(runner, distro))]
-  const sources = (): SessionSource[] => {
-    const includeSidelit = hasExplicitDiscovery ? discovery.selected?.ok === true : externalSources.length === 0
-    return [...(includeSidelit ? sidelitSources() : []), ...externalSources]
-  }
-  const getHostTitles = (ownerKeys: string[]): Record<string, string> => {
-    if (disableLocalLogs) return {}
-    const { settings } = loadSettings(settingsHome)
-    if (!settings.localLogsTitles) return {}
-    return localLogs.getMatchedTitles(ownerKeys, enabledTargets())
-  }
-  let sessions = createSessionService(sources, { getHostTitles })
+  const sources = (): SessionSource[] => [...sidelitSources(), ...externalSources]
+  const localLogsEnabled = (): boolean => !disableLocalLogs && loadSettings(settingsHome).settings.localLogs === true
+  const sessions = createSessionService(sources, {
+    getNativeSessions: () => (localLogsEnabled() ? localLogs.getNativeSessions(enabledTargets()) : []),
+  })
   const capabilities = (): Capabilities => {
-    const available = discovery.selected?.ok === true
     const { settings } = loadSettings(settingsHome)
     return {
-      sessions: available || externalSources.length > 0,
-      stop: available && !!local.stop,
-      environments: available,
-      coreSettings: available,
-      localLogsUsage: !disableLocalLogs && settings.localLogsUsage === true,
-      localLogsTitles: !disableLocalLogs && settings.localLogsTitles === true,
-      ...(disableLocalLogs && { localLogsLocked: true }),
-      ...(externalSources.length > 0 && { externalSources: externalSources.map((s) => s.env) }),
+      localLogs: disableLocalLogs ? 'locked' : settings.localLogs ? 'on' : 'off',
+      coreSettings: runner.hasCore?.() ?? true,
+      externalSources: externalSources.map((source) => source.env),
     }
   }
   let boundPort = 0
-  let discoverSeq = 0
 
   /** Accept only enabled session sources (local, enabled WSL, and CLI-registered external sources). */
   const sourceOf = (env: unknown = 'local'): SessionSource => {
@@ -297,13 +290,19 @@ export function createAppServer({
 
   /** Quota and Doctor belong strictly to local and enabled WSL sidelit environments. */
   const sidelitSourceOf = (env: unknown = 'local') => {
-    if (hasExplicitDiscovery && discovery.selected?.ok !== true) {
-      throw new HttpError(403, 'sidelit core is not available.')
-    }
     if (env === local.env) return local
     const source = sidelitSources().find((candidate) => candidate.env === env)
     if (!source) throw new HttpError(403, 'Environment is not enabled in settings.')
     return source
+  }
+
+  const readNative = async (id: string) => {
+    if (!localLogsEnabled()) throw new HttpError(403, 'Local log reading is disabled.')
+    try {
+      return await localLogs.readTranscript(id, enabledTargets())
+    } catch (err) {
+      return mapTranscriptError(err)
+    }
   }
 
   /** `:id` stands for a session. */
@@ -313,24 +312,33 @@ export function createAppServer({
       return {
         platform: process.platform,
         capabilities: capabilities(),
-        discovery,
         settings,
         settingsPath,
+        engineVersion,
         settingsError: loadError,
         quotaCache: projectQuotaCache(runner.getQuotaCache()),
         modelsCache: loadModelsCache(settingsHome),
       }
     },
     'GET /api/sessions': () => sessions.list(),
-    'GET /api/sessions/:id': async ({ id, query }) =>
-      projectDetail(await sourceOf(query.get('env') ?? undefined).read(id)),
+    'GET /api/sessions/:id': async ({ id, query }) => {
+      if (id.startsWith('nat-')) return projectDetail((await readNative(id)).detail)
+      return projectDetail(await sourceOf(query.get('env') ?? undefined).read(id))
+    },
     'GET /api/sessions/:id/events': async ({ id, query }) => {
       const since = Number(query.get('since') ?? 0)
       if (!Number.isInteger(since) || since < 0) throw new HttpError(400, 'since must be a non-negative integer.')
+      if (id.startsWith('nat-')) {
+        const { events } = await readNative(id)
+        const slice = since < events.length ? events.slice(since) : []
+        const projected = projectPage({ events: slice, nextSeq: events.length })
+        return { events: projected.events, nextSeq: events.length, more: false }
+      }
       return projectPage(await sourceOf(query.get('env') ?? undefined).readEvents(id, since))
     },
     'POST /api/sessions/:id/stop': async ({ id, body }) => {
       if (body.confirm !== true) throw new HttpError(400, 'Stopping a session requires { "confirm": true }.')
+      if (id.startsWith('nat-')) throw new HttpError(403, 'Native sessions cannot be stopped from the dashboard.')
       const source = sourceOf(body.env)
       if (!source.stop) throw new HttpError(403, 'This environment does not support stopping sessions.')
       await source.stop(id)
@@ -338,15 +346,29 @@ export function createAppServer({
       return {}
     },
     'GET /api/usage': ({ query }) => {
-      if (disableLocalLogs) {
-        return { enabled: false, scanning: false, snapshot: null }
-      }
-      const { settings } = loadSettings(settingsHome)
-      if (!settings.localLogsUsage) {
+      if (!localLogsEnabled()) {
         return { enabled: false, scanning: false, snapshot: null }
       }
       const refresh = query.get('refresh') === '1' || query.get('refresh') === 'true'
       return localLogs.getUsage(refresh, enabledTargets())
+    },
+    'GET /api/skill': () => runner.getSkillStatus(),
+    'POST /api/skill': ({ body }) => {
+      if (body.confirm !== true) throw new HttpError(400, 'Skill changes require { "confirm": true }.')
+      if (typeof body.target !== 'string' || !SKILL_TARGETS.has(body.target as SkillTargetId)) {
+        throw new HttpError(400, 'target must be "claude" or "agents".')
+      }
+      if (typeof body.action !== 'string' || !SKILL_ACTIONS.has(body.action as SkillAction)) {
+        throw new HttpError(400, 'action must be "install", "update", or "uninstall".')
+      }
+      if (typeof body.stamp !== 'string' || !body.stamp.trim()) {
+        throw new HttpError(400, 'stamp must be a non-empty string.')
+      }
+      return runner.runSkillAction({
+        target: body.target as SkillTargetId,
+        action: body.action as SkillAction,
+        stamp: body.stamp.trim(),
+      })
     },
     'GET /api/quota': async ({ query }) => {
       const agent = AGENTS.find((name) => name === query.get('agent'))
@@ -380,28 +402,17 @@ export function createAppServer({
       return mergeModelsCache(agents, settingsHome)
     },
     'PUT /api/settings': async ({ body }) => {
-      const previousPath = loadSettings(settingsHome).settings.sidelitPath
-      checkBrowserPath(body.sidelitPath, previousPath, discovery.candidates)
       const { settings, path: settingsPath } = saveSettings(body, settingsHome)
-      if (rediscover && settings.sidelitPath !== previousPath) {
-        const seq = ++discoverSeq
-        const next = await rediscover(settings.sidelitPath)
-        if (seq === discoverSeq) {
-          const pathChanged = next.selected?.path !== discovery.selected?.path
-          discovery = next
-          hasExplicitDiscovery = true
-          if (pathChanged) sessions = createSessionService(sources, { getHostTitles })
-          runner.setPaths(discovery.selected?.path ?? null, discovery.selected?.wslPath ?? null)
-        }
-      }
-      const caps = capabilities()
-      const hasSessionCapability = caps.sessions || (!hasExplicitDiscovery && externalSources.length === 0)
       await localLogs.onSettingsChanged({
-        ...settings,
-        localLogsUsage: !disableLocalLogs && settings.localLogsUsage === true,
-        localLogsTitles: !disableLocalLogs && settings.localLogsTitles === true && hasSessionCapability,
+        localLogs: !disableLocalLogs && settings.localLogs === true,
+        wslDistros: process.platform === 'win32' ? settings.wslDistros : [],
       })
-      return { settings, settingsPath, discovery, capabilities: caps }
+      return {
+        capabilities: capabilities(),
+        settings,
+        settingsPath,
+        engineVersion,
+      }
     },
   }
 

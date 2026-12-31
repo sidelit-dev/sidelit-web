@@ -8,7 +8,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { readCoreConfig, writeCoreConfig } from '../server/core-config.ts'
-import { discoverSidelit } from '../server/discovery.ts'
+import { resolveEngine } from '../server/discovery.ts'
 import { HttpError } from '../server/errors.ts'
 import { createSidelitRunner } from '../server/sidelit.ts'
 
@@ -112,25 +112,16 @@ test('writeCoreConfig validates via sidelit help --json, enforces expectedHash, 
   assert.equal(await fs.readFile(configPath, 'utf8'), updatedRaw)
 })
 
-test('a configured sidelit path that does not exist is reported instead of falling back to another install', async (t) => {
-  const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sidelit-web-home-'))
-  t.after(() => fs.rm(homeDir, { recursive: true, force: true }))
+test('resolveEngine uses the bundled sidelit engine by default and fails fast on a missing explicit override', async (t) => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sidelit-web-engine-'))
+  t.after(() => fs.rm(tempDir, { recursive: true, force: true }))
 
-  const installed = path.join(homeDir, '.agents', 'skills', 'sidelit', 'scripts')
-  await fs.mkdir(installed, { recursive: true })
-  await fs.writeFile(
-    path.join(installed, 'sidelit.mjs'),
-    `console.log(JSON.stringify({ ok: true, result: { version: '1.2.3' } }))`,
-    'utf8',
-  )
-  const automatic = await discoverSidelit({ homeDir })
-  assert.equal(automatic.candidates.length, 1)
-  assert.equal(automatic.selected?.version, '1.2.3')
+  const bundled = await resolveEngine()
+  assert.ok(bundled.scriptPath.endsWith('sidelit.mjs'))
+  assert.match(bundled.version, /^\d+\.\d+\.\d+/)
 
-  const missing = path.join(homeDir, 'does-not-exist.mjs')
-  const pinned = await discoverSidelit({ explicitPath: missing, homeDir, includeSibling: false })
-  assert.equal(pinned.selected, null)
-  assert.match(pinned.candidates[0].error ?? '', /does not exist/)
+  const missing = path.join(tempDir, 'does-not-exist.mjs')
+  await assert.rejects(() => resolveEngine(missing), /does not exist|not found/i)
 })
 
 test('spawning bin/sidelit-web.ts inside a nested SIDELIT_SESSION exits non-zero immediately', async () => {

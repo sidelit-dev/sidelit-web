@@ -1,5 +1,6 @@
-// The only module that runs sidelit.mjs and wsl.mjs: fixed commands in, plain --json results or HttpErrors out.
+// The only module that runs sidelit.mjs, wsl.mjs, and tools/install.mjs: fixed commands in, plain --json results or HttpErrors out.
 import { type ChildProcess, spawn } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,6 +13,9 @@ import type {
   ListedSession,
   QuotaReport,
   SessionDetail,
+  SkillStatusPayload,
+  SkillTargetId,
+  SkillTargetStatus,
 } from '../shared/contract.ts'
 import { HttpError } from './errors.ts'
 import type { SessionSource } from './sessions.ts'
@@ -22,8 +26,11 @@ const PROBE_TIMEOUT_MS = 35_000
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024
 const NOT_INSTALLED = /not found on PATH|not installed/i
 const NODE_SCRIPT_EXT = /\.(?:m?js|cjs|ts)$/i
+const SEMVER = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
 
 export const EXTERNAL_SOURCE_NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/i
+
+export type SkillAction = 'install' | 'update' | 'uninstall'
 
 export type Envelope<T = unknown> = { ok: true; result: T } | { ok: false; error: { code?: string; message: string } }
 
@@ -34,6 +41,98 @@ interface ExecOptions {
 
 interface RunOptions extends ExecOptions {
   distro?: string
+}
+
+interface InstallerStatusTarget {
+  folder: string
+  path: string
+  state: 'absent' | 'installed' | 'linked' | 'blocked'
+  installedVersion?: string
+  stamp: string
+  reason?: string
+}
+
+interface InstallerStatusResult {
+  bundledVersion: string
+  targets: InstallerStatusTarget[]
+}
+
+function ownerDigest(raw: string): string {
+  return crypto.hash('sha256', `sidelit-owner-v1:${raw}`).slice(0, 16)
+}
+
+function pathKey(dir: string): string {
+  const resolved = path.resolve(dir)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function resolveSkillFolder(target: SkillTargetId): string {
+  if (target === 'claude') {
+    return path.resolve(process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), '.claude'), 'skills')
+  }
+  return path.resolve(os.homedir(), '.agents', 'skills')
+}
+
+export function compareSemver(a: string, b: string): number | null {
+  const ma = SEMVER.exec(a.trim())
+  const mb = SEMVER.exec(b.trim())
+  if (!ma || !mb) return null
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(ma[i]) - Number(mb[i])
+    if (diff !== 0) return Math.sign(diff)
+  }
+  const preA = ma[4]
+  const preB = mb[4]
+  if (!preA && !preB) return 0
+  if (!preA) return 1
+  if (!preB) return -1
+  const partsA = preA.split('.')
+  const partsB = preB.split('.')
+  for (let i = 0; i < Math.max(partsA.length, partsB.length); i += 1) {
+    const pa = partsA[i]
+    const pb = partsB[i]
+    if (pa === undefined) return -1
+    if (pb === undefined) return 1
+    if (pa === pb) continue
+    const numA = /^\d+$/.test(pa)
+    const numB = /^\d+$/.test(pb)
+    if (numA && numB) return Math.sign(Number(pa) - Number(pb))
+    if (numA) return -1
+    if (numB) return 1
+    return pa < pb ? -1 : 1
+  }
+  return 0
+}
+
+function refineSkillState(
+  state: InstallerStatusTarget['state'],
+  installedVersion: string | undefined,
+  bundledVersion: string,
+): SkillTargetStatus['state'] {
+  if (state !== 'installed') return state
+  if (!installedVersion) return 'outdated'
+  const cmp = compareSemver(installedVersion, bundledVersion)
+  if (cmp === null || cmp < 0) return 'outdated'
+  if (cmp > 0) return 'newer'
+  return 'installed'
+}
+
+function findInstallScript(packageRoot: string | null, sidelitPath: string | null): string | null {
+  if (packageRoot) {
+    const candidate = path.join(packageRoot, 'tools', 'install.mjs')
+    if (fs.existsSync(candidate)) return candidate
+  }
+  if (sidelitPath) {
+    let probe = path.dirname(path.resolve(sidelitPath))
+    for (let i = 0; i < 4; i += 1) {
+      const candidate = path.join(probe, 'tools', 'install.mjs')
+      if (fs.existsSync(candidate)) return candidate
+      const parent = path.dirname(probe)
+      if (parent === probe) break
+      probe = parent
+    }
+  }
+  return null
 }
 
 function killTree(child: ChildProcess): void {
@@ -120,6 +219,16 @@ export function execSidelitJson<T = unknown>(
   return execJsonCommand<T>(process.execPath, [script, ...args, '--json'], 'sidelit', options)
 }
 
+/** Converts raw CLI `nativeId` into a server-safe `selfKey` digest and strips `nativeId` before leaving the transport. */
+function normalizeListedSession(raw: ListedSession & { nativeId?: unknown }): ListedSession {
+  const { nativeId, ...rest } = raw
+  if (typeof rest.selfKey === 'string' && rest.selfKey) return rest
+  if (typeof nativeId === 'string' && nativeId.length > 0) {
+    return { ...rest, selfKey: ownerDigest(nativeId) }
+  }
+  return rest
+}
+
 /** Read-only external CLI source configured via `--source <name>=<path>` (never exposes `stop`). */
 export function externalCliSource(name: string, commandPath: string): SessionSource {
   const run = async <T>(args: string[]): Promise<T> => {
@@ -136,7 +245,17 @@ export function externalCliSource(name: string, commandPath: string): SessionSou
 
   return {
     env: `ext:${name}`,
-    list: (limit) => run<{ sessions: ListedSession[] }>(['list', '--all', '--limit', String(limit)]),
+    list: async (limit) => {
+      const result = await run<{ sessions: Array<ListedSession & { nativeId?: unknown }> }>([
+        'list',
+        '--all',
+        '--limit',
+        String(limit),
+      ])
+      return {
+        sessions: Array.isArray(result?.sessions) ? result.sessions.map(normalizeListedSession) : [],
+      }
+    },
     read: (id) => run<SessionDetail>(['read', id]),
     readEvents: (id, since) => run<EventPage>(['read', id, '--events', '--since', String(since)]),
   }
@@ -166,9 +285,11 @@ export function sidelitEnvironment(runner: SidelitRunner, distro?: string): Side
 export function createSidelitRunner({
   sidelitPath,
   wslPath = null,
+  packageRoot = null,
 }: {
   sidelitPath: string | null
   wslPath?: string | null
+  packageRoot?: string | null
 }) {
   const quotasInFlight = new Map<string, Promise<QuotaReport>>()
   const quotaCache = new Map<string, QuotaReport>()
@@ -176,7 +297,7 @@ export function createSidelitRunner({
   const exec = <T>(args: string[], { distro, ...opts }: RunOptions = {}): Promise<Envelope<T>> => {
     const script = distro ? wslPath : sidelitPath
     if (!script || !fs.existsSync(script)) {
-      const hint = 'sidelit.mjs not found. Choose an install in Settings or pass --sidelit.'
+      const hint = 'sidelit.mjs not found. Reinstall sidelit-web or pass --sidelit.'
       throw new HttpError(503, distro ? 'wsl.mjs was not found next to sidelit.mjs.' : hint)
     }
     return execSidelitJson<T>(script, distro ? [distro, ...args] : args, opts)
@@ -196,20 +317,96 @@ export function createSidelitRunner({
     return { ...report, missing: NOT_INSTALLED.test(report.error ?? ''), checkedAt: new Date().toISOString() }
   }
 
-  return {
-    setPaths(nextSidelit: string | null, nextWsl: string | null): void {
-      if (nextSidelit !== sidelitPath || nextWsl !== wslPath) {
-        quotaCache.clear()
+  const requireInstallScript = (): string => {
+    const installScript = findInstallScript(packageRoot, sidelitPath)
+    if (!installScript) throw new HttpError(503, 'sidelit skill installer (tools/install.mjs) was not found.')
+    return installScript
+  }
+
+  const getSkillStatus = async (): Promise<SkillStatusPayload> => {
+    const installScript = requireInstallScript()
+    const envelope = await execJsonCommand<InstallerStatusResult>(
+      process.execPath,
+      [installScript, '--status', '--json'],
+      'sidelit-install',
+    )
+    if (!envelope.ok) throw new HttpError(502, envelope.error.message)
+    const { bundledVersion = '', targets: rawTargets = [] } = envelope.result ?? {}
+    const claudeKey = pathKey(resolveSkillFolder('claude'))
+    const agentsKey = pathKey(resolveSkillFolder('agents'))
+    const used = new Set<SkillTargetId>()
+    const targets: SkillTargetStatus[] = rawTargets.map((entry, index) => {
+      const entryKey = pathKey(entry.folder)
+      let id: SkillTargetId
+      if (entryKey === claudeKey && !used.has('claude')) id = 'claude'
+      else if (entryKey === agentsKey && !used.has('agents')) id = 'agents'
+      else id = index === 0 && !used.has('claude') ? 'claude' : 'agents'
+      used.add(id)
+      return {
+        id,
+        folder: entry.folder,
+        path: entry.path,
+        state: refineSkillState(entry.state, entry.installedVersion, bundledVersion),
+        ...(entry.installedVersion !== undefined && { installedVersion: entry.installedVersion }),
+        stamp: entry.stamp,
+        ...(entry.reason !== undefined && { reason: entry.reason }),
       }
-      sidelitPath = nextSidelit
-      wslPath = nextWsl
-    },
+    })
+    return { bundledVersion, targets }
+  }
+
+  const runSkillAction = async ({
+    target,
+    action,
+    stamp,
+  }: {
+    target: SkillTargetId
+    action: SkillAction
+    stamp: string
+  }): Promise<SkillStatusPayload> => {
+    const installScript = requireInstallScript()
+    const folder = resolveSkillFolder(target)
+    if (action === 'install' || action === 'update') {
+      const current = await getSkillStatus()
+      const existing = current.targets.find((entry) => entry.id === target)
+      if (existing?.state === 'newer') {
+        throw new HttpError(400, 'Installed sidelit skill is newer than the bundled version; refusing to downgrade.')
+      }
+    }
+    const args = [
+      installScript,
+      '--to',
+      folder,
+      ...(action === 'uninstall' ? ['--uninstall'] : []),
+      '--expect-stamp',
+      stamp,
+      '--json',
+    ]
+    const envelope = await execJsonCommand(process.execPath, args, 'sidelit-install')
+    if (!envelope.ok) {
+      const { code, message } = envelope.error
+      if (code === 'conflict') throw new HttpError(409, message)
+      if (code === 'blocked' || code === 'usage') throw new HttpError(400, message)
+      throw new HttpError(502, message)
+    }
+    return getSkillStatus()
+  }
+
+  return {
+    hasCore: (): boolean => Boolean(sidelitPath),
 
     /** Includes where the core config lives and what is wrong with it. */
     help: (env?: Record<string, string>) => run<{ configPath: string; configError?: string }>(['help'], { env }),
 
-    list: (limit: number, distro?: string) =>
-      run<{ sessions: ListedSession[] }>(['list', '--all', '--limit', String(limit)], { distro }),
+    list: async (limit: number, distro?: string) => {
+      const result = await run<{ sessions: Array<ListedSession & { nativeId?: unknown }> }>(
+        ['list', '--all', '--limit', String(limit)],
+        { distro },
+      )
+      return {
+        sessions: Array.isArray(result?.sessions) ? result.sessions.map(normalizeListedSession) : [],
+      }
+    },
 
     read: (id: string, distro?: string) => run<SessionDetail>(['read', id, '--full'], { distro }),
 
@@ -227,6 +424,9 @@ export function createSidelitRunner({
       run<{ agents: Array<AgentModelsReport & { agent: string }> }>(agent ? ['models', agent] : ['models'], {
         timeoutMs: PROBE_TIMEOUT_MS,
       }),
+
+    getSkillStatus,
+    runSkillAction,
 
     getQuotaCache: (): Record<string, QuotaReport> => Object.fromEntries(quotaCache),
 

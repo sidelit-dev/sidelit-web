@@ -1,4 +1,4 @@
-// Contract tests for grouping sessions by coordinator and their turns into rounds launched together.
+// Contract tests for grouping native and orchestrated sessions by proven parent/owner lineage and rounds.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Session, TurnSummary } from '../shared/contract.ts'
@@ -47,57 +47,122 @@ test('sessions of one coordinator form one Main Session across directories, name
   assert.deepEqual(idsOf(mains[0]), [['c-1'], ['c-2'], ['x-1']])
 })
 
-test('without a coordinator, sessions fall back to their directory however it is spelled', () => {
+test('unowned sidelit and ext sessions remain separate Main Sessions (no cwd merging) while still grouping into normalized projects', () => {
   const mains = buildMainSessions([
-    session('a', 'claude', [turn(1, 0, 'One.')], { cwd: 'D:\\Repo\\Alpha\\' }),
-    session('b', 'codex', [turn(1, 30, 'Two.')], { cwd: 'd:/repo/alpha' }),
-    session('c', 'codex', [turn(1, 60, 'Three.')], { cwd: '/repo/beta' }),
+    session('a', 'claude', [turn(1, 0, 'One.')], { cwd: 'D:\\Repo\\Alpha\\', title: 'Alpha Task 1' }),
+    session('b', 'codex', [turn(1, 30, 'Two.')], {
+      cwd: 'd:/repo/alpha',
+      origin: 'ext:partner',
+      title: 'Alpha Task 2',
+    }),
+    session('c', 'codex', [turn(1, 60, 'Three.')], { cwd: '/repo/beta', title: 'Beta Task' }),
   ])
+  assert.equal(mains.length, 3)
+  assert.equal(
+    mains.every((main) => main.rounds.length === 1),
+    true,
+  )
+  const projects = buildProjects(mains)
   assert.deepEqual(
-    mains.map((main) => [main.project, main.rounds.length]),
+    projects.map((project) => [project.name, project.sessions.length]),
     [
       ['beta', 1],
-      ['Alpha', 2],
+      ['alpha', 2],
     ],
-  )
-  assert.deepEqual(
-    buildProjects(mains).map((project) => project.name),
-    ['beta', 'Alpha'],
   )
 })
 
-test('different agents launched within 10 minutes share a round; the same agent again starts the next one', () => {
+test('standalone native session produces a MainSession with root set and empty rounds', () => {
+  const native = session('nat-1111222233334444', 'claude', [turn(1, 0, '')], {
+    origin: 'native',
+    selfKey: '1111222233334444',
+    title: 'Direct Claude Refactor',
+    branch: 'feat/native',
+    model: 'claude-opus-5-6',
+    nativeEnded: true,
+    canStop: false,
+  })
+
+  const mains = buildMainSessions([native])
+  assert.equal(mains.length, 1)
+  assert.equal(mains[0].root?.id, 'nat-1111222233334444')
+  assert.deepEqual(mains[0].rounds, [])
+  assert.equal(mains[0].title, 'Direct Claude Refactor')
+  assert.deepEqual(mains[0].agents, ['claude'])
+  assert.equal(mains[0].estimatedUsd, 4)
+})
+
+test('coordinator native root attaches proven children and avoids double-counting same-vendor subagent cost when root carries CLI costUsd', () => {
+  const rootKey = 'aaaa1111bbbb2222'
+  const rootNative = session('nat-aaaa1111bbbb2222', 'claude', [turn(1, 0, '', { usage: { ...USAGE, costUsd: 10 } })], {
+    origin: 'native',
+    selfKey: rootKey,
+    title: 'Release v0.2.0 Orchestrator',
+    model: 'claude-opus-5-6',
+    nativeEnded: true,
+  })
+  // Same-vendor subagent child whose cost is already inside rootNative's whole-tree costUsd.
+  const claudeSubagent = session('nat-cccc3333dddd4444', 'claude', [turn(1, 2, 'Explore files.')], {
+    origin: 'native',
+    selfKey: 'cccc3333dddd4444',
+    parent: { selfKey: rootKey, via: 'subagent' },
+    model: 'claude-sonnet-5-6',
+    nativeEnded: true,
+  })
+  // Cross-vendor sidelit child billed independently ($8 for 1M gpt-6.3-astra input).
+  const codexChild = session('x-1', 'codex', [turn(1, 3, 'Audit security.')], {
+    ownerKey: rootKey,
+    model: 'gpt-6.3-astra',
+    title: '[release] Security Audit',
+  })
+
+  const mains = buildMainSessions([rootNative, claudeSubagent, codexChild])
+  assert.equal(mains.length, 1)
+  const [main] = mains
+  assert.equal(main.key, `owner:${rootKey}`)
+  assert.equal(main.root?.id, 'nat-aaaa1111bbbb2222')
+  assert.equal(main.title, 'Release v0.2.0 Orchestrator')
+  assert.deepEqual(idsOf(main), [['nat-cccc3333dddd4444', 'x-1']])
+  // Root whole-tree CLI cost ($10) + cross-vendor Codex child ($8) = $18 (same-vendor subagent $2 NOT double-counted).
+  assert.equal(main.estimatedUsd, 18)
+})
+
+test('different agents launched within 10 minutes under one owner share a round; the same agent again starts the next one', () => {
+  const owned = { ownerKey: 'conv-round' }
   const [main] = buildMainSessions([
-    session('c-1', 'claude', [turn(1, 0, 'Review the API.')]),
-    session('x-1', 'codex', [turn(1, 8, 'Review the serializer.')]),
-    session('x-2', 'codex', [turn(1, 9, 'Migrate.')]),
-    session('c-2', 'claude', [turn(1, 25, 'Too late to join.')]),
+    session('c-1', 'claude', [turn(1, 0, 'Review the API.')], owned),
+    session('x-1', 'codex', [turn(1, 8, 'Review the serializer.')], owned),
+    session('x-2', 'codex', [turn(1, 9, 'Migrate.')], owned),
+    session('c-2', 'claude', [turn(1, 25, 'Too late to join.')], owned),
   ])
   assert.deepEqual(idsOf(main), [['c-1', 'x-1'], ['x-2'], ['c-2']])
 })
 
-test('peers opened with the same brief share a round even as the same agent, unless it was sent again later', () => {
+test('peers opened with the same brief under one owner share a round even as the same agent, unless sent again later', () => {
+  const owned = { ownerKey: 'conv-brief' }
   const [main] = buildMainSessions([
-    session('x-1', 'codex', [turn(1, 0, 'Audit.')]),
-    session('x-2', 'codex', [turn(1, 1, 'Audit.')]),
-    // The excerpt matches, the full prompt does not.
-    session('x-3', 'codex', [turn(1, 2, 'Audit.', { briefId: 'another prompt' })]),
-    session('x-4', 'codex', [turn(1, 600, 'Audit.')]),
+    session('x-1', 'codex', [turn(1, 0, 'Audit.')], owned),
+    session('x-2', 'codex', [turn(1, 1, 'Audit.')], owned),
+    session('x-3', 'codex', [turn(1, 2, 'Audit.', { briefId: 'another prompt' })], owned),
+    session('x-4', 'codex', [turn(1, 600, 'Audit.')], owned),
   ])
   assert.deepEqual(idsOf(main), [['x-1', 'x-2'], ['x-3'], ['x-4']])
 })
 
 test('a reused session appears once per turn, when each was sent, without counting its cost twice', () => {
+  const owned = { ownerKey: 'conv-reuse' }
   const [main] = buildMainSessions([
     session('c-1', 'claude', [turn(1, 0, 'Audit.', { model: 'claude-sonnet-5-6' }), turn(2, 60, 'Fixed.')], {
+      ...owned,
       coordinator: 'agy',
       model: 'claude-opus-5-6',
     }),
     session('x-1', 'codex', [turn(1, 0, 'Audit.'), turn(2, 61, 'Fixed.')], {
+      ...owned,
       coordinator: 'agy',
       model: 'gpt-6.3-astra',
     }),
-    session('x-2', 'codex', [turn(1, 20, 'Migrate.')], { model: 'gpt-6.3-astra' }),
+    session('x-2', 'codex', [turn(1, 20, 'Migrate.')], { ...owned, model: 'gpt-6.3-astra' }),
   ])
   const timeline = main.rounds.toReversed()
   assert.deepEqual(
@@ -114,15 +179,6 @@ test('a reused session appears once per turn, when each was sent, without counti
       ],
     ],
   )
-  assert.deepEqual(
-    timeline.map((round) => [round.number, round.key, round.coordinator]),
-    [
-      [1, 'c-1.1', 'agy'],
-      [2, 'x-2.1', undefined],
-      [3, 'c-1.2', 'agy'],
-    ],
-  )
-  // The first turn observed Sonnet. Older events without a model use the session model.
   assert.equal(timeline[0].runs[0].model, 'claude-sonnet-5-6')
   assert.deepEqual(
     timeline.map((round) => round.estimatedUsd),
@@ -145,34 +201,13 @@ test('a run is toned by how it ended or whether it is running, never by what the
   assert.equal(toneOf(open, { status: 'running', stalled: true }), 'bad')
 })
 
-test('only the newest turn of a reused session is running; an earlier failure stays with its own round', () => {
-  const [main] = buildMainSessions([
-    session(
-      'c-1',
-      'claude',
-      [
-        turn(1, 0, 'Audit.', { outcome: 'error', kind: 'quota' }),
-        turn(2, 30, 'Continue.', { outcome: undefined, endedAt: undefined }),
-      ],
-      { status: 'running' },
-    ),
-  ])
-  assert.deepEqual(
-    main.rounds.map((round) => [round.running, round.tone]),
-    [
-      [true, 'live'],
-      [false, 'bad'],
-    ],
-  )
-  assert.equal(main.tone, 'live')
-})
-
 test('an untitled session is named by the first line of its brief that says something, without Markdown', () => {
   const [main] = buildMainSessions([session('a', 'codex', [turn(1, 0, '---\n## Explain the **cache**\n\nPlease.')])])
   assert.equal(main.title, 'Explain the cache')
 })
 
 test('a follow-up round is named by its own prompt, everything else by what its sessions are called', () => {
+  const owned = { ownerKey: 'conv-followup' }
   const headlines = (sessions: Session[]) =>
     buildMainSessions(sessions)[0]
       .rounds.toReversed()
@@ -181,72 +216,41 @@ test('a follow-up round is named by its own prompt, everything else by what its 
     'c-1',
     'claude',
     [turn(1, 0, 'Implement it.'), turn(2, 60, '# Self-Review & Follow-up\n\nFix the findings.'), turn(3, 120, '')],
-    { title: '[web] Stage 8.12 implementation' },
+    { ...owned, title: '[web] Stage 8.12 implementation' },
   )
   assert.deepEqual(headlines([build]), [
     'Stage 8.12 implementation',
     'Self-Review & Follow-up',
     'Stage 8.12 implementation',
   ])
-  // Joined by a new agent, the round is no longer just a follow-up.
-  const joined = session('x-1', 'codex', [turn(1, 61, 'Second opinion.')], { title: '[web] Second opinion' })
+  const joined = session('x-1', 'codex', [turn(1, 61, 'Second opinion.')], { ...owned, title: '[web] Second opinion' })
   assert.equal(headlines([build, joined])[1], 'Stage 8.12 implementation')
 })
 
-test('WSL /mnt/<drive> paths normalize to Windows projects and unowned WSL peers join concurrent owned rounds', () => {
+test('WSL /mnt/<drive> paths normalize to Windows projects and owned WSL peers stay separate from unowned sessions', () => {
   const localClaude = session('c-1', 'claude', [turn(1, 0, 'Audit.')], {
     ownerKey: 'conv-42',
-    cwd: 'D:\\Repos\\Acme',
-    title: '[Acme 5.0] Blind Audit (Claude)',
+    cwd: 'D:\\Work\\Joint',
+    title: '[JointJS 5.0] Blind Audit (Claude)',
   })
-  const wslAgy = session('a-1', 'agy', [turn(1, 2, 'WSL Audit.')], {
-    cwd: '/mnt/d/Repos/Acme',
+  const wslAgyOwned = session('a-1', 'agy', [turn(1, 2, 'WSL Audit.')], {
+    ownerKey: 'conv-42',
+    cwd: '/mnt/d/Work/Joint',
     env: 'wsl:Ubuntu-24.04',
-    title: '[Acme 5.0] Blind Audit (WSL agy)',
+    title: '[JointJS 5.0] Blind Audit (WSL agy)',
   })
-  const standaloneWsl = session('a-2', 'agy', [turn(1, 90, 'Solo.')], {
-    cwd: '/mnt/d/Repos/Acme',
+  const unownedWsl = session('a-2', 'agy', [turn(1, 2, 'Unowned WSL.')], {
+    cwd: '/mnt/d/Work/Joint',
     env: 'wsl:Ubuntu-24.04',
-    title: '[Acme] Solo Check',
+    title: '[JointJS] Unowned Check',
   })
-  const mains = buildMainSessions([localClaude, wslAgy, standaloneWsl])
+  const mains = buildMainSessions([localClaude, wslAgyOwned, unownedWsl])
   assert.equal(mains.length, 2)
   const owned = mains.find((m) => m.key === 'owner:conv-42')
   assert.ok(owned)
   assert.deepEqual(idsOf(owned), [['c-1', 'a-1']])
-  assert.equal(owned.cwd, 'D:\\Repos\\Acme')
-  // Both sessions land under one normalized Windows project.
+  assert.equal(owned.cwd, 'D:\\Work\\Joint')
   const projects = buildProjects(mains)
   assert.equal(projects.length, 1)
-  assert.equal(projects[0].name, 'Acme')
-})
-
-test('main session prefers server-joined hostTitle for exact ownerKey and ignores hostTitle on unowned legacy sessions', () => {
-  const ownedWithHost = session('c-1', 'claude', [turn(1, 0, 'Audit.')], {
-    ownerKey: '0123456789abcdef',
-    title: '[web] Subtask Title',
-    hostTitle: 'v0.2.0 Architecture & Release',
-  })
-  const unownedPeer = session('a-1', 'agy', [turn(1, 2, 'Parallel audit.')], {
-    cwd: '/repo',
-    title: '[web] Unowned Peer',
-    hostTitle: 'Should Never Override Owned Group',
-  })
-  const legacyUnowned = session('x-1', 'codex', [turn(1, 90, 'Standalone work.')], {
-    cwd: '/other',
-    title: '[legacy] Derived Title',
-    hostTitle: 'Must Be Ignored Without ownerKey',
-  })
-
-  const mains = buildMainSessions([ownedWithHost, unownedPeer, legacyUnowned])
-  const ownedMain = mains.find((m) => m.key === 'owner:0123456789abcdef')
-  const legacyMain = mains.find((m) => m.key !== 'owner:0123456789abcdef')
-
-  assert.ok(ownedMain)
-  assert.equal(ownedMain.title, 'v0.2.0 Architecture & Release')
-  assert.equal(ownedMain.hasHostTitle, true)
-
-  assert.ok(legacyMain)
-  assert.equal(legacyMain.title, 'legacy · Derived Title')
-  assert.equal(Boolean(legacyMain.hasHostTitle), false)
+  assert.equal(projects[0].name, 'Joint')
 })

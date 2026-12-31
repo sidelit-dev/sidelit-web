@@ -6,7 +6,7 @@
 npx sidelit-web
 ```
 
-Requires Node.js `>= 24.3`. Works **standalone** out of the box with zero config or API keys; automatically unlocks **Sessions**, **Quotas**, and **Doctor** when [`sidelit`](https://github.com/sidelit-dev/sidelit) (`>= 0.5.1`, `0.6.0+` recommended) is installed. Pass `--no-local-logs` to hard-disable local log scanning at launch.
+Requires Node.js `>= 24.3`. Bundles the first-party [`sidelit`](https://github.com/sidelit-dev/sidelit) engine out of the box with zero config, zero API keys, and zero third-party runtime dependencies — **Sessions**, **Usage**, **Environments** (Quotas & Doctor), and **Settings** all work immediately, with an optional 1-click **Cross-agent skill** installer in Settings for Claude Code, Codex, and Antigravity. Pass `--no-local-logs` to hard-disable local log reading at launch.
 
 ![sidelit-web multi-agent daily usage analytics](docs/preview-usage.png)
 
@@ -14,25 +14,25 @@ Requires Node.js `>= 24.3`. Works **standalone** out of the box with zero config
 
 ## What You Get
 
-- **Unified Usage Analytics** *(standalone)*: Daily token, cache-savings, and API-equivalent USD breakdowns across Claude Code, Codex, and Antigravity (local + optional Windows WSL) in any IANA timezone. CLI-reported costs take precedence; unpriced models are counted separately and never treated as `$0.00`.
-- **Collaboration Timeline**: Parallel and resumed rounds grouped by project and coordinator, reasoning-effort dials, context-window fill, native conversation threads with grouped tool steps, and confirmed `stop`.
-- **Live Quotas & Doctor**: Zero-token quota windows, credits, and spend limits plus on-demand auth, sandbox, and CLI health checks with copyable fixes across local and WSL environments.
-- **Safe Settings & Cleanup**: Validated form/JSON editor for `~/.sidelit/config.json`, preview-before-delete session pruning, light/dark themes, and built-in i18n (`en`, `zh-CN`; [add a language](AGENTS.md#adding-a-ui-language)).
+- **Unified Usage Analytics**: Daily token, cache-savings, and API-equivalent USD breakdowns across Claude Code, Codex, and Antigravity (local + optional Windows WSL) in any IANA timezone. CLI-reported costs take precedence; unpriced models are counted separately and never treated as `$0.00`.
+- **Native Conversations & Collaboration Timeline**: Browse standalone native Claude Code, Codex, and Antigravity conversations directly in the center stage, or inspect parallel and resumed multi-agent rounds linked by proven parent/owner chains (`Activity | Conversation` view, vendor filter pills, reasoning-effort dials, context-window fill, grouped tool steps, and confirmed `stop`).
+- **On-Demand Quotas & Doctor**: Zero-token quota windows, credits, and spend limits plus auth, sandbox, and CLI health checks with copyable fixes across local and WSL environments — probed lazily only when opening Environments or clicking Refresh.
+- **1-Click Skill Management & Safe Settings**: Install, update, or uninstall the bundled `sidelit` skill into Claude Code (`~/.claude/skills` / `$CLAUDE_CONFIG_DIR`) or Codex & Antigravity (`~/.agents/skills`) with optimistic stamp locking (`--expect-stamp`), edit `~/.sidelit/config.json`, preview-before-delete session pruning, light/dark themes, and built-in i18n (`en`, `zh-CN`; [add a language](AGENTS.md#adding-a-ui-language)).
 
 ## CLI Options
 
 ```text
 -p, --port <port>              Loopback port on 127.0.0.1 (default: random)
     --no-open                  Do not automatically open the browser
-    --sidelit <path>           Path to sidelit.mjs (or installed sidelit skill folder)
+    --sidelit <path>           Override bundled sidelit engine (path to sidelit.mjs or package/skill folder)
     --wsl <distro[:agents]>    (Windows) Enable WSL target, e.g. Ubuntu-24.04:agy
     --source <name>=<path>     Read-only external CLI session source (repeatable)
-    --no-local-logs            Disable local agent log & title scanning (hard lock)
+    --no-local-logs            Disable local agent log & session reading (hard lock)
 -v, --version                  Print version
 -h, --help                     Print help
 ```
 
-`sidelit` discovery precedence: `--sidelit` > `SIDELIT_WEB_SIDELIT_PATH` > `~/.sidelit-web/config.json` > auto-discovery (`~/.agents/skills/sidelit`, `~/.claude/skills/sidelit`).
+Engine resolution precedence: explicit override (`--sidelit` / `SIDELIT_WEB_SIDELIT_PATH`, fail-fast if broken) → bundled `sidelit` package.
 
 ## Connect Any Orchestrator (`--source`)
 
@@ -57,8 +57,8 @@ else if (cmd === 'read') console.log(JSON.stringify({ ok: true, result: { reply:
 
 ## Privacy & Security
 
-- **Zero runtime dependencies & loopback-only**: Node.js built-ins serving a prebuilt static UI on `127.0.0.1` with Host/Origin validation, a per-boot 256-bit Bearer token (never cookies), and strict CSP.
-- **Offline read-only log scanning (opt-out)**: runs in an isolated child process extracting only numeric token counts and allowlisted hashed-`ownerKey` titles. Never reads credentials, never writes to vendor folders (SQLite DBs are copied to a private temp dir before read-only open), and caches only hashed keys (`0o600`). Turn off in Settings to purge cached data, or hard-lock off at launch with `--no-local-logs` / `SIDELIT_WEB_NO_LOCAL_LOGS=1`.
+- **Zero third-party runtime dependencies & loopback-only**: Node.js built-ins + the first-party bundled `sidelit` engine serving a prebuilt static UI on `127.0.0.1` with Host/Origin validation, a per-boot 256-bit Bearer token (never cookies), and strict CSP.
+- **Offline read-only log scanning (single opt-out toggle)**: runs in an isolated child process maintaining a private `0o600` metadata-only catalog (`catalog-v1.sqlite`) with zero raw prompts, replies, or previews persisted on disk and zero raw vendor UUIDs or file paths exposed in HTTP responses. Native transcripts are read lazily from a single file only when opened. Never reads credentials or writes to vendor folders (SQLite DBs are copied to a private temp dir before read-only open). Toggle off **Local log reading** in Settings to abort scans and delete `catalog-v1.sqlite`, or hard-lock off at launch with `--no-local-logs` / `SIDELIT_WEB_NO_LOCAL_LOGS=1`.
 - **No keys, telemetry, or turn injection**: never reads `meta.json` tokens, never pools/switches accounts, and never sends turns into coordinator-owned sessions.
 - See [`SECURITY.md`](SECURITY.md) for the exact scanned directories, trust boundaries, and threat model.
 

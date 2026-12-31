@@ -6,18 +6,14 @@ export type TabId = (typeof PAGES)[number]
 
 interface Place {
   tab: TabId
-  /** True when the user explicitly chose a tab via `?tab=` or navigation controls. */
-  explicitTab: boolean
   /** A Main Session, one of its rounds, or a session ID that some round contains. */
   selectedKey: string | null
 }
 
 function placeInUrl(): Place {
   const params = new URLSearchParams(window.location.search)
-  const requested = PAGES.find((page) => page === params.get('tab'))
   return {
-    tab: requested ?? 'sessions',
-    explicitTab: requested !== undefined,
+    tab: PAGES.find((page) => page === params.get('tab')) ?? 'sessions',
     selectedKey: params.get('select'),
   }
 }
@@ -39,7 +35,7 @@ export function useNavigation() {
   }, [])
   return {
     ...place,
-    switchTab: useCallback((tab: TabId) => goTo({ tab, explicitTab: true, selectedKey }), [goTo, selectedKey]),
-    selectKey: useCallback((key: string) => goTo({ tab: 'sessions', explicitTab: true, selectedKey: key }), [goTo]),
+    switchTab: useCallback((tab: TabId) => goTo({ tab, selectedKey }), [goTo, selectedKey]),
+    selectKey: useCallback((key: string) => goTo({ tab: 'sessions', selectedKey: key }), [goTo]),
   }
 }

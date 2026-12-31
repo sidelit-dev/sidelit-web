@@ -290,9 +290,33 @@ const ChatTurn = memo(function ChatTurn(props: ChatTurnProps) {
   )
 })
 
+/** Expands a native session's single catalog summary into per-turn runs once its lazy transcript loads. */
+function nativeRuns(session: Session, turns: Turn[]): Run[] {
+  const summaries = turns.map((turn) => ({
+    n: turn.n,
+    startedAt: turn.startedAt || session.createdAt,
+    endedAt: turn.endedAt ?? undefined,
+    outcome: turn.outcome || undefined,
+    kind: turn.kind || undefined,
+    tools: turn.toolCount,
+    failedTools: turn.failedTools || undefined,
+    usage: turn.usage,
+    context: turn.context,
+    model: turn.model ?? session.model,
+    brief: turn.brief || undefined,
+  }))
+  return sessionRuns({ ...session, turns: summaries }).map((run) => ({ ...run, session }))
+}
+
 export function ChatThread({ opened, read, log, now, onLoad, onStop, onCopy }: ChatThreadProps) {
   const { session } = opened
-  const runs = useMemo(() => sessionRuns(session), [session])
+  const runs = useMemo(
+    () =>
+      session.origin === 'native' && log && log.turns.length > 0
+        ? nativeRuns(session, log.turns)
+        : sessionRuns(session),
+    [session, log],
+  )
   const retry = useCallback(() => onLoad(session, true), [session, onLoad])
   const still = useReducedMotion()
   const scroller = useRef<HTMLDivElement>(null)

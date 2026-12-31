@@ -1,4 +1,5 @@
-// Project and session navigation, workspace search, preferences, and footer shortcuts.
+// Project and session navigation, vendor filter pills, workspace search, preferences, and footer shortcuts.
+import type { Agent } from '@shared/contract.ts'
 import { type MainSession, needsAttention, type Project, type Round } from '@shared/main-sessions.ts'
 import {
   BarChart3,
@@ -6,6 +7,7 @@ import {
   ChevronsUp,
   Ellipsis,
   Folder,
+  GitBranch,
   Languages,
   Monitor,
   Moon,
@@ -19,25 +21,42 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LOCALES, t } from '../i18n'
 import { agentDisplayName, formatAge, quotaLevel, shortAgentName } from '../store/format'
-import type { AppStore } from '../store/useAppStore'
+import type { AgentFilter, AppStore } from '../store/useAppStore'
 import type { TabId } from '../store/useNavigation'
-import { BrandMark } from './icons'
+import { AgentMark, BrandMark } from './icons'
 import { Dot, Usd, useMedia } from './kit'
 import { Resizable } from './Resizable'
 
 const RECENT_LIMIT = 5
 const IDLE_COLLAPSE_MS = 14 * 24 * 60 * 60 * 1000
 const THEMES = ['system', 'light', 'dark'] as const
+const FILTER_AGENTS: readonly Agent[] = ['claude', 'codex', 'agy']
 
-// A search hit inside a session leads to the round that matched.
-function matchSession(session: MainSession, query: string) {
+// A search hit inside a session leads to the round that matched, or the root session itself.
+function matchSession(session: MainSession, query: string): { matched: boolean; round?: Round } {
   const matches = (value?: string) => value?.toLowerCase().includes(query)
-  if ([session.title, session.subtitle, session.project, session.cwd].some(matches)) return session.rounds[0]
-  return session.rounds.find(
+  if (
+    [
+      session.title,
+      session.subtitle,
+      session.project,
+      session.cwd,
+      session.root?.id,
+      session.root?.branch,
+      session.root?.model,
+      session.root?.agent,
+    ].some(matches)
+  ) {
+    return { matched: true, round: session.rounds[0] }
+  }
+  const round = session.rounds.find(
     ({ title, tag, runs }) =>
       [title, tag].some(matches) ||
-      runs.some(({ model, session }) => [session.id, session.agent, model, session.title].some(matches)),
+      runs.some(({ model, session: runSession }) =>
+        [runSession.id, runSession.agent, model, runSession.title, runSession.branch].some(matches),
+      ),
   )
+  return round ? { matched: true, round } : { matched: false }
 }
 
 function SessionRow({
@@ -52,11 +71,12 @@ function SessionRow({
   onSelect: () => void
 }) {
   const single = session.rounds.length === 1
-  const subject = single ? session.rounds[0] : match
-  const title = session.hasHostTitle
-    ? session.title
-    : subject?.title || (session.title === session.project && session.subtitle) || session.title
-  const troubled = needsAttention(session)
+  const subject = single && !session.root ? session.rounds[0] : match
+  const title = subject?.title || (session.title === session.project && session.subtitle) || session.title
+  const troubled = !session.root?.nativeEnded && needsAttention(session)
+  const leadAgent = session.root?.agent ?? (session.agents.length === 1 ? session.agents[0] : undefined)
+  const branch = session.root?.branch
+  const hasRounds = session.rounds.length > 0
 
   return (
     <li className="min-w-0">
@@ -68,6 +88,7 @@ function SessionRow({
         className={`block w-full min-w-0 cursor-pointer rounded-[9px] px-3 pt-[9px] pb-[10px] text-left transition-colors ${active ? 'nav-selected' : 'hover:bg-[var(--hover)]'}`}
       >
         <span className="flex items-center gap-[7px]">
+          {leadAgent && <AgentMark agent={leadAgent} size={15} />}
           {(session.running || troubled) && (
             <span data-tone={session.tone} className={`led ${session.running ? '' : 'animate-none!'}`}>
               <span className="sr-only">{t(troubled ? 'tree.issue' : 'state.running')}</span>
@@ -81,9 +102,18 @@ function SessionRow({
           <span className="ml-auto shrink-0 text-[11.5px] text-[var(--ink-3)]">{formatAge(session.updatedAt)}</span>
         </span>
         <span className="mt-[4px] flex items-center gap-[6px] text-[12px] leading-[17px] whitespace-nowrap text-[var(--ink-3)]">
-          <span className="min-w-0 truncate">
-            {match && !single ? session.title : t('session.rounds', { n: session.rounds.length })}
-          </span>
+          {hasRounds ? (
+            <span className="min-w-0 truncate">
+              {match && !single ? session.title : t('session.rounds', { n: session.rounds.length })}
+            </span>
+          ) : branch ? (
+            <span className="flex min-w-0 items-center gap-1 font-mono text-[11px]">
+              <GitBranch size={11} className="shrink-0 opacity-75" aria-hidden="true" />
+              <span className="truncate">{branch}</span>
+            </span>
+          ) : (
+            <span className="min-w-0 truncate">{shortAgentName(session.root?.agent ?? '')}</span>
+          )}
           {session.estimatedUsd > 0 && (
             <>
               <Dot />
@@ -92,18 +122,20 @@ function SessionRow({
               </span>
             </>
           )}
-          <span
-            className="ml-auto flex shrink-0 items-center gap-[4px]"
-            title={session.agents.map(shortAgentName).join(', ')}
-          >
-            {session.agents.map((agent) => (
-              <span
-                key={agent}
-                data-agent={agent}
-                className="size-[5px] rounded-full bg-[color-mix(in_oklab,var(--hue,var(--ink-3))_72%,#85878c)]"
-              />
-            ))}
-          </span>
+          {session.agents.length > 1 && (
+            <span
+              className="ml-auto flex shrink-0 items-center gap-[4px]"
+              title={session.agents.map(shortAgentName).join(', ')}
+            >
+              {session.agents.map((agent) => (
+                <span
+                  key={agent}
+                  data-agent={agent}
+                  className="size-[5px] rounded-full bg-[color-mix(in_oklab,var(--hue,var(--ink-3))_72%,#85878c)]"
+                />
+              ))}
+            </span>
+          )}
         </span>
       </button>
     </li>
@@ -118,7 +150,7 @@ function ProjectSection({
 }: {
   project: Project
   selectedKey: string
-  matches: Map<string, Round> | null
+  matches: Map<string, Round | undefined> | null
   onSelect: (key: string) => void
 }) {
   const [open, setOpen] = useState<boolean>()
@@ -190,6 +222,41 @@ function ProjectSection({
   )
 }
 
+function AgentFilterBar({ value, onChange }: { value: AgentFilter; onChange: (next: AgentFilter) => void }) {
+  return (
+    <fieldset
+      aria-label={t('tree.filterAgent')}
+      className="mx-[15px] mb-[12px] grid shrink-0 grid-cols-4 gap-0.5 rounded-[8px] border border-[var(--line)] bg-[var(--inset)] p-[2px]"
+    >
+      <button
+        type="button"
+        aria-pressed={value === 'all'}
+        onClick={() => onChange('all')}
+        className={`flex h-[26px] cursor-pointer items-center justify-center rounded-[6px] text-[11.5px] font-medium transition-colors ${value === 'all' ? 'bg-[var(--raised)] text-[var(--ink)] shadow-[inset_0_0_0_1px_var(--line)]' : 'text-[var(--ink-3)] hover:text-[var(--ink)]'}`}
+      >
+        {t('flow.all')}
+      </button>
+      {FILTER_AGENTS.map((agent) => {
+        const active = value === agent
+        const name = agentDisplayName(agent)
+        return (
+          <button
+            key={agent}
+            type="button"
+            aria-pressed={active}
+            aria-label={name}
+            title={name}
+            onClick={() => onChange(agent)}
+            className={`flex h-[26px] cursor-pointer items-center justify-center rounded-[6px] transition-colors ${active ? 'bg-[var(--raised)] text-[var(--ink)] shadow-[inset_0_0_0_1px_var(--line)]' : 'opacity-65 hover:bg-[var(--hover)] hover:opacity-100'}`}
+          >
+            <AgentMark agent={agent} size={14} />
+          </button>
+        )
+      })}
+    </fieldset>
+  )
+}
+
 export function Sidebar(props: AppStore['sidebar']) {
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState(false)
@@ -217,7 +284,6 @@ export function Sidebar(props: AppStore['sidebar']) {
   }, [])
 
   useEffect(() => {
-    if (!props.capabilities.sessions) return
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== '/' || ev.ctrlKey || ev.altKey || ev.metaKey) return
       if (document.activeElement?.matches('input, textarea, select, [contenteditable]')) return
@@ -226,15 +292,15 @@ export function Sidebar(props: AppStore['sidebar']) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [openSearch, props.capabilities.sessions])
+  }, [openSearch])
 
   const q = query.trim().toLowerCase()
   const matches = useMemo(() => {
     if (!q) return null
-    const hits = new Map<string, Round>()
+    const hits = new Map<string, Round | undefined>()
     for (const session of props.projects.flatMap((project) => project.sessions)) {
-      const round = matchSession(session, q)
-      if (round) hits.set(session.key, round)
+      const hit = matchSession(session, q)
+      if (hit.matched) hits.set(session.key, hit.round)
     }
     return hits
   }, [props.projects, q])
@@ -252,11 +318,10 @@ export function Sidebar(props: AppStore['sidebar']) {
   const themeLabel = t(`theme.${props.theme}`)
   const quota = props.lowestQuota
 
-  const hasSessions = props.capabilities.sessions
   const brand = (
     <button
       type="button"
-      onClick={() => navigate(hasSessions ? 'sessions' : 'usage')}
+      onClick={() => navigate('sessions')}
       className="mr-auto flex min-w-0 cursor-pointer items-center gap-[7px] text-[21px] font-semibold tracking-[-0.05em]"
     >
       <BrandMark />
@@ -279,43 +344,10 @@ export function Sidebar(props: AppStore['sidebar']) {
       <PanelLeftOpen size={17} />
     </button>
   )
-  const find = props.capabilities.sessions && (
+  const find = (
     <button type="button" className="nav-icon" title={t('tree.find')} aria-label={t('tree.find')} onClick={openSearch}>
       <Search size={16} />
     </button>
-  )
-  const navTabs = (
-    <nav
-      className={`flex shrink-0 flex-col gap-0.5 px-[11px] ${hasSessions ? 'border-t border-[var(--line)] py-3' : 'pt-1 pb-3'}`}
-    >
-      {(['usage', 'environments', 'settings'] as const).map((tab) => {
-        if (tab === 'environments' && !props.capabilities.environments) return null
-        const Icon = tab === 'settings' ? Settings2 : tab === 'usage' ? BarChart3 : Server
-        const label = tab === 'settings' ? t('nav.settings') : tab === 'usage' ? t('nav.usage') : t('nav.environments')
-        const active = props.tab === tab
-        return (
-          <button
-            key={tab}
-            type="button"
-            aria-current={active ? 'page' : undefined}
-            title={label}
-            aria-label={compact ? label : undefined}
-            onClick={() => navigate(tab)}
-            className={`relative flex h-[38px] min-w-0 cursor-pointer items-center gap-[11px] rounded-[8px] text-[13.5px] font-medium transition-colors ${compact ? 'justify-center' : 'px-3'} ${active ? 'nav-selected' : 'text-[var(--ink-2)] hover:bg-[var(--hover)] hover:text-[var(--ink)]'}`}
-          >
-            <Icon size={16} className="shrink-0" />
-            {!compact && label}
-            {tab === 'environments' && quota && (
-              <span
-                className={`rounded-full text-[11px] font-medium ${quotaLevel(quota.leftPercent) === 'bad' ? 'text-[var(--bad)]' : 'text-[var(--warn)]'} ${compact ? 'absolute top-1 right-1 size-[6px] bg-current' : 'ml-auto truncate'}`}
-              >
-                {!compact && `${agentDisplayName(quota.agent)} ${quota.leftPercent}%`}
-              </span>
-            )}
-          </button>
-        )
-      })}
-    </nav>
   )
   const panel = (
     <aside className="flex h-full min-h-0 w-full min-w-0 flex-col bg-[var(--rail)] text-[var(--ink)]">
@@ -323,7 +355,6 @@ export function Sidebar(props: AppStore['sidebar']) {
         <div className="flex flex-1 flex-col items-center gap-2 pt-[24px]">
           {expand}
           {find}
-          {!hasSessions && <div className="mt-2 w-full">{navTabs}</div>}
         </div>
       )}
       <div className={compact ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}>
@@ -364,59 +395,84 @@ export function Sidebar(props: AppStore['sidebar']) {
             <PanelLeftClose size={17} />
           </button>
         </div>
-        {hasSessions ? (
-          <>
-            <label className="mx-[15px] mb-[14px] flex h-[36px] shrink-0 items-center gap-2 rounded-[9px] border border-[var(--line)] bg-[var(--inset)] pr-[9px] pl-[11px] text-[var(--ink-3)] transition-colors hover:border-[var(--line-strong)] focus-within:border-[var(--select)]">
-              <Search size={15} className="shrink-0" />
-              <input
-                ref={search}
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
-                  const first = matches?.values().next().value
-                  if (first) select(first.key)
-                }}
-                placeholder={t('tree.find')}
-                aria-label={t('tree.find')}
-                aria-keyshortcuts="/"
-                className="min-w-0 flex-1 text-[13px] text-[var(--ink)] outline-none! placeholder:text-[var(--ink-3)]"
-              />
-              {!query && (
-                <kbd className="rounded-[5px] border border-[var(--line)] px-[5px] font-mono text-[11px]">/</kbd>
-              )}
-            </label>
-            <nav
-              ref={list}
-              className="quiet-scroll min-h-0 min-w-0 flex-1 space-y-[14px] overflow-x-hidden overflow-y-auto px-[11px] pb-5"
-              aria-label={t('session.list')}
-            >
-              {(!props.projects.length || matches?.size === 0) && (
-                <p className="px-3 py-5 text-[12px] text-[var(--ink-3)]">
-                  {!props.loaded ? t('app.loading') : q ? t('tree.noMatch') : t('tree.empty')}
-                </p>
-              )}
-              {props.projects.map((project) => (
-                <ProjectSection
-                  key={project.key}
-                  project={project}
-                  matches={matches}
-                  selectedKey={selectedKey}
-                  onSelect={select}
-                />
-              ))}
-            </nav>
-          </>
-        ) : (
-          <>
-            {navTabs}
-            <div className="flex-1" />
-          </>
-        )}
+
+        <label className="mx-[15px] mb-[8px] flex h-[36px] shrink-0 items-center gap-2 rounded-[9px] border border-[var(--line)] bg-[var(--inset)] pr-[9px] pl-[11px] text-[var(--ink-3)] transition-colors hover:border-[var(--line-strong)] focus-within:border-[var(--select)]">
+          <Search size={15} className="shrink-0" />
+          <input
+            ref={search}
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+              const first = matches?.entries().next().value
+              if (first) select(first[1]?.key ?? first[0])
+            }}
+            placeholder={t('tree.find')}
+            aria-label={t('tree.find')}
+            aria-keyshortcuts="/"
+            className="min-w-0 flex-1 text-[13px] text-[var(--ink)] outline-none! placeholder:text-[var(--ink-3)]"
+          />
+          {!query && <kbd className="rounded-[5px] border border-[var(--line)] px-[5px] font-mono text-[11px]">/</kbd>}
+        </label>
+
+        <AgentFilterBar value={props.agentFilter} onChange={props.onAgentFilter} />
+
+        <nav
+          ref={list}
+          className="quiet-scroll min-h-0 min-w-0 flex-1 space-y-[14px] overflow-x-hidden overflow-y-auto px-[11px] pb-5"
+          aria-label={t('session.list')}
+        >
+          {(!props.projects.length || matches?.size === 0) && (
+            <p className="px-3 py-5 text-[12px] text-[var(--ink-3)]">
+              {!props.loaded
+                ? t('app.loading')
+                : q || props.agentFilter !== 'all'
+                  ? t('tree.noMatch')
+                  : t('tree.empty')}
+            </p>
+          )}
+          {props.projects.map((project) => (
+            <ProjectSection
+              key={project.key}
+              project={project}
+              matches={matches}
+              selectedKey={selectedKey}
+              onSelect={select}
+            />
+          ))}
+        </nav>
       </div>
 
-      {hasSessions && navTabs}
+      <nav className="flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] px-[11px] py-3">
+        {(['usage', 'environments', 'settings'] as const).map((tab) => {
+          const Icon = tab === 'settings' ? Settings2 : tab === 'usage' ? BarChart3 : Server
+          const label =
+            tab === 'settings' ? t('nav.settings') : tab === 'usage' ? t('nav.usage') : t('nav.environments')
+          const active = props.tab === tab
+          return (
+            <button
+              key={tab}
+              type="button"
+              aria-current={active ? 'page' : undefined}
+              title={label}
+              aria-label={compact ? label : undefined}
+              onClick={() => navigate(tab)}
+              className={`relative flex h-[38px] min-w-0 cursor-pointer items-center gap-[11px] rounded-[8px] text-[13.5px] font-medium transition-colors ${compact ? 'justify-center' : 'px-3'} ${active ? 'nav-selected' : 'text-[var(--ink-2)] hover:bg-[var(--hover)] hover:text-[var(--ink)]'}`}
+            >
+              <Icon size={16} className="shrink-0" />
+              {!compact && label}
+              {tab === 'environments' && quota && (
+                <span
+                  className={`rounded-full text-[11px] font-medium ${quotaLevel(quota.leftPercent) === 'bad' ? 'text-[var(--bad)]' : 'text-[var(--warn)]'} ${compact ? 'absolute top-1 right-1 size-[6px] bg-current' : 'ml-auto truncate'}`}
+                >
+                  {!compact && `${agentDisplayName(quota.agent)} ${quota.leftPercent}%`}
+                </span>
+              )}
+            </button>
+          )
+        })}
+      </nav>
     </aside>
   )
 

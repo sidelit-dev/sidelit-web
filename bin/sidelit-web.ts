@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Command-line entry: refuses unsupported or nested launches, finds sidelit, starts the server, and opens the browser.
+// Command-line entry: refuses unsupported or nested launches, resolves the sidelit engine, starts the server, and opens the browser.
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
-import { discoverSidelit } from '../server/discovery.ts'
+import { resolveEngine } from '../server/discovery.ts'
 import { createAppServer } from '../server/http.ts'
 import { loadSettings, saveSettings } from '../server/settings.ts'
 import { createSidelitRunner, EXTERNAL_SOURCE_NAME, externalCliSource } from '../server/sidelit.ts'
@@ -20,17 +20,17 @@ const { version, engines } = JSON.parse(fs.readFileSync(PACKAGE_JSON, 'utf8')) a
   engines: { node: string }
 }
 
-const HELP = `sidelit-web v${version} — local dashboard for sidelit sessions and multi-agent usage (works standalone without sidelit)
+const HELP = `sidelit-web v${version} — offline local dashboard for Claude Code, Codex, Antigravity, and sidelit sessions
 
 Usage: sidelit-web [options]
 
 Options:
   -p, --port <port>              Loopback port on 127.0.0.1 (default: random)
       --no-open                  Do not automatically open the browser
-      --sidelit <path>           Path to sidelit.mjs (or installed sidelit skill folder)
+      --sidelit <path>           Override bundled sidelit engine (path to sidelit.mjs or package/skill folder)
       --wsl <distro[:agents]>    (Windows) Enable WSL sessions, usage logs, quota, and doctor target, e.g. Ubuntu-24.04:agy
       --source <name>=<path>     Read-only external CLI session source (repeatable)
-      --no-local-logs            Disable local agent log & title scanning (hard lock)
+      --no-local-logs            Disable local agent log & session reading (hard lock)
   -v, --version                  Print version
   -h, --help                     Print help`
 
@@ -149,7 +149,7 @@ if (args.help || args.version) {
 const port = Number(args.port)
 if (!Number.isInteger(port) || port < 0 || port > 65535) exitWith('Invalid --port value (expected 0-65535).')
 
-const { settings, path: settingsPath, loadError } = loadSettings()
+const { path: settingsPath, loadError } = loadSettings()
 if (loadError) {
   console.error(`Warning: failed to read ${settingsPath} (${loadError}). Using defaults without overwriting.`)
 } else if (args.wsl.length > 0 && process.platform === 'win32') {
@@ -163,31 +163,27 @@ if (loadError) {
 const envNoLocalLogs = (process.env.SIDELIT_WEB_NO_LOCAL_LOGS ?? '').trim().toLowerCase()
 const disableLocalLogs = args['no-local-logs'] === true || envNoLocalLogs === '1' || envNoLocalLogs === 'true'
 const externalSources = parseExternalSources(args.source)
-const discover = (savedPath: string | null) =>
-  discoverSidelit({ explicitPath: args.sidelit, savedPath, includeSibling: import.meta.filename.endsWith('.ts') })
-const discovery = await discover(settings.sidelitPath)
-const { selected } = discovery
-const runner = createSidelitRunner({ sidelitPath: selected?.path ?? null, wslPath: selected?.wslPath })
-const app = createAppServer({ runner, discovery, rediscover: discover, externalSources, disableLocalLogs })
+let engine: Awaited<ReturnType<typeof resolveEngine>>
+try {
+  engine = await resolveEngine(args.sidelit)
+} catch (err) {
+  exitWith(messageOf(err))
+}
+const runner = createSidelitRunner({
+  sidelitPath: engine.scriptPath,
+  wslPath: engine.wslScriptPath,
+  packageRoot: engine.packageRoot,
+})
+const app = createAppServer({ runner, engineVersion: engine.version, externalSources, disableLocalLogs })
 const { url } = await app.start(port)
 
 console.log(`sidelit-web v${version} listening on ${url}`)
-console.log(
-  selected
-    ? `sidelit core: v${selected.version} (${selected.path})`
-    : discovery.candidates.some((install) => install.ok)
-      ? 'sidelit core: not selected — choose an install in Settings or pass --sidelit.'
-      : 'mode: standalone Usage dashboard (sidelit core not installed; pass --sidelit to enable Sessions/Quotas/Doctor)',
-)
+console.log(`sidelit core: v${engine.version} (${engine.scriptPath})`)
 if (externalSources.length > 0) {
   console.log(`external sources: ${externalSources.map((source) => source.env).join(', ')}`)
 }
 if (disableLocalLogs) {
   console.log('local logs: disabled (--no-local-logs)')
-}
-if (discovery.versionMismatch) {
-  console.log('Warning: several sidelit installations with different versions were found:')
-  for (const install of discovery.candidates) if (install.ok) console.log(`  v${install.version}  ${install.path}`)
 }
 console.log('Press Ctrl+C to stop.')
 if (!args['no-open']) openBrowser(url)

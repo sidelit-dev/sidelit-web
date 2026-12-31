@@ -5,6 +5,7 @@ import {
   type AgentModelsReport,
   type CleanReport,
   type ModelOption,
+  type SkillTargetStatus,
   type WslTarget,
 } from '@shared/contract.ts'
 import { Check, ChevronDown, Plus, RefreshCw, X } from 'lucide-react'
@@ -474,31 +475,155 @@ function ToggleSwitch({
   )
 }
 
+function skillStatusBadge(target: SkillTargetStatus): { label: string; tone?: 'warn' | 'bad' } {
+  switch (target.state) {
+    case 'absent':
+      return { label: t('skill.absent') }
+    case 'installed':
+      return {
+        label: target.installedVersion
+          ? t('skill.installed', { version: target.installedVersion })
+          : t('skill.installedPlain'),
+      }
+    case 'outdated':
+      return {
+        label: target.installedVersion
+          ? t('skill.outdated', { version: target.installedVersion })
+          : t('skill.outdatedPlain'),
+        tone: 'warn',
+      }
+    case 'newer':
+      return {
+        label: t('skill.newer', { version: target.installedVersion ?? '' }),
+      }
+    case 'linked':
+      return { label: t('skill.linked') }
+    case 'blocked':
+      return { label: t('skill.blocked'), tone: 'bad' }
+  }
+}
+
+function SkillSection({
+  skillStatus,
+  skillLoading,
+  skillError,
+  skillBusyTarget,
+  engineVersion,
+  onLoadSkill,
+  onSkillAction,
+}: Pick<
+  SettingsViewProps,
+  'skillStatus' | 'skillLoading' | 'skillError' | 'skillBusyTarget' | 'engineVersion' | 'onLoadSkill' | 'onSkillAction'
+>) {
+  const version = skillStatus?.bundledVersion || engineVersion
+  return (
+    <Section
+      title={t('skill.title')}
+      action={
+        <div className="flex items-center gap-2">
+          {version && <span className="tag font-mono">v{version}</span>}
+          <IconButton disabled={skillLoading} title={t('usage.refresh')} onClick={onLoadSkill}>
+            <RefreshCw size={13} className={skillLoading ? 'animate-spin' : ''} />
+          </IconButton>
+        </div>
+      }
+    >
+      {skillError && (
+        <div className="px-5 py-3.5">
+          <p className="note" data-tone="bad">
+            {t('skill.loadFailed', { error: skillError })}
+          </p>
+        </div>
+      )}
+      {!skillStatus && skillLoading && (
+        <div className="grid gap-2.5 px-5 py-4">
+          <div className="skeleton w-[42%]" />
+          <div className="skeleton w-[68%]" />
+        </div>
+      )}
+      {skillStatus?.targets.map((target) => {
+        const label = t(target.id === 'claude' ? 'skill.claude' : 'skill.agents')
+        const badge = skillStatusBadge(target)
+        const busy = skillBusyTarget === target.id
+        const disabled = skillBusyTarget !== null || skillLoading
+        return (
+          <div key={target.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                {target.id === 'claude' ? (
+                  <AgentMark agent="claude" size={15} />
+                ) : (
+                  <span className="inline-flex items-center gap-1">
+                    <AgentMark agent="codex" size={14} />
+                    <AgentMark agent="agy" size={14} />
+                  </span>
+                )}
+                <span className="text-[12.5px] font-medium text-[var(--ink)]">{label}</span>
+                <span className="tag" data-tone={badge.tone}>
+                  {badge.label}
+                </span>
+              </div>
+              <p className="mt-1 truncate font-mono text-[11px] text-[var(--ink-3)]" title={target.path}>
+                {target.path}
+              </p>
+              {target.state === 'blocked' && target.reason && (
+                <p className="mt-1 text-[11.5px] text-[var(--bad)]">{target.reason}</p>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {target.state === 'absent' && (
+                <Button
+                  disabled={disabled}
+                  onClick={() => onSkillAction(target.id, 'install', target.stamp)}
+                  className="btn-primary btn-small"
+                >
+                  {busy ? t('skill.working') : t('skill.install')}
+                </Button>
+              )}
+              {target.state === 'outdated' && (
+                <Button
+                  disabled={disabled}
+                  onClick={() => onSkillAction(target.id, 'update', target.stamp)}
+                  className="btn-primary btn-small"
+                >
+                  {busy ? t('skill.working') : t('skill.update')}
+                </Button>
+              )}
+              {(target.state === 'installed' || target.state === 'outdated' || target.state === 'newer') && (
+                <Button
+                  disabled={disabled}
+                  onClick={() => onSkillAction(target.id, 'uninstall', target.stamp)}
+                  className="btn-small btn-danger"
+                >
+                  {busy ? t('skill.working') : t('skill.uninstall')}
+                </Button>
+              )}
+            </div>
+          </div>
+        )
+      })}
+    </Section>
+  )
+}
+
 function PreferencesSection(props: SettingsViewProps) {
-  const { settings, settingsPath, platform, onSave, onNotify, discovery, capabilities } = props
-  const localLogsLocked = Boolean(capabilities.localLogsLocked)
-  const installs = discovery.candidates.filter((candidate) => candidate.ok)
+  const { settings, settingsPath, platform, onSave, onNotify, capabilities } = props
+  const localLogsLocked = capabilities.localLogs === 'locked'
   const [theme, setTheme] = useState(settings.theme)
-  const [sidelitPath, setSidelitPath] = useState(settings.sidelitPath ?? '')
-  const [localLogsUsage, setLocalLogsUsage] = useState(Boolean(settings.localLogsUsage))
-  const [localLogsTitles, setLocalLogsTitles] = useState(Boolean(settings.localLogsTitles))
+  const [localLogs, setLocalLogs] = useState(Boolean(settings.localLogs))
   const [distros, setDistros] = useState<Array<WslTarget & { id: string }>>(() =>
     settings.wslDistros.map((target) => ({ ...target, id: rowId() })),
   )
   // The sidebar can change the theme too, and saving normalizes WSL targets on the server.
   useEffect(() => setTheme(settings.theme), [settings.theme])
-  useEffect(() => setSidelitPath(settings.sidelitPath ?? ''), [settings.sidelitPath])
-  useEffect(() => setLocalLogsUsage(Boolean(settings.localLogsUsage)), [settings.localLogsUsage])
-  useEffect(() => setLocalLogsTitles(Boolean(settings.localLogsTitles)), [settings.localLogsTitles])
+  useEffect(() => setLocalLogs(Boolean(settings.localLogs)), [settings.localLogs])
   useEffect(() => setDistros(settings.wslDistros.map((target) => ({ ...target, id: rowId() }))), [settings.wslDistros])
 
   const editor = useSave(async () => {
-    const next = {
+    const next: SettingsViewProps['settings'] = {
       ...settings,
       theme,
-      sidelitPath: sidelitPath || null,
-      localLogsUsage,
-      localLogsTitles,
+      localLogs,
       wslDistros: distros
         .filter((row) => row.distro.trim() && row.agents.length > 0)
         .map(({ distro, agents }) => ({ distro, agents })),
@@ -517,61 +642,16 @@ function PreferencesSection(props: SettingsViewProps) {
           options={{ system: t('preferences.system'), light: t('preferences.light'), dark: t('preferences.dark') }}
         />
       </Row>
-      <Row label={t('preferences.path')}>
-        {discovery.selected === null && discovery.candidates.length === 0 ? (
-          <>
-            <span className="text-[12.5px] text-[var(--ink-2)]">{t('preferences.standaloneMode')}</span>
-            <p className="text-xs text-[var(--ink-3)]">
-              {t('preferences.installHint', { cmd: 'npx skills add sidelit-dev/sidelit' })}
-            </p>
-          </>
-        ) : (
-          <code className="text-xs break-all">{discovery.selected?.path ?? t('app.coreMissing')}</code>
-        )}
-        {(installs.length > 1 || settings.sidelitPath || (!discovery.selected && installs.length > 0)) && (
-          <select
-            className="field"
-            aria-label={t('preferences.install')}
-            value={sidelitPath}
-            onChange={(event) => setSidelitPath(event.target.value)}
-          >
-            <option value="">{t('preferences.pathAuto')}</option>
-            {settings.sidelitPath && !installs.some(({ path }) => path === settings.sidelitPath) && (
-              <option disabled value={settings.sidelitPath}>
-                {settings.sidelitPath}
-              </option>
-            )}
-            {installs.map(({ path, version }) => (
-              <option key={path} value={path}>
-                {version} · {path}
-              </option>
-            ))}
-          </select>
-        )}
-        <p className="text-xs text-[var(--ink-3)]">{t('preferences.pathHelp')}</p>
-      </Row>
-      <Row label={t('preferences.localLogsUsage')}>
+      <Row label={t('preferences.localLogs')}>
         <ToggleSwitch
-          id="pref-local-logs-usage"
-          checked={localLogsLocked ? false : localLogsUsage}
+          id="pref-local-logs"
+          checked={localLogsLocked ? false : localLogs}
           disabled={localLogsLocked}
-          label={t('preferences.localLogsUsage')}
-          help={localLogsLocked ? t('preferences.localLogsLocked') : t('preferences.localLogsUsageHelp')}
-          onChange={setLocalLogsUsage}
+          label={t('preferences.localLogs')}
+          help={localLogsLocked ? t('preferences.localLogsLocked') : t('preferences.localLogsHelp')}
+          onChange={setLocalLogs}
         />
       </Row>
-      {capabilities.sessions && (
-        <Row label={t('preferences.localLogsTitles')}>
-          <ToggleSwitch
-            id="pref-local-logs-titles"
-            checked={localLogsLocked ? false : localLogsTitles}
-            disabled={localLogsLocked}
-            label={t('preferences.localLogsTitles')}
-            help={localLogsLocked ? t('preferences.localLogsLocked') : t('preferences.localLogsTitlesHelp')}
-            onChange={setLocalLogsTitles}
-          />
-        </Row>
-      )}
       {platform === 'win32' && (
         <Row label={t('preferences.wsl')}>
           <p className="text-xs text-[var(--ink-3)]">{t('preferences.wslHelp')}</p>
@@ -693,7 +773,8 @@ export function SettingsView(props: SettingsViewProps) {
   return (
     <Page title={t('nav.settings')}>
       <div className="grid max-w-[820px] grid-cols-[minmax(0,1fr)] gap-[14px]">
-        {props.capabilities.coreSettings && <CoreSection key={props.discovery.selected?.path} {...props} />}
+        <SkillSection {...props} />
+        {props.capabilities.coreSettings && <CoreSection {...props} />}
         <PreferencesSection {...props} />
         {props.capabilities.coreSettings && <CleanupSection {...props} />}
       </div>

@@ -46,16 +46,6 @@ function Toasts({ items }: { items: ToastItem[] }) {
   )
 }
 
-function needsUpgrade(version?: string): boolean {
-  const match = version?.match(/^v?(\d+)\.(\d+)\.(\d+)(-)?/)
-  if (!match) return false
-  const [, major, minor, patch, prerelease] = match
-  return (
-    Number(major) === 0 &&
-    (Number(minor) < 5 || (Number(minor) === 5 && (Number(patch) === 0 || (Number(patch) === 1 && !!prerelease))))
-  )
-}
-
 export function App() {
   const store = useAppStore()
 
@@ -99,12 +89,6 @@ export function App() {
     )
   }
 
-  const showCoreError =
-    !store.capabilities.sessions &&
-    (Boolean(store.preferences.settings.sidelitPath) ||
-      store.discovery.candidates.some((c) => !c.ok) ||
-      !store.capabilities.localLogsUsage)
-
   return (
     <MotionConfig reducedMotion="user">
       <div className="flex h-dvh flex-col overflow-hidden bg-[var(--canvas)] text-[var(--ink)] min-[960px]:flex-row">
@@ -115,15 +99,6 @@ export function App() {
             <div className="flex items-center gap-3 border-b border-[var(--line)] bg-[var(--bad-fill)] px-5 py-2 text-xs text-[var(--bad)]">
               <span>{t('app.settingsBroken', { path: store.settingsPath, error: store.settingsError })}</span>
             </div>
-          )}
-          {showCoreError && (
-            <div className="flex items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--bad-fill)] px-5 py-2 text-xs text-[var(--bad)]">
-              <span>{store.discovery.candidates[0]?.error || t('app.coreMissing')}</span>
-            </div>
-          )}
-
-          {needsUpgrade(store.discovery.selected?.version) && (
-            <p className="border-b border-[var(--line)] px-5 py-2 text-xs text-[var(--ink-3)]">{t('app.upgrade')}</p>
           )}
 
           <main className="flex min-h-0 min-w-0 flex-1">
