@@ -20,32 +20,35 @@ bin/ ──> server/ ──> shared/ <── src/store/ <── src/ui/      (sr
 ```text
 bin/sidelit-web.ts      CLI entry: arguments, launch guards, engine resolution, private browser redirect
 server/                 Node 24.3+ HTTP server, strict TypeScript (erasable syntax); bundles first-party `sidelit` (zero third-party runtime deps)
-  http.ts                 Route table (`/api/sessions`, `/api/sessions/:id/swarm`, `/api/usage`, `/api/skill`, `/api/settings`), request guards, and explicit DTO projection
+  http.ts                 Route table (`/api/sessions`, `/api/sessions/:id/swarm`, `/api/usage`, `/api/skill`, `/api/settings`), per-request settings snapshot, and structured error mapping
+  dto.ts                  Explicit browser DTO validators and projectors for detail, events, swarm snapshots, quotas, and doctor checks
+  identity.ts             Shared `sidelit-owner-v1:` SHA-256 16-hex identity digest
   security.ts             Host, Origin, bearer token, CSP, bounded JSON bodies
-  sidelit.ts              Read-only runner for sidelit.mjs / wsl.mjs, tools/install.mjs, and --source CLIs; normalizes `nativeId -> selfKey`
-  sessions.ts             SessionSource interface, cached turn summaries (500 listed / 80 read cap), `(env, selfKey)` native dedup, `conversation://` UUID redaction, and DTO projection
+  sidelit.ts              Read-only runner for sidelit.mjs / wsl.mjs, tools/install.mjs, and --source CLIs; consumes `selfKey` & `errorCode`
+  sessions.ts             SessionSource interface, cached turn summaries (500 listed / 80 read cap), `(env, selfKey)` native dedup, transitive archive hiding, and shell-link attribution
   discovery.ts            2-level engine resolver (`--sidelit` / `SIDELIT_WEB_SIDELIT_PATH` override, else bundled `sidelit` package)
   core-config.ts          Edits ~/.sidelit/config.json; sidelit itself validates it
   settings.ts             Validates and saves ~/.sidelit-web/config.json (unified `localLogs` toggle + conservative legacy migration)
-  local-logs/             Isolated read-only catalog v2 scanner, lazy transcript reader & Swarm Board reader (`paths.ts`, `cache.ts`, `catalog-db.ts`, `scanner.ts`, `transcripts.ts`, `index.ts`, `client.ts`, `service.ts`)
+  local-logs/             Isolated read-only catalog v3 scanner, lazy transcript reader & Swarm Board reader (`paths.ts`, `cache.ts`, `errors.ts`, `decode.ts`, `catalog-db.ts`, `scanner.ts`, `transcripts.ts`, `vendors/{claude,codex,agy}.ts`, `index.ts`, `client.ts`, `service.ts`)
 shared/                 Pure TypeScript modules for server and browser
   contract.ts             Types of everything that crosses a boundary, and the list of agents
-  local-logs.ts           Wire contract for the isolated local-logs child process
+  local-logs.ts           Wire contract and structured error codes for the isolated local-logs child process
   main-sessions.ts        Sessions -> runs -> rounds -> Main Sessions -> projects
   turns.ts                Event log -> readable turns
   tool-calls.ts           What a tool call did, and which line of it to show
   pricing.ts              Token usage -> estimated cost (with model normalization & Haiku high tier)
-  usage-rollup.ts         15-minute UTC usage bucket rollup across IANA timezones
+  usage-rollup.ts         15-minute UTC usage bucket rollup (`UsageMetrics`) across IANA timezones
 src/store/              State and actions (React hooks, no JSX); api.ts is the only API client
   useAppStore.ts          Composes the hooks below into the props of each page
-src/ui/                 React 19 + Tailwind 4 components
+  sub-sessions.ts         Extracts referenced child sub-sessions and expands native session runs
+src/ui/                 React 19 + Tailwind 4 components (`hooks.ts` for shared modal/dismiss lifecycles, `SubSessionCard.tsx` for inline expandable live sub-sessions)
 src/i18n/               Locale registry and one lazily loaded dictionary per language
 ```
 
 ## Server boundary
 
 - Target `sidelit >= 0.6.4` (bundled as the sole runtime dependency). Prefer reported `usage.costUsd`. Otherwise price `turn.model ?? session.model` at known rates and count unpriced usage explicitly. Never infer rates from the agent.
-- Bind local and enabled WSL environments to `SessionSource` in the CLI adapter. Keep transport details out of session aggregation. Use bootstrap and saved-settings capabilities (`localLogs: 'on' | 'off' | 'locked'`, `coreSettings`, `externalSources`) to gate UI features.
+- Bind local and enabled WSL environments to `SessionSource` in the CLI adapter. Keep transport details out of session aggregation. Use bootstrap and saved-settings capabilities (`localLogs: 'on' | 'off' | 'locked'`, `externalSources`) to gate UI features.
 - Explicitly project the browser DTO for every listed session, turn, swarm snapshot, and nested usage object. Hash CLI `nativeId` into 16-char `selfKey` server-side for deduplication, rewrite `conversation://<uuid>` links to `conversation://<selfKey>` across prose/details/swarm posts, and never forward raw `nativeId`, vendor UUIDs, or filesystem log paths.
 - Resolve the core engine strictly in 2 steps (`--sidelit` / `SIDELIT_WEB_SIDELIT_PATH` verified via `version --json` with fail-fast startup error, else bundled `sidelit`). Skill management (`GET/POST /api/skill`) resolves fixed `'claude' | 'agents'` targets server-side and passes `--expect-stamp` to `tools/install.mjs` (`409` on drift); never accept arbitrary paths from the browser or mutate skill folders on startup. Keep quota probing lazy until the Environments tab opens or Refresh is clicked.
 
@@ -63,7 +66,7 @@ One grouping pass in `shared/main-sessions.ts` turns the flat list from `GET /ap
 - **Status never depends on what an agent wrote.** Replies are shown, not parsed for verdicts, scores, or agreement.
 - **Zero third-party runtime dependencies.** Only the first-party `sidelit` core package is a runtime dependency (`tools/check-deps.ts` enforces this); frontend libraries are `devDependencies`, bundled into `dist/client/`.
 - **Allowlisted spawn boundaries.** Only `server/sidelit.ts` runs `sidelit` / `tools/install.mjs` / `--source` CLIs, `server/local-logs/client.ts` spawns the isolated read-only local-logs child process (`node:sqlite` stays child-only so the parent emits zero warnings; enabled by default, opt-out via Settings or `--no-local-logs`), and `bin/sidelit-web.ts` opens the browser (`tools/check-deps.ts` enforces this and keeps `server/local-logs/` isolated from other `server/*` modules).
-- **Pure read-only observation.** Never read `meta.json`, duplicate vendor protocols, or add `start`, `send`, or `stop`. Sessions and swarms belong strictly to their coordinator.
+- **Read-only vendor & session boundary.** Never read `meta.json`, duplicate vendor protocols, write to vendor log/state directories, or add `start`, `send`, or `stop`. Active sessions and swarms belong strictly to their coordinator; explicit user-confirmed Settings endpoints manage only `~/.sidelit*` configuration/stale session cleanup and `~/.claude/skills` or `~/.agents/skills` skill installation.
 - **Loopback only.** Keep the `127.0.0.1` binding, Host / Origin / bearer checks, CSP, `0o600` files, and the `SIDELIT_SESSION` launch guard.
 - **No HTML sinks or `eval`.** Markdown renders through `react-markdown` without raw HTML.
 - **Validate at boundaries only**: HTTP input, config files, and `sidelit` output. Code inside trusts its types.
