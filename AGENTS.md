@@ -29,7 +29,7 @@ server/                 Node 24.3+ HTTP server, strict TypeScript (erasable synt
   discovery.ts            2-level engine resolver (`--sidelit` / `SIDELIT_WEB_SIDELIT_PATH` override, else bundled `sidelit` package)
   core-config.ts          Edits ~/.sidelit/config.json; sidelit itself validates it
   settings.ts             Validates and saves ~/.sidelit-web/config.json (unified `localLogs` toggle + conservative legacy migration)
-  local-logs/             Isolated read-only catalog v3 scanner, lazy transcript reader & Swarm Board reader (`paths.ts`, `cache.ts`, `errors.ts`, `decode.ts`, `catalog-db.ts`, `scanner.ts`, `transcripts.ts`, `vendors/{claude,codex,agy}.ts`, `index.ts`, `client.ts`, `service.ts`)
+  local-logs/             Isolated read-only SQLite catalog (schema v2, parser v3) scanner, lazy transcript reader & Swarm Board reader (`paths.ts`, `cache.ts`, `errors.ts`, `decode.ts`, `catalog-db.ts`, `scanner.ts`, `transcripts.ts`, `vendors/{claude,codex,agy}.ts`, `index.ts`, `client.ts`, `service.ts`)
 shared/                 Pure TypeScript modules for server and browser
   contract.ts             Types of everything that crosses a boundary, and the list of agents
   local-logs.ts           Wire contract and structured error codes for the isolated local-logs child process
@@ -58,7 +58,7 @@ One grouping pass in `shared/main-sessions.ts` turns the flat list from `GET /ap
 
 - A **session** is one `sidelit`, `ext:*`, or `native` conversation (`origin`). A **run** is one of its turns, so a reused session has several.
 - A **round** holds the depth-1 child runs launched together: sessions opened with the same prompt, or different agents launched within 10 minutes.
-- A **Main Session** walks multi-depth parent lineage (`<= 8` hops) to group every descendant under one top-level `owner:<topOwnerKey>` with an optional coordinator `root?: Session`, cross-agent `rounds`, nested collaboration `helpers: Record<string, Session[]>`, built-in vendor `subagents: Session[]` (excluded from the Collaboration Stream while remaining in totals and Swarm/link lookups), and deduplicated `billableRuns: Run[]` (rolling up tokens, cost, agents, and live status across the whole tree without double-counting same-vendor subagents covered by any ancestor's native `costUsd`); standalone native conversations render with `root` + `rounds: []`, and unowned `sidelit`/`ext:*` sessions stay separate (`session:<id>`) rather than merging by `cwd`.
+- A **Main Session** walks multi-depth parent lineage (`<= 8` hops) to group every descendant under one top-level `owner:<topOwnerKey>` (or `owner:<env>:<topOwnerKey>` for non-local roots) with an optional coordinator `root?: Session`, cross-agent `rounds`, nested collaboration `helpers: Record<string, Session[]>`, built-in vendor `subagents: Session[]` (excluded from the Collaboration Stream while remaining in totals and Swarm/link lookups), and deduplicated `billableRuns: Run[]` (rolling up tokens, per-(model, tier) `Usage.breakdown` parity with Usage, agents, and live status across the whole tree without double-counting same-vendor subagents covered by a matching ancestor turn's native `costUsd`); standalone native conversations render with `root` + `rounds: []`, and unowned `sidelit`/`ext:*` sessions stay separate (`session:<id>`) rather than merging by `cwd`.
 - A run's `tone` is its execution state as reported: `live`, `good` (done), `warn` (stopped), or `bad` (failed, interrupted, stalled). Rounds and Main Sessions take the most urgent tone of their runs.
 
 ## Non-negotiable rules

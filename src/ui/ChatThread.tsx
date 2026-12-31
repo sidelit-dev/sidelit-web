@@ -378,13 +378,14 @@ export function ChatThread({
 }: ChatThreadProps) {
   const { session } = opened
   const runs = useMemo(() => resolvedSessionRuns(session, log?.turns), [session, log?.turns])
+  const turnsByNumber = useMemo(() => new Map((log?.turns ?? []).map((item) => [item.n, item])), [log?.turns])
   const selfKey = sessionKey(session)
   const matchedSubsByTurn = useMemo(() => {
     if (!subSessions || subSessions.size === 0) return new Map<number, Session[]>()
     const lastIndex = runs.length - 1
     const turnInputs = runs.map((run, i) => {
       const latest = i === lastIndex
-      const turn = log?.turns.find((item) => item.n === run.n)
+      const turn = turnsByNumber.get(run.n)
       const saved = latest ? read?.data?.reply : undefined
       const reply = run.running ? '' : (saved?.turn === run.n && saved.text) || turn?.reply || ''
       const livePreview = latest && run.running ? (read?.data?.live?.preview ?? '') : ''
@@ -400,7 +401,7 @@ export function ChatThread({
       }
     })
     return assignSubSessionsByTurn(turnInputs, subSessions, selfKey)
-  }, [runs, log, read, subSessions, selfKey])
+  }, [runs, turnsByNumber, read, subSessions, selfKey])
   const retry = useCallback(() => onLoad(session, true), [session, onLoad])
   const still = useReducedMotion()
   const scroller = useRef<HTMLDivElement>(null)
@@ -540,7 +541,7 @@ export function ChatThread({
         <div ref={contentRef} className="min-w-0">
           {runs.map((run, i) => {
             const latest = i === runs.length - 1
-            const turn = log?.turns.find((item) => item.n === run.n)
+            const turn = turnsByNumber.get(run.n)
             const matchedSubs = matchedSubsByTurn.get(run.n) ?? EMPTY_SUBS
             const hasLiveSub = matchedSubs.some((sub) => sub.status !== 'idle')
             return (

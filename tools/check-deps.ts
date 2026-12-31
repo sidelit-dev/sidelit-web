@@ -16,6 +16,13 @@ const LAYERS: Record<string, string[]> = {
   'src/i18n/': [],
 }
 const LOCAL_LOGS_SHARED = new Set(['shared/local-logs.ts', 'shared/contract.ts'])
+const SERVER_LOCAL_LOGS_PUBLIC = new Set([
+  'server/local-logs/service',
+  'server/local-logs/client',
+  'server/local-logs/errors',
+  'server/local-logs/cache',
+])
+const PARENT_SAFE_LOCAL_LOGS = new Set([...SERVER_LOCAL_LOGS_PUBLIC, 'server/local-logs/paths'])
 const ALLOWED_RUNTIME_DEPS = new Set(['sidelit'])
 const isAllowedPackage = (spec: string): boolean => spec === 'sidelit' || spec.startsWith('sidelit/')
 const SPAWNERS: Record<string, string> = {
@@ -71,14 +78,32 @@ for (const file of files) {
 
   for (const spec of importsOf(src)) {
     const target = resolve(file, spec)
+    const fileBase = file.replace(/\.tsx?$/, '')
+    const isParentLocalLog = PARENT_SAFE_LOCAL_LOGS.has(fileBase)
     if (/^(?:node:)?child_process$/.test(spec) && !(file in SPAWNERS))
       fail(`only allowlisted spawners (${Object.keys(SPAWNERS).join(', ')}) may spawn processes`)
+    if (/^(?:node:)?sqlite$/.test(spec) && (layer !== 'server/local-logs/' || isParentLocalLog))
+      fail('only child-only server/local-logs/ modules may import node:sqlite')
     if (file === 'server/sessions.ts' && target?.replace(/\.ts$/, '') === 'server/sidelit')
       fail('sessions must depend on SessionSource, leaving the CLI transport to server/sidelit.ts')
     if (target) {
       const allowed = [layer, ...LAYERS[layer]]
       if (!allowed.includes(layerOf(`${target}/`)) && !target.endsWith('.css'))
         fail(`${layer} must not import "${spec}"`)
+      if (layer === 'server/' && target.startsWith('server/local-logs/')) {
+        const normalized = target.replace(/\.ts$/, '')
+        if (!SERVER_LOCAL_LOGS_PUBLIC.has(normalized)) {
+          fail(
+            `server/ may only import parent-safe server/local-logs/ modules (${[...SERVER_LOCAL_LOGS_PUBLIC].join(', ')}; got "${spec}")`,
+          )
+        }
+      }
+      if (isParentLocalLog && target.startsWith('server/local-logs/')) {
+        const normalized = target.replace(/\.ts$/, '')
+        if (!PARENT_SAFE_LOCAL_LOGS.has(normalized)) {
+          fail(`parent-loaded ${file} must not import child-only local-logs module "${spec}"`)
+        }
+      }
       if (layer === 'server/local-logs/' && target.startsWith('shared/') && !LOCAL_LOGS_SHARED.has(target))
         fail(`server/local-logs/ may only import shared/local-logs.ts and shared/contract.ts (got "${spec}")`)
       if (layer === 'src/ui/' && (target === 'src/store/api' || target === 'src/store/api.ts'))

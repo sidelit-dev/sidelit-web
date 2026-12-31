@@ -53,5 +53,3 @@ export function useCoreConfig(notify: (text: string) => void) {
 
   return { file, form, raw, editor, load, setForm, setRaw, setView }
 }
-
-export type CoreConfigEditor = ReturnType<typeof useCoreConfig>

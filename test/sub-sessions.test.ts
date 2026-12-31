@@ -1,29 +1,15 @@
 // Contract tests for sub-session extraction, cross-turn card deduplication, and single-owner cost parity.
 import assert from 'node:assert/strict'
-import path from 'node:path'
 import test from 'node:test'
-import { pathToFileURL } from 'node:url'
 import type { Session } from '../shared/contract.ts'
-import { type Run, sessionKey } from '../shared/main-sessions.ts'
+import { sessionKey } from '../shared/main-sessions.ts'
 import type { Turn } from '../shared/turns.ts'
-
-interface SubSessionsModule {
-  extractReferencedSubSessions: (
-    texts: readonly string[],
-    subSessions: ReadonlyMap<string, Session> | undefined,
-    selfSessionKey: string,
-  ) => Session[]
-  assignSubSessionsByTurn: (
-    turns: ReadonlyArray<{ n: number; texts: readonly string[] }>,
-    subSessions: ReadonlyMap<string, Session> | undefined,
-    selfSessionKey: string,
-  ) => Map<number, Session[]>
-  subSessionCost: (session: Session) => { usd: number; hasCost: boolean }
-  resolvedSessionRuns: (session: Session, turns?: Turn[]) => Run[]
-}
-
-const SUB_SESSIONS_URL = pathToFileURL(path.resolve(import.meta.dirname, '../src/store/sub-sessions.ts')).href
-const loadSubSessions = (): Promise<SubSessionsModule> => import(SUB_SESSIONS_URL)
+import {
+  assignSubSessionsByTurn,
+  extractReferencedSubSessions,
+  resolvedSessionRuns,
+  subSessionCost,
+} from '../src/store/sub-sessions.ts'
 
 const makeSession = (id: string, agent: string, selfKey?: string, env?: string): Session => ({
   id,
@@ -39,9 +25,7 @@ const makeSession = (id: string, agent: string, selfKey?: string, env?: string):
   ],
 })
 
-test('extractReferencedSubSessions returns unique child sessions in first-seen order across reply and tool steps, excluding self', async () => {
-  const { extractReferencedSubSessions } = await loadSubSessions()
-
+test('extractReferencedSubSessions returns unique child sessions in first-seen order across reply and tool steps, excluding self', () => {
   const parentSelfKey = 'aaaa1111bbbb2222'
   const parent = makeSession(`nat-${parentSelfKey}`, 'agy', parentSelfKey)
   const claudeChild = makeSession('claude-1fb990d1', 'claude', '1111222233334444')
@@ -79,17 +63,13 @@ test('extractReferencedSubSessions returns unique child sessions in first-seen o
   )
 })
 
-test('extractReferencedSubSessions returns an empty array when subSessions is missing or empty', async () => {
-  const { extractReferencedSubSessions } = await loadSubSessions()
+test('extractReferencedSubSessions returns an empty array when subSessions is missing or empty', () => {
   const texts = ['Check claude-1fb990d1 and conversation://0123456789abcdef']
   assert.deepEqual(extractReferencedSubSessions(texts, undefined, 'nat-aaaa1111bbbb2222'), [])
   assert.deepEqual(extractReferencedSubSessions(texts, new Map(), 'nat-aaaa1111bbbb2222'), [])
 })
 
-test('assignSubSessionsByTurn deduplicates sub-sessions across turns so read/stop follow-ups do not repeat cards', async () => {
-  const { assignSubSessionsByTurn } = await loadSubSessions()
-  assert.equal(typeof assignSubSessionsByTurn, 'function', 'expected assignSubSessionsByTurn export')
-
+test('assignSubSessionsByTurn deduplicates sub-sessions across turns so read/stop follow-ups do not repeat cards', () => {
   const parentSelfKey = 'aaaa1111bbbb2222'
   const parent = makeSession(`nat-${parentSelfKey}`, 'agy', parentSelfKey)
   const claudeChild = makeSession('claude-ee924513', 'claude', '1111222233334444')
@@ -157,10 +137,7 @@ test('assignSubSessionsByTurn deduplicates sub-sessions across turns so read/sto
   assert.equal(assignSubSessionsByTurn([{ n: 1, texts: ['claude-ee924513'] }], new Map(), sessionKey(parent)).size, 0)
 })
 
-test('subSessionCost keeps full native catalog cost across closed and open turns while resolvedSessionRuns maps Turn.usage directly', async () => {
-  const { subSessionCost, resolvedSessionRuns } = await loadSubSessions()
-  assert.equal(typeof subSessionCost, 'function', 'expected subSessionCost export')
-
+test('subSessionCost keeps full native catalog cost across closed and open turns while resolvedSessionRuns maps Turn.usage directly', () => {
   const T0 = '2026-10-22T10:00:00.000Z'
   const T1 = '2026-10-22T10:02:00.000Z'
   const T2 = '2026-10-22T10:03:00.000Z'
@@ -268,4 +245,90 @@ test('subSessionCost keeps full native catalog cost across closed and open turns
   assert.equal(openRuns[0].cost, null)
 
   assert.deepEqual(subSessionCost(makeSession('codex-00001111', 'codex')), { usd: 0, hasCost: false })
+})
+
+test('resolvedSessionRuns expands historical turns on >80th sidelit sessions while preserving authoritative latest summary fields', () => {
+  const T1Start = '2026-10-22T10:00:00.000Z'
+  const T1End = '2026-10-22T10:05:00.000Z'
+  const T2Start = '2026-10-22T10:10:00.000Z'
+  const T2End = '2026-10-22T10:15:00.000Z'
+
+  const olderSidelit: Session = {
+    id: 'codex-81818181',
+    agent: 'codex',
+    origin: 'sidelit',
+    cwd: '/repo',
+    status: 'idle',
+    model: 'gpt-6.3-astra',
+    createdAt: T1Start,
+    updatedAt: T2End,
+    turns: [
+      {
+        n: 2,
+        startedAt: T2Start,
+        endedAt: T2End,
+        outcome: 'done',
+        tools: 4,
+        failedTools: 1,
+        usage: { inputTokens: 200_000, outputTokens: 10_000 },
+        model: 'gpt-6.3-astra',
+        brief: 'Authoritative Turn 2 summary',
+        briefId: 'brief-turn-2',
+      },
+    ],
+  }
+
+  const loadedTurns: Turn[] = [
+    {
+      n: 1,
+      startedAt: T1Start,
+      endedAt: T1End,
+      outcome: 'done',
+      kind: '',
+      detail: '',
+      steps: [],
+      toolCount: 3,
+      failedTools: 0,
+      usage: { inputTokens: 100_000, outputTokens: 5_000 },
+      model: 'gpt-6.3-astra',
+      reply: 'Turn 1 done.',
+      brief: 'Historical Turn 1 brief',
+    },
+    {
+      n: 2,
+      startedAt: T2Start,
+      endedAt: T2End,
+      outcome: 'done',
+      kind: '',
+      detail: '',
+      steps: [],
+      toolCount: 2,
+      failedTools: 0,
+      usage: { inputTokens: 150_000, outputTokens: 5_000 },
+      model: 'gpt-6.3-astra',
+      reply: 'Turn 2 done.',
+      brief: 'Transcript Turn 2 brief',
+    },
+  ]
+
+  const runs = resolvedSessionRuns(olderSidelit, loadedTurns)
+  assert.equal(runs.length, 2)
+  assert.deepEqual(
+    runs.map((r) => r.n),
+    [1, 2],
+  )
+
+  assert.equal(runs[0].brief, 'Historical Turn 1 brief')
+  assert.equal(runs[0].tools, 3)
+  assert.deepEqual(runs[0].usage, { inputTokens: 100_000, outputTokens: 5_000 })
+  assert.equal(runs[0].totalTurns, 2)
+  assert.equal(runs[0].session, olderSidelit)
+
+  assert.equal(runs[1].brief, 'Authoritative Turn 2 summary')
+  assert.equal(runs[1].briefId, 'brief-turn-2')
+  assert.equal(runs[1].tools, 4)
+  assert.equal(runs[1].failedTools, 1)
+  assert.deepEqual(runs[1].usage, { inputTokens: 200_000, outputTokens: 10_000 })
+  assert.equal(runs[1].totalTurns, 2)
+  assert.equal(runs[1].session, olderSidelit)
 })

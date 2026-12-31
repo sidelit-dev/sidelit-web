@@ -37,7 +37,7 @@
     "SECURITY.md"
   ],
   "scripts": {
-    "build": "vite build && tsc -p tsconfig.server.json",
+    "build": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\" && vite build && tsc -p tsconfig.server.json",
     "prepack": "npm run build",
     "prepublishOnly": "npm run check",
     "start": "node bin/sidelit-web.ts",

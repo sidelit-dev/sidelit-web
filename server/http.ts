@@ -1,6 +1,5 @@
 // Loopback-only HTTP server: serves the built UI, and a fixed set of API routes behind the security guards.
 import { AsyncLocalStorage } from 'node:async_hooks'
-import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -22,6 +21,7 @@ import {
   projectSwarmSnapshot,
 } from './dto.ts'
 import { HttpError } from './errors.ts'
+import { publicIdOf, SESSION_ID_RE } from './identity.ts'
 import { LocalLogsError } from './local-logs/errors.ts'
 import { createLocalLogsService, type LocalLogsService } from './local-logs/service.ts'
 import { loadModelsCache, mergeModelsCache } from './models-cache.ts'
@@ -43,7 +43,6 @@ const DIST =
     fs.existsSync(path.join(dir, 'index.html')),
   ) ?? path.resolve(import.meta.dirname, '../dist/client')
 
-const SESSION_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 const MAX_CLEAN_DAYS = 3650
 const SKILL_TARGETS = new Set<SkillTargetId>(['claude', 'agents'])
 const SKILL_ACTIONS = new Set<SkillAction>(['install', 'update', 'uninstall'])
@@ -85,7 +84,7 @@ function sendAsset(res: http.ServerResponse, pathname: string): void {
 function sessionId(encoded: string): string {
   try {
     const id = decodeURIComponent(encoded)
-    if (SESSION_ID.test(id)) return id
+    if (SESSION_ID_RE.test(id)) return id
   } catch {}
   throw new HttpError(400, 'Invalid session id.')
 }
@@ -110,7 +109,7 @@ export function createAppServer({
   runner,
   engineVersion = '0.0.0',
   externalSources = [],
-  localLogs = createLocalLogsService(),
+  localLogs: providedLocalLogs,
   disableLocalLogs = false,
   settingsHome,
   token = generateToken(),
@@ -123,6 +122,13 @@ export function createAppServer({
   settingsHome?: string
   token?: string
 }) {
+  const bootSettings = loadSettings(settingsHome).settings
+  const localLogs =
+    providedLocalLogs ??
+    createLocalLogsService(undefined, {
+      initialEnabled: !disableLocalLogs && bootSettings.localLogs === true,
+      initialWslTargets: process.platform === 'win32' ? bootSettings.wslDistros : [],
+    })
   const local = sidelitEnvironment(runner)
   // Per-request settings snapshot avoids reading settings.json repeatedly within one poll while never serving stale state.
   const requestSettings = new AsyncLocalStorage<{ current?: ReturnType<typeof loadSettings> }>()
@@ -182,7 +188,7 @@ export function createAppServer({
       const selfKey = typeof matched?.selfKey === 'string' ? matched.selfKey : ''
       if (!selfKey) return null
       const nativeEnv = envParam && envParam !== 'local' ? envParam : ''
-      targetId = `nat-${crypto.hash('sha256', `agy\0${nativeEnv}\0${selfKey}`).slice(0, 16)}`
+      targetId = publicIdOf('agy', nativeEnv, selfKey)
     }
     try {
       return projectSwarmSnapshot(await localLogs.readSwarm(targetId, enabledTargets()))

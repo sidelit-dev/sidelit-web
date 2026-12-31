@@ -117,11 +117,6 @@ function formatPartsDate(formatter: Intl.DateTimeFormat, epochMs: number): strin
   return `${year}-${month}-${day}`
 }
 
-/** Validates an IANA timezone string, falling back to `'UTC'` when unrecognized. */
-export function resolveTimeZone(timeZone: string): string {
-  return getDateFormatter(timeZone).timeZone
-}
-
 /** Formats an epoch timestamp as `YYYY-MM-DD` in the given IANA timezone (falling back to `'UTC'`). */
 export function formatDateInTimeZone(epochMs: number, timeZone: string): string {
   if (!isValidEpochMs(epochMs)) return ''

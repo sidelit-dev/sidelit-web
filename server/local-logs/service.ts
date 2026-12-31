@@ -7,6 +7,7 @@ import type {
   ShellLinkHint,
 } from '../../shared/local-logs.ts'
 import { createLocalLogsClient, type LocalLogsClient } from './client.ts'
+import { LocalLogsError } from './errors.ts'
 import { wslTargetsKey } from './paths.ts'
 
 const DEFAULT_REFRESH_WAIT_MS = 800
@@ -26,6 +27,8 @@ export interface LocalLogsService {
 }
 
 export interface LocalLogsServiceOptions {
+  initialEnabled?: boolean
+  initialWslTargets?: WslTarget[]
   refreshWaitMs?: number
   continueDelayMs?: number
   maxAutoPasses?: number
@@ -52,15 +55,18 @@ export function createLocalLogsService(
   const maxAutoPasses = options.maxAutoPasses ?? DEFAULT_MAX_AUTO_PASSES
   const sessionStaleMs = options.sessionStaleMs ?? DEFAULT_SESSION_STALE_MS
 
+  let enabled = options.initialEnabled ?? true
+  let pinnedWsl: WslTarget[] | null = options.initialWslTargets ? [...options.initialWslTargets] : null
   let snapshot: LocalLogsSnapshot | null = null
   let lastCompletedAt = 0
-  let scanning = false
   let lastError: string | undefined
   let inFlight: Promise<void> | null = null
   let continueTimer: ReturnType<typeof setTimeout> | null = null
   let gen = 0
   let activeWslSig: string | null = null
   let lastEnabled: boolean | null = null
+
+  const isScanning = (): boolean => inFlight !== null || continueTimer !== null
 
   const clearContinueTimer = (): void => {
     if (continueTimer) {
@@ -74,7 +80,6 @@ export function createLocalLogsService(
     gen += 1
     snapshot = null
     lastCompletedAt = 0
-    scanning = false
     lastError = undefined
     inFlight = null
   }
@@ -83,30 +88,26 @@ export function createLocalLogsService(
     if (inFlight) return inFlight
     clearContinueTimer()
     const myGen = gen
-    scanning = true
     lastError = undefined
     const job = client
       .scan({ wslTargets }, { env: options.env })
       .then((next) => {
-        if (myGen !== gen) return
+        if (myGen !== gen || !enabled) return
         snapshot = next
         lastCompletedAt = Date.now()
         lastError = undefined
         if (next.partial && remainingPasses > 0) {
           continueTimer = setTimeout(() => {
             continueTimer = null
-            if (myGen !== gen) return
+            if (myGen !== gen || !enabled) return
             void startScan(wslTargets, remainingPasses - 1)
           }, continueDelayMs)
           continueTimer.unref()
-        } else {
-          scanning = false
         }
       })
       .catch((err: unknown) => {
         if (myGen !== gen) return
         lastError = err instanceof Error ? err.message : String(err)
-        scanning = false
       })
       .finally(() => {
         if (inFlight === job) inFlight = null
@@ -114,6 +115,8 @@ export function createLocalLogsService(
     inFlight = job
     return job
   }
+
+  const resolveWsl = (callerTargets: WslTarget[]): WslTarget[] => pinnedWsl ?? callerTargets
 
   const syncWsl = (wslTargets: WslTarget[]): void => {
     const sig = wslTargetsKey(wslTargets)
@@ -123,58 +126,65 @@ export function createLocalLogsService(
 
   return {
     async getUsage(refresh: boolean, wslTargets: WslTarget[]): Promise<UsageApiPayload> {
-      syncWsl(wslTargets)
-      if (refresh) {
-        clearContinueTimer()
-        const job = startScan(wslTargets, maxAutoPasses)
-        if (refreshWaitMs > 0) await Promise.race([job, waitMs(refreshWaitMs)])
-      } else if (!snapshot && !scanning) {
-        const job = startScan(wslTargets, maxAutoPasses)
+      if (!enabled) return { enabled: false, scanning: false, snapshot: null }
+      const targets = resolveWsl(wslTargets)
+      syncWsl(targets)
+      if (refresh || (!snapshot && !isScanning())) {
+        const job = startScan(targets, maxAutoPasses)
         if (refreshWaitMs > 0) await Promise.race([job, waitMs(refreshWaitMs)])
       }
+      if (!enabled) return { enabled: false, scanning: false, snapshot: null }
       return {
         enabled: true,
-        scanning,
+        scanning: isScanning(),
         snapshot,
         ...(lastError ? { error: lastError } : {}),
       }
     },
 
     getNativeSessions(wslTargets: WslTarget[]): ListedNativeSession[] {
-      syncWsl(wslTargets)
+      if (!enabled) return []
+      const targets = resolveWsl(wslTargets)
+      syncWsl(targets)
       const stale = !snapshot || Date.now() - lastCompletedAt > sessionStaleMs
-      if (!scanning && stale) {
-        void startScan(wslTargets, maxAutoPasses)
+      if (!isScanning() && stale) {
+        void startScan(targets, maxAutoPasses)
       }
       return snapshot?.sessions ?? []
     },
 
     getArchivedSelfKeys(wslTargets: WslTarget[]): string[] {
-      syncWsl(wslTargets)
+      if (!enabled) return []
+      syncWsl(resolveWsl(wslTargets))
       return snapshot?.archivedSelfKeys ?? []
     },
 
     getShellLinks(wslTargets: WslTarget[]): ShellLinkHint[] {
-      syncWsl(wslTargets)
+      if (!enabled) return []
+      syncWsl(resolveWsl(wslTargets))
       return snapshot?.shellLinks ?? []
     },
 
     readTranscript(publicId: string, wslTargets: WslTarget[]): Promise<NativeTranscript> {
-      return client.readTranscript(publicId, wslTargets, { env: options.env })
+      if (!enabled) return Promise.reject(new LocalLogsError('forbidden', 'Local log reading is disabled.'))
+      return client.readTranscript(publicId, resolveWsl(wslTargets), { env: options.env })
     },
 
     readSwarm(publicId: string, wslTargets: WslTarget[]): Promise<SwarmSnapshot | null> {
-      return client.readSwarm ? client.readSwarm(publicId, wslTargets, { env: options.env }) : Promise.resolve(null)
+      if (!enabled) return Promise.reject(new LocalLogsError('forbidden', 'Local log reading is disabled.'))
+      const targets = resolveWsl(wslTargets)
+      return client.readSwarm ? client.readSwarm(publicId, targets, { env: options.env }) : Promise.resolve(null)
     },
 
     async onSettingsChanged(settings: Pick<WebSettings, 'localLogs'> & { wslDistros?: WslTarget[] }): Promise<void> {
-      const enabled = settings.localLogs === true
+      const nextEnabled = settings.localLogs === true
+      if (settings.wslDistros !== undefined) pinnedWsl = [...settings.wslDistros]
       const nextWslSig = settings.wslDistros !== undefined ? wslTargetsKey(settings.wslDistros) : null
       const wslChanged = nextWslSig !== null && activeWslSig !== null && nextWslSig !== activeWslSig
-      const hadState = scanning || snapshot !== null
-      const turnedOff = !enabled && (lastEnabled === true || hadState)
+      const turnedOff = !nextEnabled && (enabled || lastEnabled === true || isScanning() || snapshot !== null)
       const prevEnabled = lastEnabled
-      lastEnabled = enabled
+      enabled = nextEnabled
+      lastEnabled = nextEnabled
 
       if (turnedOff || wslChanged) {
         resetState()

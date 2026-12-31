@@ -561,3 +561,296 @@ test('built-in subagent stays in subagents while its cross-agent sidelit child p
     shellMain.estimatedUsd,
   )
 })
+
+test('colliding selfKey across local and WSL environments produces separate MainSessions in both input orders', () => {
+  const localRoot = session('nat-localroot0000001', 'claude', [turn(1, 0, 'Local root.')], {
+    origin: 'native',
+    selfKey: 'samekey000000001',
+    cwd: '/app',
+    model: 'claude-opus-5-6',
+  })
+  const localChild = session('claude-11111111', 'claude', [turn(1, 1, 'Local child.')], {
+    ownerKey: 'samekey000000001',
+    cwd: '/app',
+    model: 'claude-sonnet-5-6',
+  })
+  const wslRoot = session('nat-wslroot000000001', 'codex', [turn(1, 2, 'WSL root.')], {
+    origin: 'native',
+    env: 'wsl:Ubuntu-24.04',
+    selfKey: 'samekey000000001',
+    cwd: '/app',
+    model: 'gpt-6.3-astra',
+  })
+  const wslChild = session('codex-22222222', 'codex', [turn(1, 3, 'WSL child.')], {
+    env: 'wsl:Ubuntu-24.04',
+    ownerKey: 'samekey000000001',
+    cwd: '/app',
+    model: 'gpt-6.3-astra',
+  })
+
+  for (const input of [
+    [localRoot, localChild, wslRoot, wslChild],
+    [wslChild, localChild, wslRoot, localRoot],
+  ]) {
+    const mains = buildMainSessions(input)
+    assert.equal(mains.length, 2)
+
+    const localMain = mains.find((m) => m.key === 'owner:samekey000000001')
+    const wslMain = mains.find((m) => m.key === 'owner:wsl:Ubuntu-24.04:samekey000000001')
+    assert.ok(localMain, 'expected local MainSession keyed owner:samekey000000001')
+    assert.ok(wslMain, 'expected WSL MainSession keyed owner:wsl:Ubuntu-24.04:samekey000000001')
+
+    assert.equal(localMain.root?.id, 'nat-localroot0000001')
+    assert.deepEqual(idsOf(localMain), [['claude-11111111']])
+    assert.equal(wslMain.root?.id, 'nat-wslroot000000001')
+    assert.deepEqual(idsOf(wslMain), [['codex-22222222']])
+
+    const allBillableIds = [...localMain.billableRuns, ...wslMain.billableRuns].map((run) => run.session.id).sort()
+    assert.deepEqual(allBillableIds, [
+      'claude-11111111',
+      'codex-22222222',
+      'nat-localroot0000001',
+      'nat-wslroot000000001',
+    ])
+  }
+})
+
+test('per-turn costUsd deduplicates subagents within a costUsd turn without suppressing subagents on later turns lacking costUsd', () => {
+  // Turn 1 (10:00–10:05) reports costUsd covering nat-sub1 (10:01),
+  // while Turn 2 (10:10–10:15) has no costUsd so nat-sub2 (10:11) must stay billable.
+  const coordKey = 'coord999900001111'
+  const workerKey = 'workr999900002222'
+  const coord = session(
+    `nat-${coordKey}`,
+    'agy',
+    [
+      {
+        n: 1,
+        startedAt: '2026-12-28T09:59:00.000Z',
+        endedAt: '2026-12-28T10:16:00.000Z',
+        outcome: 'done',
+        tools: 1,
+        brief: 'Coordinate turns',
+        briefId: 'coord-turns',
+      },
+    ],
+    { origin: 'native', selfKey: coordKey, title: 'Coordinator' },
+  )
+  const worker = session(
+    'claude-33334444',
+    'claude',
+    [
+      {
+        n: 1,
+        startedAt: '2026-12-28T10:00:00.000Z',
+        endedAt: '2026-12-28T10:05:00.000Z',
+        outcome: 'done',
+        tools: 1,
+        usage: { inputTokens: 10_000, outputTokens: 1_000, costUsd: 1.25 },
+        brief: 'Turn 1 with costUsd',
+        briefId: 'turn-1',
+      },
+      {
+        n: 2,
+        startedAt: '2026-12-28T10:10:00.000Z',
+        endedAt: '2026-12-28T10:15:00.000Z',
+        outcome: 'done',
+        tools: 2,
+        usage: { inputTokens: 100_000, outputTokens: 0 },
+        brief: 'Turn 2 without costUsd',
+        briefId: 'turn-2',
+      },
+    ],
+    {
+      selfKey: workerKey,
+      ownerKey: coordKey,
+      model: 'claude-opus-5-6',
+    },
+  )
+  const sub1 = session(
+    'nat-sub1',
+    'claude',
+    [
+      {
+        n: 1,
+        startedAt: '2026-12-28T10:01:00.000Z',
+        endedAt: '2026-12-28T10:02:00.000Z',
+        outcome: 'done',
+        tools: 1,
+        usage: { inputTokens: 100_000, outputTokens: 0 },
+        brief: 'Turn 1 subagent',
+        briefId: 'sub-1',
+      },
+    ],
+    {
+      origin: 'native',
+      selfKey: 'sub1000000000001',
+      parent: { selfKey: workerKey, via: 'subagent' },
+      model: 'claude-sonnet-5-6',
+    },
+  )
+  const sub2 = session(
+    'nat-sub2',
+    'claude',
+    [
+      {
+        n: 1,
+        startedAt: '2026-12-28T10:11:00.000Z',
+        endedAt: '2026-12-28T10:12:00.000Z',
+        outcome: 'done',
+        tools: 1,
+        usage: { inputTokens: 100_000, outputTokens: 0 },
+        brief: 'Turn 2 subagent',
+        briefId: 'sub-2',
+      },
+    ],
+    {
+      origin: 'native',
+      selfKey: 'sub2000000000002',
+      parent: { selfKey: workerKey, via: 'subagent' },
+      model: 'claude-sonnet-5-6',
+    },
+  )
+
+  const [main] = buildMainSessions([coord, worker, sub1, sub2])
+  assert.deepEqual(subagentIdsOf(main), ['nat-sub1', 'nat-sub2'])
+  assert.equal(
+    main.billableRuns.some((run) => run.session.id === 'nat-sub1'),
+    false,
+    'nat-sub1 during Turn 1 (with costUsd) must be deduplicated',
+  )
+  assert.equal(
+    main.billableRuns.some((run) => run.session.id === 'nat-sub2'),
+    true,
+    'nat-sub2 during Turn 2 (without costUsd) must not be suppressed',
+  )
+  assert.ok(Math.abs(main.estimatedUsd - 1.85) < 1e-9, `expected 1.85, got ${main.estimatedUsd}`)
+  assert.ok(Math.abs(main.billableRuns.reduce((sum, run) => sum + (run.cost?.usd ?? 0), 0) - main.estimatedUsd) < 1e-9)
+})
+
+test('exact interval containment beats ±5s tolerance on adjacent turns when attributing subagent costUsd', () => {
+  const workerKey = 'workadj000000001'
+  const worker = session(
+    'claude-55556666',
+    'claude',
+    [
+      {
+        n: 1,
+        startedAt: '2026-10-22T00:00:00.000Z',
+        endedAt: '2026-10-22T00:00:05.000Z',
+        outcome: 'done',
+        tools: 1,
+        usage: { inputTokens: 100_000, outputTokens: 0 },
+        brief: 'Turn 1 without costUsd',
+        briefId: 'adj-turn-1',
+      },
+      {
+        n: 2,
+        startedAt: '2026-10-22T00:00:06.000Z',
+        endedAt: '2026-10-22T00:00:15.000Z',
+        outcome: 'done',
+        tools: 2,
+        usage: { inputTokens: 100_000, outputTokens: 0, costUsd: 1.0 },
+        brief: 'Turn 2 with costUsd',
+        briefId: 'adj-turn-2',
+      },
+    ],
+    {
+      selfKey: workerKey,
+      model: 'claude-opus-5-6',
+    },
+  )
+  const subagent = session(
+    'nat-sub-adj',
+    'claude',
+    [
+      {
+        n: 1,
+        startedAt: '2026-10-22T00:00:03.000Z',
+        endedAt: '2026-10-22T00:00:05.000Z',
+        outcome: 'done',
+        tools: 1,
+        usage: { inputTokens: 100_000, outputTokens: 0 },
+        brief: 'Subagent inside Turn 1',
+        briefId: 'adj-sub-1',
+      },
+    ],
+    {
+      origin: 'native',
+      selfKey: 'subadj0000000001',
+      parent: { selfKey: workerKey, via: 'subagent' },
+      model: 'claude-sonnet-5-6',
+    },
+  )
+
+  const mains = buildMainSessions([worker, subagent])
+  assert.equal(mains.length, 1)
+  const [main] = mains
+  assert.deepEqual(subagentIdsOf(main), ['nat-sub-adj'])
+  assert.equal(
+    main.billableRuns.some((run) => run.session.id === 'nat-sub-adj'),
+    true,
+    'subagent strictly inside Turn 1 must not be suppressed by Turn 2 costUsd within ±5s',
+  )
+  assert.ok(Math.abs(main.estimatedUsd - 1.6) < 1e-9, `expected 1.6, got ${main.estimatedUsd}`)
+})
+
+test('truncated >80th sidelit session exposing only its priced Turn 2 does not suppress an earlier Turn 1 subagent', () => {
+  const workerKey = 'worktrunc0000001'
+  const worker = session(
+    'claude-81819999',
+    'claude',
+    [
+      {
+        n: 2,
+        startedAt: '2026-10-22T00:01:00.000Z',
+        endedAt: '2026-10-22T00:01:10.000Z',
+        outcome: 'done',
+        tools: 1,
+        usage: { inputTokens: 100_000, outputTokens: 0, costUsd: 1.0 },
+        brief: 'Turn 2 with costUsd',
+        briefId: 'trunc-turn-2',
+      },
+    ],
+    {
+      origin: 'sidelit',
+      selfKey: workerKey,
+      model: 'claude-opus-5-6',
+      createdAt: '2026-10-22T00:00:00.000Z',
+      updatedAt: '2026-10-22T00:01:10.000Z',
+    },
+  )
+  const subagent = session(
+    'nat-sub-early',
+    'claude',
+    [
+      {
+        n: 1,
+        startedAt: '2026-10-22T00:00:00.000Z',
+        endedAt: '2026-10-22T00:00:10.000Z',
+        outcome: 'done',
+        tools: 1,
+        usage: { inputTokens: 1_000_000, outputTokens: 0 },
+        brief: 'Early Turn 1 subagent',
+        briefId: 'trunc-sub-1',
+      },
+    ],
+    {
+      origin: 'native',
+      selfKey: 'subearly00000001',
+      parent: { selfKey: workerKey, via: 'subagent' },
+      model: 'claude-sonnet-5-6',
+    },
+  )
+
+  const mains = buildMainSessions([worker, subagent])
+  assert.equal(mains.length, 1)
+  const [main] = mains
+  assert.deepEqual(subagentIdsOf(main), ['nat-sub-early'])
+  assert.equal(
+    main.billableRuns.some((run) => run.session.id === 'nat-sub-early'),
+    true,
+    'early Turn 1 subagent must not be suppressed when truncated worker only exposes priced Turn 2',
+  )
+  assert.equal(main.estimatedUsd, 3.0)
+})

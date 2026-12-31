@@ -14,11 +14,12 @@ import type {
   SwarmPost,
   SwarmSnapshot,
   Usage,
+  UsageSlice,
 } from '../shared/contract.ts'
 import { identityDigest } from './identity.ts'
 
 const MAX_TEXT_CHARS = 200_000
-const MAX_FIELD_CHARS = 16 * 1024
+export const MAX_FIELD_CHARS = 16 * 1024
 const MAX_SWARM_POST_CHARS = 32_768
 const MAX_TURN_NUMBER = 1_000_000
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -27,7 +28,7 @@ const DOCTOR_PROBES = new Set(['auth', 'handshake'])
 const WRITE_BOUNDARIES = new Set(['workspace-sandbox', 'auto-mode', 'unrestricted'])
 const SWARM_ROLES = new Set<SwarmMember['role']>(['coordinator', 'worker'])
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
@@ -47,17 +48,17 @@ function nonNegInt(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
 }
 
-function nonNegNumber(value: unknown): number | undefined {
+export function nonNegNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
 }
 
-function safeTurnNumber(value: unknown): number | undefined {
+export function safeTurnNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_TURN_NUMBER
     ? value
     : undefined
 }
 
-function boundStr(value: unknown, maxChars = MAX_FIELD_CHARS): string | undefined {
+export function boundStr(value: unknown, maxChars = MAX_FIELD_CHARS): string | undefined {
   if (typeof value !== 'string') return undefined
   return value.length > maxChars ? value.slice(0, maxChars) : value
 }
@@ -76,23 +77,43 @@ function boundProse(value: unknown, maxChars = MAX_FIELD_CHARS): string | undefi
   return redacted.length > maxChars ? redacted.slice(0, maxChars) : redacted
 }
 
-/** Only declared accounting fields may cross the browser boundary, including inside lastTurn. */
-export function projectUsage(usage: unknown): Usage | undefined {
-  if (!isRecord(usage)) return undefined
-  const inputTokens = nonNegNumber(usage.inputTokens)
-  const outputTokens = nonNegNumber(usage.outputTokens)
+function projectBaseUsage(raw: unknown): Omit<Usage, 'costUsd' | 'breakdown'> | undefined {
+  if (!isRecord(raw)) return undefined
+  const inputTokens = nonNegNumber(raw.inputTokens)
+  const outputTokens = nonNegNumber(raw.outputTokens)
   if (inputTokens === undefined || outputTokens === undefined) return undefined
-  const cachedInputTokens = nonNegNumber(usage.cachedInputTokens)
-  const cacheWriteInputTokens = nonNegNumber(usage.cacheWriteInputTokens)
-  const cacheWrite1hInputTokens = nonNegNumber(usage.cacheWrite1hInputTokens)
-  const costUsd = nonNegNumber(usage.costUsd)
+  const cachedInputTokens = nonNegNumber(raw.cachedInputTokens)
+  const cacheWriteInputTokens = nonNegNumber(raw.cacheWriteInputTokens)
+  const cacheWrite1hInputTokens = nonNegNumber(raw.cacheWrite1hInputTokens)
   return {
     inputTokens,
     outputTokens,
     ...(cachedInputTokens !== undefined && { cachedInputTokens }),
     ...(cacheWriteInputTokens !== undefined && { cacheWriteInputTokens }),
     ...(cacheWrite1hInputTokens !== undefined && { cacheWrite1hInputTokens }),
+  }
+}
+
+/** Only declared accounting fields may cross the browser boundary, including inside lastTurn. */
+export function projectUsage(usage: unknown): Usage | undefined {
+  const base = projectBaseUsage(usage)
+  if (!base || !isRecord(usage)) return undefined
+  const costUsd = nonNegNumber(usage.costUsd)
+  const rawBreakdown = Array.isArray(usage.breakdown)
+    ? usage.breakdown.flatMap((item): UsageSlice[] => {
+        if (!isRecord(item)) return []
+        const model = boundStr(item.model, 256)?.trim()
+        const sliceUsage = projectBaseUsage(item.usage)
+        if (!model || !sliceUsage) return []
+        const tier = item.tier === 'high' ? 'high' : undefined
+        return [{ model, ...(tier && { tier }), usage: sliceUsage }]
+      })
+    : undefined
+  const breakdown = rawBreakdown && rawBreakdown.length > 0 ? rawBreakdown : undefined
+  return {
+    ...base,
     ...(costUsd !== undefined && { costUsd }),
+    ...(breakdown && { breakdown }),
   }
 }
 

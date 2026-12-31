@@ -57,26 +57,31 @@ function EmptyState({
   )
 }
 
+function forEachMainSession(
+  main: MainSession,
+  visit: (session: Session, kind: 'root' | 'collab' | 'subagent') => void,
+): void {
+  if (main.root) visit(main.root, 'root')
+  for (const round of main.rounds) {
+    for (const run of round.runs) visit(run.session, 'collab')
+  }
+  for (const list of Object.values(main.helpers)) {
+    for (const helper of list) visit(helper, 'collab')
+  }
+  for (const subagent of main.subagents) visit(subagent, 'subagent')
+}
+
 function collectSessionMap(
   session: MainSession,
   { includeRoot = true, includeSubagents = true }: { includeRoot?: boolean; includeSubagents?: boolean } = {},
 ): Map<string, Session> {
   const map = new Map<string, Session>()
-  const add = (item?: Session) => {
-    if (!item) return
+  forEachMainSession(session, (item, kind) => {
+    if (kind === 'root' && !includeRoot) return
+    if (kind === 'subagent' && !includeSubagents) return
     if (item.selfKey) map.set(item.selfKey.toLowerCase(), item)
     map.set(item.id.toLowerCase(), item)
-  }
-  if (includeRoot) add(session.root)
-  for (const round of session.rounds) {
-    for (const run of round.runs) add(run.session)
-  }
-  for (const list of Object.values(session.helpers)) {
-    for (const helper of list) add(helper)
-  }
-  if (includeSubagents) {
-    for (const subagent of session.subagents) add(subagent)
-  }
+  })
   return map
 }
 
@@ -120,21 +125,9 @@ function CoordinatorWorkbench(
   const localMap = useMemo(() => collectSessionMap(session, { includeRoot: true, includeSubagents: true }), [session])
   const bySessionKey = useMemo(() => {
     const map = new Map<string, Session>()
-    const add = (item?: Session) => {
-      if (item) map.set(sessionKey(item), item)
-    }
-    const addMain = (main: MainSession) => {
-      add(main.root)
-      for (const round of main.rounds) {
-        for (const run of round.runs) add(run.session)
-      }
-      for (const list of Object.values(main.helpers)) {
-        for (const helper of list) add(helper)
-      }
-      for (const subagent of main.subagents) add(subagent)
-    }
-    for (const main of allSessions) addMain(main)
-    addMain(session)
+    const add = (item: Session) => map.set(sessionKey(item), item)
+    for (const main of allSessions) forEachMainSession(main, add)
+    forEachMainSession(session, add)
     return map
   }, [session, allSessions])
 
@@ -148,19 +141,12 @@ function CoordinatorWorkbench(
       if (!selfKey) return undefined
       const direct = localMap.get(selfKey.toLowerCase())
       if (direct) return direct
+      let found: Session | undefined
       for (const main of allSessions) {
-        if (main.root?.selfKey === selfKey || main.root?.id === selfKey) return main.root
-        for (const round of main.rounds) {
-          for (const run of round.runs) {
-            if (run.session.selfKey === selfKey || run.session.id === selfKey) return run.session
-          }
-        }
-        for (const list of Object.values(main.helpers)) {
-          const hit = list.find((h) => h.selfKey === selfKey || h.id === selfKey)
-          if (hit) return hit
-        }
-        const subHit = main.subagents.find((s) => s.selfKey === selfKey || s.id === selfKey)
-        if (subHit) return subHit
+        forEachMainSession(main, (item) => {
+          if (!found && (item.selfKey === selfKey || item.id === selfKey)) found = item
+        })
+        if (found) return found
       }
       return undefined
     },

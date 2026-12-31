@@ -193,14 +193,6 @@ function runLocalLogsChild(
   })
 }
 
-/** Spawns the isolated local-logs child process for a single stdio JSON request. */
-export function execLocalLogsRequest(
-  request: LocalLogsRequest,
-  options: ExecLocalLogsOptions = {},
-): Promise<LocalLogsResponse> {
-  return runLocalLogsChild(request, options)
-}
-
 /** Creates a local-logs bridge with serialized scan writes, non-blocking transcript reads, and active child abort. */
 export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
   const inFlight = new Map<string, Promise<LocalLogsResponse>>()

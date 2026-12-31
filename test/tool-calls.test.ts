@@ -1,7 +1,7 @@
 // Contract tests for telling what a tool call did, and which line of a long command to show for it.
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { classifyCall, describeCall } from '../shared/tool-calls.ts'
+import { describeCall } from '../shared/tool-calls.ts'
 
 const PWSH = String.raw`"C:\\Users\\dev\\WindowsApps\\pwsh.exe" -NoProfile -Command `
 
@@ -77,8 +77,8 @@ test('O4 classifies shell read/search operands, separates webFetch from webSearc
   assert.ok(psRead.target.endsWith('http.ts'), `got ${psRead.target}`)
 
   // Web search vs web fetch must be distinct activities.
-  assert.equal(classifyCall('WebSearch', 'node sqlite wal mode'), 'webSearch')
-  assert.equal(classifyCall('search_web', 'iana timezone offsets'), 'webSearch')
+  assert.equal(describeCall('WebSearch', 'node sqlite wal mode').activity, 'webSearch')
+  assert.equal(describeCall('search_web', 'iana timezone offsets').activity, 'webSearch')
   const fetchCall = describeCall('WebFetch', 'https://user:pass@api.example.com/v1/items?token=supersecret#frag')
   assert.equal(fetchCall.activity, 'webFetch')
   assert.equal(fetchCall.target, 'api.example.com')
@@ -101,9 +101,9 @@ test('O4 classifies shell read/search operands, separates webFetch from webSearc
   }
 
   // Other O4 activity buckets.
-  assert.equal(classifyCall('mcp__github__list_issues', '{}'), 'mcp')
-  assert.equal(classifyCall('Agent', 'Audit local-logs scanner'), 'subagent')
-  assert.equal(classifyCall('TodoWrite', 'Update checklist'), 'plan')
+  assert.equal(describeCall('mcp__github__list_issues', '{}').activity, 'mcp')
+  assert.equal(describeCall('Agent', 'Audit local-logs scanner').activity, 'subagent')
+  assert.equal(describeCall('TodoWrite', 'Update checklist').activity, 'plan')
 })
 
 test('inline-code runners never leak positional secrets and secret tokens or URI credentials are redacted', () => {

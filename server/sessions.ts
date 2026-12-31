@@ -12,8 +12,17 @@ import type {
 } from '../shared/contract.ts'
 import type { ListedNativeSession, ShellLinkHint } from '../shared/local-logs.ts'
 import { buildTurns, type Turn } from '../shared/turns.ts'
-import { projectContext, projectPage, projectUsage, redactConversationLinks } from './dto.ts'
-import { identityDigest } from './identity.ts'
+import {
+  boundStr,
+  isRecord,
+  nonNegNumber,
+  projectContext,
+  projectPage,
+  projectUsage,
+  redactConversationLinks,
+  safeTurnNumber,
+} from './dto.ts'
+import { identityDigest, SESSION_ID_RE } from './identity.ts'
 
 export { projectDetail, projectPage } from './dto.ts'
 
@@ -39,34 +48,12 @@ const EVENT_READ_LIMIT = 80
 const MAX_CACHED_LOGS = 500
 const READ_CONCURRENCY = 6
 const BRIEF_CHARS = 240
-const MAX_FIELD_CHARS = 16 * 1024
-const MAX_TURN_NUMBER = 1_000_000
 const MAX_EVENT_PAGES = 100
 const MAX_EVENTS = 20_000
 const SHELL_LINK_PRE_MS = 15_000
 const SHELL_LINK_POST_MS = 60_000
-const SESSION_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i
 const VALID_STATUSES = new Set(['starting', 'running', 'idle'])
 const PARENT_VIAS = new Set<ParentLink['via']>(['sidelit', 'subagent', 'shell', 'reported'])
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-function boundString(value: unknown, maxChars = MAX_FIELD_CHARS): string | undefined {
-  if (typeof value !== 'string') return undefined
-  return value.length > maxChars ? value.slice(0, maxChars) : value
-}
-
-function nonNegNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
-}
-
-function safeTurnNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_TURN_NUMBER
-    ? value
-    : undefined
-}
 
 async function forEachConcurrently<T>(items: T[], run: (item: T) => Promise<void>): Promise<void> {
   const queue = items.values()
@@ -78,7 +65,7 @@ async function forEachConcurrently<T>(items: T[], run: (item: T) => Promise<void
 
 function projectParentLink(raw: unknown): ParentLink | undefined {
   if (!isRecord(raw)) return undefined
-  const selfKey = boundString(raw.selfKey, 64)
+  const selfKey = boundStr(raw.selfKey, 64)
   const via = typeof raw.via === 'string' && PARENT_VIAS.has(raw.via as ParentLink['via']) ? raw.via : undefined
   if (!selfKey || !via) return undefined
   const turn = safeTurnNumber(raw.turn)
@@ -131,12 +118,12 @@ function turnsOf({ createdAt, lastTurn }: ListedSession, logged: TurnSummary[]):
   const known = logged.find((turn) => turn.n === n)
   const latest: TurnSummary = { startedAt: createdAt, tools: 0, ...known, n }
   if (lastTurn && isRecord(lastTurn)) {
-    const startedAt = boundString(lastTurn.startedAt, 64)
+    const startedAt = boundStr(lastTurn.startedAt, 64)
     const tools = nonNegNumber(lastTurn.tools)
-    const endedAt = boundString(lastTurn.endedAt, 64)
-    const outcome = boundString(lastTurn.outcome, 64)
-    const kind = boundString(lastTurn.kind, 128)
-    const model = boundString(lastTurn.model, 256)
+    const endedAt = boundStr(lastTurn.endedAt, 64)
+    const outcome = boundStr(lastTurn.outcome, 64)
+    const kind = boundStr(lastTurn.kind, 128)
+    const model = boundStr(lastTurn.model, 256)
     const usage = projectUsage(lastTurn.usage)
     const context = projectContext(lastTurn.context)
     if (startedAt) latest.startedAt = startedAt
@@ -152,36 +139,26 @@ function turnsOf({ createdAt, lastTurn }: ListedSession, logged: TurnSummary[]):
   return [...logged.filter((turn) => turn.n < n), latest]
 }
 
-function projectSession(session: ListedSession, env: string, logged: TurnSummary[]): Session | null {
-  if (!isRecord(session)) return null
-  const id = boundString(session.id, 128)
-  const agent = boundString(session.agent, 64)
-  const cwd = boundString(session.cwd, 4096)
-  const createdAt = boundString(session.createdAt, 64)
-  const updatedAt = boundString(session.updatedAt, 64)
-  if (!id || !SESSION_ID.test(id) || !agent || cwd === undefined || !createdAt || !updatedAt) return null
-  const status = VALID_STATUSES.has(session.status) ? session.status : 'idle'
-  const selfKey = boundString(session.selfKey, 64)
-  const origin: SessionOrigin = env.startsWith('ext:') ? (env as SessionOrigin) : 'sidelit'
-  const title = boundString(session.title, 512)
-  const branch = boundString(session.branch, 256)
-  const parent = projectParentLink(session.parent)
-  const forkedFrom = boundString(session.forkedFrom, 64)
-  const hasSwarm = session.hasSwarm === true ? true : undefined
-  const openTurn = session.openTurn === true ? true : undefined
-  const ownerKey = boundString(session.ownerKey, 64)
-  const coordinator = boundString(session.coordinator, 64)
-  const model = boundString(session.model, 256)
-  const effort = boundString(session.effort, 64)
-  const permission = boundString(session.permission, 64)
-  const stalled = typeof session.stalled === 'boolean' ? session.stalled : undefined
-
+function projectCommonFields(raw: Record<string, unknown>) {
+  const id = boundStr(raw.id, 128)
+  const agent = boundStr(raw.agent, 64)
+  const cwd = boundStr(raw.cwd, 4096)
+  const createdAt = boundStr(raw.createdAt, 64)
+  const updatedAt = boundStr(raw.updatedAt, 64)
+  if (!id || !SESSION_ID_RE.test(id) || !agent || cwd === undefined || !createdAt || !updatedAt) return null
+  const selfKey = boundStr(raw.selfKey, 64)
+  const branch = boundStr(raw.branch, 256)
+  const parent = projectParentLink(raw.parent)
+  const forkedFrom = boundStr(raw.forkedFrom, 64)
+  const hasSwarm = raw.hasSwarm === true ? true : undefined
+  const openTurn = raw.openTurn === true ? true : undefined
+  const title = boundStr(raw.title, 512)
+  const model = boundStr(raw.model, 256)
+  const effort = boundStr(raw.effort, 64)
   return {
     id,
     agent,
     cwd,
-    origin,
-    status,
     createdAt,
     updatedAt,
     ...(selfKey !== undefined && { selfKey }),
@@ -191,10 +168,28 @@ function projectSession(session: ListedSession, env: string, logged: TurnSummary
     ...(hasSwarm !== undefined && { hasSwarm }),
     ...(openTurn !== undefined && { openTurn }),
     ...(title !== undefined && { title }),
-    ...(ownerKey !== undefined && { ownerKey }),
-    ...(coordinator !== undefined && { coordinator }),
     ...(model !== undefined && { model }),
     ...(effort !== undefined && { effort }),
+  }
+}
+
+function projectSession(session: ListedSession, env: string, logged: TurnSummary[]): Session | null {
+  if (!isRecord(session)) return null
+  const base = projectCommonFields(session)
+  if (!base) return null
+  const status = VALID_STATUSES.has(session.status) ? session.status : 'idle'
+  const origin: SessionOrigin = env.startsWith('ext:') ? (env as SessionOrigin) : 'sidelit'
+  const ownerKey = boundStr(session.ownerKey, 64)
+  const coordinator = boundStr(session.coordinator, 64)
+  const permission = boundStr(session.permission, 64)
+  const stalled = typeof session.stalled === 'boolean' ? session.stalled : undefined
+
+  return {
+    ...base,
+    origin,
+    status,
+    ...(ownerKey !== undefined && { ownerKey }),
+    ...(coordinator !== undefined && { coordinator }),
     ...(permission !== undefined && { permission }),
     ...(stalled !== undefined && { stalled }),
     ...(env !== 'local' && { env }),
@@ -204,53 +199,27 @@ function projectSession(session: ListedSession, env: string, logged: TurnSummary
 
 function projectNativeSession(native: ListedNativeSession): Session | null {
   if (!isRecord(native)) return null
-  const id = boundString(native.id, 128)
-  const selfKey = boundString(native.selfKey, 64)
-  const agent = boundString(native.agent, 64)
-  const cwd = boundString(native.cwd, 4096)
-  const createdAt = boundString(native.createdAt, 64)
-  const updatedAt = boundString(native.updatedAt, 64)
-  if (!id || !SESSION_ID.test(id) || !selfKey || !agent || cwd === undefined || !createdAt || !updatedAt) return null
+  const base = projectCommonFields(native)
+  if (!base?.selfKey) return null
 
-  const env = boundString(native.env, 128)
+  const env = boundStr(native.env, 128)
   const status = native.status === 'running' ? 'running' : 'idle'
-  const branch = boundString(native.branch, 256)
-  const title = boundString(native.title, 512)
-  const model = boundString(native.model, 256)
-  const effort = boundString(native.effort, 64)
-  const parent = projectParentLink(native.parent)
-  const forkedFrom = boundString(native.forkedFrom, 64)
-  const hasSwarm = native.hasSwarm === true ? true : undefined
-  const openTurn = native.openTurn === true ? true : undefined
   const usage = projectUsage(native.usage)
 
   const summaryTurn: TurnSummary = {
     n: 1,
-    startedAt: createdAt,
-    ...(status === 'idle' && { endedAt: updatedAt, outcome: 'done' }),
+    startedAt: base.createdAt,
+    ...(status === 'idle' && { endedAt: base.updatedAt, outcome: 'done' }),
     tools: 0,
     ...(usage && { usage }),
-    ...(model !== undefined && { model }),
+    ...(base.model !== undefined && { model: base.model }),
   }
 
   return {
-    id,
-    agent,
-    cwd,
+    ...base,
     ...(env && env !== 'local' && { env }),
     origin: 'native',
-    selfKey,
-    ...(branch !== undefined && { branch }),
-    ...(parent !== undefined && { parent }),
-    ...(forkedFrom !== undefined && { forkedFrom }),
-    ...(hasSwarm !== undefined && { hasSwarm }),
-    ...(openTurn !== undefined && { openTurn }),
     status,
-    createdAt,
-    updatedAt,
-    ...(title !== undefined && { title }),
-    ...(model !== undefined && { model }),
-    ...(effort !== undefined && { effort }),
     turns: [summaryTurn],
   }
 }
@@ -318,7 +287,8 @@ export function createSessionService(getSources: () => SessionSource[], options:
     const listed = Array.isArray(result?.sessions)
       ? result.sessions
           .filter(
-            (item): item is ListedSession => isRecord(item) && typeof item.id === 'string' && SESSION_ID.test(item.id),
+            (item): item is ListedSession =>
+              isRecord(item) && typeof item.id === 'string' && SESSION_ID_RE.test(item.id),
           )
           .slice(0, LIST_LIMIT)
       : []
@@ -375,14 +345,19 @@ export function createSessionService(getSources: () => SessionSource[], options:
         }
       }
 
+      const scopeKey = (env: string | undefined, selfKey: string): string => {
+        const normEnv = env && env !== 'local' ? env : ''
+        return normEnv ? `${normEnv}\0${selfKey}` : selfKey
+      }
+
       const hiddenKeys = new Set<string>(options.getArchivedSelfKeys?.() ?? [])
       const nativeSessions = options.getNativeSessions?.() ?? []
       for (const native of nativeSessions) {
         const nativeEnv = native.env && native.env !== 'local' ? native.env : ''
         const existing = sidelitByEnvSelfKey.get(`${nativeEnv}\0${native.selfKey}`)
         if (existing) {
-          const branch = boundString(native.branch, 256)
-          const title = boundString(native.title, 512)
+          const branch = boundStr(native.branch, 256)
+          const title = boundStr(native.title, 512)
           if (!existing.branch && branch) existing.branch = branch
           if (!existing.title && title) existing.title = title
           if (native.hasSwarm) existing.hasSwarm = true
@@ -390,7 +365,7 @@ export function createSessionService(getSources: () => SessionSource[], options:
           continue
         }
         if (native.headlessRoot === true) {
-          hiddenKeys.add(native.selfKey)
+          hiddenKeys.add(scopeKey(nativeEnv, native.selfKey))
           continue
         }
         const projectedNative = projectNativeSession(native)
@@ -398,27 +373,40 @@ export function createSessionService(getSources: () => SessionSource[], options:
       }
 
       if (hiddenKeys.size > 0) {
+        const isHiddenKey = (env: string | undefined, selfKey: string | undefined): boolean => {
+          if (!selfKey) return false
+          const normEnv = env && env !== 'local' ? env : ''
+          const scoped = normEnv ? `${normEnv}\0${selfKey}` : selfKey
+          if (hiddenKeys.has(scoped)) return true
+          if (normEnv !== '' && hiddenKeys.has(selfKey)) {
+            const hasIndependentSameEnv = projected.some(
+              (s) =>
+                (s.env && s.env !== 'local' ? s.env : '') === normEnv &&
+                s.selfKey === selfKey &&
+                !hiddenKeys.has(`${normEnv}\0${selfKey}`),
+            )
+            return !hasIndependentSameEnv
+          }
+          return false
+        }
+
         let changed = true
         while (changed) {
           changed = false
           for (const s of projected) {
-            if (!s.selfKey || hiddenKeys.has(s.selfKey)) continue
-            const hiddenByParent =
-              (s.ownerKey !== undefined && hiddenKeys.has(s.ownerKey)) ||
-              (s.parent?.selfKey !== undefined && hiddenKeys.has(s.parent.selfKey))
+            if (!s.selfKey) continue
+            const scopedSelf = scopeKey(s.env, s.selfKey)
+            if (hiddenKeys.has(scopedSelf)) continue
+            const hiddenByParent = isHiddenKey(s.env, s.ownerKey) || isHiddenKey(s.env, s.parent?.selfKey)
             if (hiddenByParent) {
-              hiddenKeys.add(s.selfKey)
+              hiddenKeys.add(scopedSelf)
               changed = true
             }
           }
         }
         return projected.filter(
           (s) =>
-            !(
-              (s.selfKey !== undefined && hiddenKeys.has(s.selfKey)) ||
-              (s.ownerKey !== undefined && hiddenKeys.has(s.ownerKey)) ||
-              (s.parent?.selfKey !== undefined && hiddenKeys.has(s.parent.selfKey))
-            ),
+            !(isHiddenKey(s.env, s.selfKey) || isHiddenKey(s.env, s.ownerKey) || isHiddenKey(s.env, s.parent?.selfKey)),
         )
       }
 

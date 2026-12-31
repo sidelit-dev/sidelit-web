@@ -1,11 +1,20 @@
 // Shared wire contract for the isolated local-logs catalog scanner, lazy transcript reader, and swarm board reader.
-import type { Agent, ParentLink, SessionDetail, SessionEvent, SwarmSnapshot, Usage, WslTarget } from './contract.ts'
+import type {
+  Agent,
+  ParentLink,
+  PriceTier,
+  SessionDetail,
+  SessionEvent,
+  SwarmSnapshot,
+  Usage,
+  WslTarget,
+} from './contract.ts'
+
+export type { PriceTier } from './contract.ts'
 
 export const LOCAL_LOGS_PROTOCOL_VERSION = 4 as const
 /** Single-request prompt token threshold above which Haiku switches to high-tier pricing. */
 export const HAIKU_HIGH_TIER_TOKENS = 100_000
-/** Present only when a single request exceeds a tiered model prompt threshold (e.g., Haiku >100K). */
-export type PriceTier = 'high'
 export type LocalLogsErrorCode = 'not_found' | 'forbidden' | 'bad_request'
 
 export interface UsageBucket {

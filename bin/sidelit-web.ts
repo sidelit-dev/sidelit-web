@@ -173,6 +173,7 @@ const runner = createSidelitRunner({
   sidelitPath: engine.scriptPath,
   wslPath: engine.wslScriptPath,
   packageRoot: engine.packageRoot,
+  installScriptPath: engine.installScriptPath,
 })
 const app = createAppServer({ runner, engineVersion: engine.version, externalSources, disableLocalLogs })
 const { url } = await app.start(port)

@@ -501,20 +501,23 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
       }
     },
 
-    readClaudeRecords(allowedFileKeys: Set<string>): Array<{ record: StoredClaudeRecord; env: string }> {
+    readClaudeRecords(
+      allowedFileKeys: Set<string>,
+    ): Array<{ fileKey: string; record: StoredClaudeRecord; env: string }> {
       const rows = db
         .prepare(`
           SELECT r.*, f.env FROM claude_records r
           JOIN files f ON f.file_key = r.file_key
         `)
         .all() as Array<Record<string, unknown>>
-      const out: Array<{ record: StoredClaudeRecord; env: string }> = []
+      const out: Array<{ fileKey: string; record: StoredClaudeRecord; env: string }> = []
       for (const r of rows) {
         const fk = String(r.file_key)
         if (!allowedFileKeys.has(fk)) continue
         const cw = Number(r.cache_write_tokens ?? 0)
         const cw1h = Number(r.cache_write_1h_tokens ?? 0)
         out.push({
+          fileKey: fk,
           env: String(r.env ?? ''),
           record: {
             dedupHash: typeof r.dedup_hash === 'string' ? r.dedup_hash : null,
@@ -562,14 +565,15 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
       return byFile
     },
 
-    readAgyBuckets(allowedFileKeys: Set<string>): UsageBucket[] {
+    readAgyBuckets(allowedFileKeys: Set<string>): Array<UsageBucket & { fileKey: string }> {
       const rows = db.prepare('SELECT * FROM agy_buckets').all() as Array<Record<string, unknown>>
-      const out: UsageBucket[] = []
+      const out: Array<UsageBucket & { fileKey: string }> = []
       for (const r of rows) {
         const fk = String(r.file_key)
         if (!allowedFileKeys.has(fk)) continue
         const env = String(r.env ?? '')
         out.push({
+          fileKey: fk,
           slot: Number(r.slot),
           agent: 'agy',
           model: String(r.model),
@@ -714,9 +718,9 @@ export type CatalogDb = {
   ): void
   saveMetaTitlesFile(file: FileRow, items: StoredMetaTitle[]): void
   pruneMissingFiles(seenKeys: Set<string>): void
-  readClaudeRecords(allowedFileKeys: Set<string>): Array<{ record: StoredClaudeRecord; env: string }>
+  readClaudeRecords(allowedFileKeys: Set<string>): Array<{ fileKey: string; record: StoredClaudeRecord; env: string }>
   readCodexEvents(allowedFileKeys: Set<string>): Map<string, StoredCodexEvent[]>
-  readAgyBuckets(allowedFileKeys: Set<string>): UsageBucket[]
+  readAgyBuckets(allowedFileKeys: Set<string>): Array<UsageBucket & { fileKey: string }>
   readConversations(allowedFileKeys: Set<string>): StoredConversation[]
   readShellLinks(allowedFileKeys: Set<string>): StoredShellLink[]
   readMetaTitles(allowedFileKeys: Set<string>): StoredMetaTitle[]

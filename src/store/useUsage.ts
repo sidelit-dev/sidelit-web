@@ -63,6 +63,7 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
   const [nowMs, setNowMs] = useState(() => Date.now())
   const localTimeZone = useMemo(() => detectLocalTimeZone(), [])
   const requestId = useRef(0)
+  const foregroundId = useRef(0)
   const wslKey = useMemo(
     () =>
       (wslDistros ?? [])
@@ -96,6 +97,7 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
     async (refresh = false, quiet = false) => {
       if (!localLogsEnabled) return
       const current = ++requestId.current
+      const fg = quiet ? 0 : ++foregroundId.current
       if (!quiet) {
         setLoading(true)
         setClientError(null)
@@ -111,7 +113,7 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
         if (current !== requestId.current) return
         setClientError(errorText(err))
       } finally {
-        if (current === requestId.current && !quiet) setLoading(false)
+        if (!quiet && fg === foregroundId.current) setLoading(false)
       }
     },
     [localLogsEnabled],
@@ -120,6 +122,7 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
   useEffect(() => {
     if (!localLogsEnabled) {
       requestId.current += 1
+      foregroundId.current += 1
       setPayload(null)
       setClientError(null)
       setLoading(false)

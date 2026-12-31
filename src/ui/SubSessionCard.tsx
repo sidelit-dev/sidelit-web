@@ -198,7 +198,7 @@ export const SubSessionCard = memo(function SubSessionCard({
                 )}
                 <span className="text-[var(--ink-2)]">{formatDuration(elapsedMs)}</span>
                 {stepCount > 0 && <span>{t('session.stepsCount', { n: stepCount })}</span>}
-                {(hasCost || usd > 0) && (
+                {hasCost && (
                   <span className="text-[var(--ink)]">
                     <Usd value={usd} />
                   </span>
@@ -211,7 +211,7 @@ export const SubSessionCard = memo(function SubSessionCard({
                 )}
                 <span>{formatDuration(elapsedMs)}</span>
                 {stepCount > 0 && <span>{t('session.stepsCount', { n: stepCount })}</span>}
-                {(hasCost || usd > 0) && (
+                {hasCost && (
                   <span className="text-[var(--ink-2)]">
                     <Usd value={usd} />
                   </span>

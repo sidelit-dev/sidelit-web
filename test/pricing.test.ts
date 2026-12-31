@@ -1,6 +1,7 @@
 // Unit tests for cache-aware API-equivalent USD cost estimation and token aggregation.
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import type { Usage } from '../shared/contract.ts'
 import { cacheHitPercent, costStatement, estimateCost, normalizeModelId, sumUsage } from '../shared/pricing.ts'
 
 test('standard USD prices per million fresh, cached and output tokens match each listed model', () => {
@@ -184,4 +185,48 @@ test('claude-haiku-5-5 high tier (>100K prompt) bills at 5x list rates across fr
   }
   const mixedCost = estimateCost(mixed, 'claude-haiku-5-5', 'high')?.usd
   assert.ok(mixedCost !== undefined && Math.abs(mixedCost - (0.6 * 0.625 + 0.4 * 1.0)) < 1e-9, `got ${mixedCost}`)
+})
+
+test('estimateCost uses per-(model, tier) Usage.breakdown for Haiku >100K high tier and multi-model sessions', () => {
+  const withBreakdown = (u: Usage, breakdown: Array<{ model: string; tier?: 'high'; usage: Usage }>): Usage =>
+    Object.assign({}, u, { breakdown })
+
+  const haikuTotals: Usage = { inputTokens: 1_000_000, outputTokens: 100_000 }
+  const haikuHigh = withBreakdown(haikuTotals, [{ model: 'claude-haiku-5-5', tier: 'high', usage: haikuTotals }])
+  assert.equal(estimateCost(haikuHigh, 'claude-haiku-5-5')?.usd, 0.75)
+
+  const opusPart: Usage = { inputTokens: 1_000_000, outputTokens: 50_000 }
+  const sonnetPart: Usage = { inputTokens: 1_000_000, outputTokens: 100_000 }
+  const multiModel = withBreakdown({ inputTokens: 2_000_000, outputTokens: 150_000 }, [
+    { model: 'claude-opus-5-6', usage: opusPart },
+    { model: 'claude-sonnet-5-6', usage: sonnetPart },
+  ])
+  // Opus ($4 + $1 = $5) + Sonnet ($2 + $1 = $3) = $8 (not $11 from single-model Opus pricing).
+  assert.equal(estimateCost(multiModel, 'claude-opus-5-6')?.usd, 8)
+  assert.equal(estimateCost(multiModel, 'claude-opus-5-6')?.uncachedUsd, 8)
+})
+
+test('mixed known and unknown model Usage.breakdown preserves known subtotal and increments unpriced', () => {
+  const usage: Usage = {
+    inputTokens: 2_000_000,
+    outputTokens: 0,
+    breakdown: [
+      { model: 'claude-sonnet-5-6', usage: { inputTokens: 1_000_000, outputTokens: 0 } },
+      { model: 'unknown-future-model', usage: { inputTokens: 1_000_000, outputTokens: 0 } },
+    ],
+  }
+
+  assert.equal(estimateCost(usage, 'unknown-future-model')?.usd, 2)
+
+  const { total } = costStatement([
+    {
+      usage,
+      model: 'unknown-future-model',
+      session: { agent: 'claude', model: 'unknown-future-model' },
+    },
+  ])
+  assert.equal(total.reported, 1)
+  assert.equal(total.unpriced, 1)
+  assert.equal(total.freshTokens, 2_000_000)
+  assert.equal(total.usd, 2)
 })

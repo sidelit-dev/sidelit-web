@@ -370,11 +370,6 @@ function activityOf(name: string, detail: string, kind: CallDescription['kind'],
   return kind
 }
 
-/** Classifies a tool call into its display activity bucket. */
-export function classifyCall(name: string, detail = ''): ToolActivity {
-  return describeCall(name, detail).activity
-}
-
 /** `headline` is the line that best says what happened: the launched command, or else the first one with words in it. */
 export function describeCall(name: string, detail = ''): CallDescription {
   const command = unwrap(detail) || name

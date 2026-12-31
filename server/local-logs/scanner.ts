@@ -1,6 +1,6 @@
 // Child-only offline local-log scanner writing usage buckets, native conversation metadata, and proven links to SQLite.
 import path from 'node:path'
-import type { Agent, WslTarget } from '../../shared/contract.ts'
+import type { Agent, PriceTier, Usage, UsageSlice, WslTarget } from '../../shared/contract.ts'
 import {
   type AgentCoverage,
   type ListedNativeSession,
@@ -18,6 +18,7 @@ import {
   type StoredShellLink,
 } from './catalog-db.ts'
 import {
+  addUsage,
   type FileFingerprint,
   FUTURE_SLACK_MS,
   hash24,
@@ -376,8 +377,42 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
     }
     flushTx()
 
-    // 3. Aggregate deduplicated usage buckets and coverage from SQLite for active seen files.
+    // 3. Aggregate deduplicated usage buckets, per-file usage slices, and coverage from SQLite for active seen files.
     const mergedBuckets = new Map<string, UsageBucket>()
+    const fileUsage = new Map<string, Usage>()
+    const fileSlices = new Map<string, Map<string, UsageSlice>>()
+    const cloneBaseUsage = (usage: Usage): Omit<Usage, 'costUsd' | 'breakdown'> => ({
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cachedInputTokens: usage.cachedInputTokens ?? 0,
+      ...(usage.cacheWriteInputTokens !== undefined ? { cacheWriteInputTokens: usage.cacheWriteInputTokens } : {}),
+      ...(usage.cacheWrite1hInputTokens !== undefined
+        ? { cacheWrite1hInputTokens: usage.cacheWrite1hInputTokens }
+        : {}),
+    })
+    const recordFileUsage = (fileKey: string, model: string, tier: PriceTier | undefined, usage: Usage): void => {
+      const existingTotal = fileUsage.get(fileKey)
+      if (existingTotal) addUsage(existingTotal, usage)
+      else fileUsage.set(fileKey, cloneBaseUsage(usage))
+
+      let slices = fileSlices.get(fileKey)
+      if (!slices) {
+        slices = new Map()
+        fileSlices.set(fileKey, slices)
+      }
+      const sliceKey = `${model}\0${tier ?? ''}`
+      const existingSlice = slices.get(sliceKey)
+      if (existingSlice) {
+        addUsage(existingSlice.usage, usage)
+      } else {
+        slices.set(sliceKey, {
+          model,
+          ...(tier ? { tier } : {}),
+          usage: cloneBaseUsage(usage),
+        })
+      }
+    }
+
     const earliestByAgent: Partial<Record<Agent, number>> = {}
     const recordEarliest = (agent: Agent, tsMs: number): void => {
       const prev = earliestByAgent[agent]
@@ -395,31 +430,25 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
     }
 
     // Claude global dedup across all active Claude files.
-    const claudeDedup = new Map<string, { record: StoredClaudeRecord; env: string }>()
-    const claudeUnkeyed: Array<{ record: StoredClaudeRecord; env: string }> = []
-    for (const { record, env } of db.readClaudeRecords(seenKeys)) {
+    const claudeDedup = new Map<string, { fileKey: string; record: StoredClaudeRecord; env: string }>()
+    const claudeUnkeyed: Array<{ fileKey: string; record: StoredClaudeRecord; env: string }> = []
+    for (const { fileKey, record, env } of db.readClaudeRecords(seenKeys)) {
       recordEarliest('claude', record.tsMs)
       if (record.dedupHash) {
         const existing = claudeDedup.get(record.dedupHash)
-        if (!existing) claudeDedup.set(record.dedupHash, { record, env })
+        if (!existing) claudeDedup.set(record.dedupHash, { fileKey, record, env })
         else {
           const better = pickBetterClaudeRecord(existing.record, record)
-          claudeDedup.set(record.dedupHash, { record: better, env: better === existing.record ? existing.env : env })
+          claudeDedup.set(record.dedupHash, better === existing.record ? existing : { fileKey, record, env })
         }
       } else {
-        claudeUnkeyed.push({ record, env })
+        claudeUnkeyed.push({ fileKey, record, env })
       }
     }
-    for (const { record, env } of [...claudeDedup.values(), ...claudeUnkeyed]) {
-      mergeBucket(
-        mergedBuckets,
-        record.slot,
-        'claude',
-        record.model,
-        record.tier ?? undefined,
-        env || undefined,
-        record.usage,
-      )
+    for (const { fileKey, record, env } of [...claudeDedup.values(), ...claudeUnkeyed]) {
+      const tier = record.tier ?? undefined
+      mergeBucket(mergedBuckets, record.slot, 'claude', record.model, tier, env || undefined, record.usage)
+      recordFileUsage(fileKey, record.model, tier, record.usage)
     }
 
     // Codex lineage-dedup across all active Codex files.
@@ -434,24 +463,34 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       }
     })
     const lineageOf = buildCodexLineageFinder(codexFileMeta)
-    const codexDedup = new Map<string, { event: StoredCodexEvent; env: string }>()
+    const codexDedup = new Map<string, { fileKey: string; event: StoredCodexEvent; env: string }>()
     for (const meta of codexFileMeta) {
       const lineage = lineageOf(meta)
       for (const ev of codexEventsByFile.get(meta.fileKey) ?? []) {
         const key = `${lineage}\0${meta.env}\0${ev.eventSig}`
         const existing = codexDedup.get(key)
-        if (!existing) codexDedup.set(key, { event: ev, env: meta.env })
-        else codexDedup.set(key, { event: pickBetterCodexEvent(existing.event, ev), env: existing.env || meta.env })
+        if (!existing) {
+          codexDedup.set(key, { fileKey: meta.fileKey, event: ev, env: meta.env })
+        } else {
+          const better = pickBetterCodexEvent(existing.event, ev)
+          codexDedup.set(key, {
+            fileKey: better === existing.event ? existing.fileKey : meta.fileKey,
+            event: better,
+            env: existing.env || meta.env,
+          })
+        }
       }
     }
-    for (const { event, env } of codexDedup.values()) {
+    for (const { fileKey, event, env } of codexDedup.values()) {
       recordEarliest('codex', event.tsMs)
       mergeBucket(mergedBuckets, event.slot, 'codex', event.model, undefined, env || undefined, event.usage)
+      recordFileUsage(fileKey, event.model, undefined, event.usage)
     }
 
     // Antigravity buckets.
     for (const b of db.readAgyBuckets(seenKeys)) {
       mergeBucket(mergedBuckets, b.slot, 'agy', b.model, undefined, b.env, b.usage, b.requests)
+      recordFileUsage(b.fileKey, b.model, undefined, b.usage)
     }
 
     for (const agent of ['claude', 'codex', 'agy'] as const) {
@@ -486,21 +525,24 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       else shellLinksByTarget.set(key, [link])
     }
 
+    const scopeKey = (env: string, selfKey: string): string => (env ? `${env}\0${selfKey}` : selfKey)
     const archivedSelfKeys = new Set<string>()
     const parentBySelfKey = new Map<string, string>()
     for (const meta of metaOverlay.values()) {
-      if (meta.archived || meta.isInternal) archivedSelfKeys.add(meta.selfKey)
-      if (meta.parentSelfKey && !parentBySelfKey.has(meta.selfKey)) {
-        parentBySelfKey.set(meta.selfKey, meta.parentSelfKey)
+      const scoped = scopeKey(meta.env, meta.selfKey)
+      if (meta.archived || meta.isInternal) archivedSelfKeys.add(scoped)
+      if (meta.parentSelfKey && !parentBySelfKey.has(scoped)) {
+        parentBySelfKey.set(scoped, scopeKey(meta.env, meta.parentSelfKey))
       }
     }
 
     const allConvs = db.readConversations(seenKeys)
     for (const conv of allConvs) {
       const meta = metaOverlay.get(`${conv.agent}\0${conv.env}\0${conv.selfKey}`)
-      if (conv.archived || meta?.archived || meta?.isInternal) archivedSelfKeys.add(conv.selfKey)
+      const scoped = scopeKey(conv.env, conv.selfKey)
+      if (conv.archived || meta?.archived || meta?.isInternal) archivedSelfKeys.add(scoped)
       const explicitParent = conv.parentSelfKey ?? meta?.parentSelfKey ?? null
-      if (explicitParent) parentBySelfKey.set(conv.selfKey, explicitParent)
+      if (explicitParent) parentBySelfKey.set(scoped, scopeKey(conv.env, explicitParent))
     }
 
     const createsParentCycle = (childKey: string, candidateParent: string): boolean => {
@@ -515,6 +557,7 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
     }
 
     const resolved = allConvs.map((conv) => {
+      const scoped = scopeKey(conv.env, conv.selfKey)
       const meta = metaOverlay.get(`${conv.agent}\0${conv.env}\0${conv.selfKey}`)
       let parentSelfKey = conv.parentSelfKey ?? meta?.parentSelfKey ?? null
       let parentVia: 'subagent' | 'shell' | null = parentSelfKey ? (conv.parentVia ?? 'subagent') : null
@@ -522,12 +565,13 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         const candidates = shellLinksByTarget.get(`${conv.agent}\0${conv.selfKey}`)
         const match = candidates?.find(
           (link) =>
-            matchesNativeShellSpawn(link, conv.createdAtMs) && !createsParentCycle(conv.selfKey, link.parentSelfKey),
+            matchesNativeShellSpawn(link, conv.createdAtMs) &&
+            !createsParentCycle(scoped, scopeKey(conv.env, link.parentSelfKey)),
         )
         if (match) {
           parentSelfKey = match.parentSelfKey
           parentVia = 'shell'
-          parentBySelfKey.set(conv.selfKey, parentSelfKey)
+          parentBySelfKey.set(scoped, scopeKey(conv.env, parentSelfKey))
         }
       }
       return { conv, meta, parentSelfKey, parentVia }
@@ -546,9 +590,11 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
 
     const enriched: ListedNativeSession[] = []
     for (const { conv, meta, parentSelfKey, parentVia } of resolved) {
+      const scoped = scopeKey(conv.env, conv.selfKey)
+      const parentScoped = parentSelfKey !== null ? scopeKey(conv.env, parentSelfKey) : null
       // Exclude archived/internal sessions and their descendants from ListedNativeSession (usage buckets stay untouched).
-      if (archivedSelfKeys.has(conv.selfKey) || (parentSelfKey !== null && archivedSelfKeys.has(parentSelfKey))) {
-        archivedSelfKeys.add(conv.selfKey)
+      if (archivedSelfKeys.has(scoped) || (parentScoped !== null && archivedSelfKeys.has(parentScoped))) {
+        archivedSelfKeys.add(scoped)
         continue
       }
 
@@ -559,7 +605,14 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         conv.agent === 'agy' &&
         conv.filePath.split(/[\\/]/).some((seg) => seg === 'antigravity-cli' || seg === 'antigravity-acp')
       const isLive = conv.lastTurnOpen && nowMs - conv.updatedAtMs < LIVE_WINDOW_MS
-      const hasUsage = conv.usage.inputTokens > 0 || conv.usage.outputTokens > 0
+      const baseUsage = fileUsage.get(conv.fileKey) ?? conv.usage
+      const slices = [...(fileSlices.get(conv.fileKey)?.values() ?? [])]
+      const needsBreakdown =
+        slices.length > 1 ||
+        slices.some((s) => s.tier !== undefined) ||
+        (slices.length === 1 && slices[0].model !== (conv.model ?? ''))
+      const sessionUsage: Usage = needsBreakdown ? { ...baseUsage, breakdown: slices } : baseUsage
+      const hasUsage = sessionUsage.inputTokens > 0 || sessionUsage.outputTokens > 0
       enriched.push({
         id: conv.publicId,
         selfKey: conv.selfKey,
@@ -573,7 +626,7 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         status: isLive ? 'running' : 'idle',
         createdAt: new Date(conv.createdAtMs).toISOString(),
         updatedAt: new Date(conv.updatedAtMs).toISOString(),
-        ...(hasUsage ? { usage: conv.usage } : {}),
+        ...(hasUsage ? { usage: sessionUsage } : {}),
         ...(parentSelfKey && parentVia ? { parent: { selfKey: parentSelfKey, via: parentVia } } : {}),
         ...(conv.forkedFromSelfKey ? { forkedFrom: conv.forkedFromSelfKey } : {}),
         ...(conv.hasSwarm ? { hasSwarm: true } : {}),
@@ -602,14 +655,16 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
   }
 }
 
-function selectCappedWithClosure(sessions: ListedNativeSession[], limitPerAgent: number): ListedNativeSession[] {
+export function selectCappedWithClosure(sessions: ListedNativeSession[], limitPerAgent: number): ListedNativeSession[] {
+  const scopedKey = (env: string | undefined, selfKey: string): string => `${env ?? ''}\0${selfKey}`
   const childrenByParent = new Map<string, ListedNativeSession[]>()
   const topLevel: ListedNativeSession[] = []
   for (const s of sessions) {
     if (s.parent?.selfKey) {
-      const ch = childrenByParent.get(s.parent.selfKey)
+      const parentKey = scopedKey(s.env, s.parent.selfKey)
+      const ch = childrenByParent.get(parentKey)
       if (ch) ch.push(s)
-      else childrenByParent.set(s.parent.selfKey, [s])
+      else childrenByParent.set(parentKey, [s])
     } else {
       topLevel.push(s)
     }
@@ -629,7 +684,7 @@ function selectCappedWithClosure(sessions: ListedNativeSession[], limitPerAgent:
   while (queue.length > 0) {
     const cur = queue.pop()
     if (!cur) break
-    for (const child of childrenByParent.get(cur.selfKey) ?? []) {
+    for (const child of childrenByParent.get(scopedKey(cur.env, cur.selfKey)) ?? []) {
       if (!kept.has(child.id)) {
         kept.set(child.id, child)
         queue.push(child)

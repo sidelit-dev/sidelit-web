@@ -1,6 +1,6 @@
 // Claude Code log discovery, catalog parsing, dedup comparison, and lazy transcript decoding.
 import path from 'node:path'
-import type { Agent, SessionEvent, Usage } from '../../../shared/contract.ts'
+import type { Agent, PriceTier, SessionEvent, Usage, UsageSlice } from '../../../shared/contract.ts'
 import type { NativeTranscript } from '../../../shared/local-logs.ts'
 import type { StoredClaudeRecord, StoredConversation, StoredShellLink } from '../catalog-db.ts'
 import {
@@ -245,8 +245,9 @@ export function parseClaudeTranscript(content: string, nowMs: number, liveHint: 
   let lastTs = new Date(0).toISOString()
   let lastEventMs: number | null = null
   let turnModel: string | undefined
-  const turnUsageByKey = new Map<string, Usage>()
-  const turnUnkeyedUsage: Usage[] = []
+  type TurnUsageEntry = { model: string; tier: PriceTier | null; usage: Usage }
+  const turnUsageByKey = new Map<string, TurnUsageEntry>()
+  const turnUnkeyedUsage: TurnUsageEntry[] = []
   const toolNames = new Map<string, string>()
   const emittedTools = new Set<string>()
   const emittedTextKeys = new Set<string>()
@@ -254,8 +255,30 @@ export function parseClaudeTranscript(content: string, nowMs: number, liveHint: 
   const closeTurn = (ts: string): void => {
     if (!turnOpen) return
     let usage: Usage | undefined
-    for (const u of [...turnUsageByKey.values(), ...turnUnkeyedUsage]) {
-      usage = usage ? addUsage(usage, u) : { ...u }
+    const sliceMap = new Map<string, UsageSlice>()
+    for (const entry of [...turnUsageByKey.values(), ...turnUnkeyedUsage]) {
+      usage = usage ? addUsage(usage, entry.usage) : { ...entry.usage }
+      if (entry.model) {
+        const sliceKey = `${entry.model}\0${entry.tier ?? ''}`
+        const existing = sliceMap.get(sliceKey)
+        if (existing) {
+          addUsage(existing.usage, entry.usage)
+        } else {
+          sliceMap.set(sliceKey, {
+            model: entry.model,
+            ...(entry.tier ? { tier: entry.tier } : {}),
+            usage: { ...entry.usage },
+          })
+        }
+      }
+    }
+    if (usage) {
+      const slices = [...sliceMap.values()]
+      const needsBreakdown =
+        slices.length > 1 ||
+        slices.some((s) => s.tier !== undefined) ||
+        (slices.length === 1 && slices[0].model !== (turnModel ?? ''))
+      if (needsBreakdown) usage.breakdown = slices
     }
     push({
       type: 'turn_end',
@@ -336,14 +359,15 @@ export function parseClaudeTranscript(content: string, nowMs: number, liveHint: 
 
       const decoded = decodeClaudeUsage(msg)
       if (decoded) {
+        const entry: TurnUsageEntry = { model, tier: decoded.tier, usage: decoded.usage }
         const msgId = typeof msg.id === 'string' ? msg.id : ''
         const reqId = typeof obj.requestId === 'string' ? obj.requestId : ''
         if (msgId) {
           const key = reqId ? `${msgId}\0${reqId}` : msgId
           const prev = turnUsageByKey.get(key)
-          if (!prev || isBetterClaudeUsage(prev, decoded.usage)) turnUsageByKey.set(key, decoded.usage)
+          if (!prev || isBetterClaudeUsage(prev.usage, decoded.usage)) turnUsageByKey.set(key, entry)
         } else {
-          turnUnkeyedUsage.push(decoded.usage)
+          turnUnkeyedUsage.push(entry)
         }
       }
 

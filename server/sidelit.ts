@@ -113,24 +113,6 @@ function refineSkillState(
   return 'installed'
 }
 
-function findInstallScript(packageRoot: string | null, sidelitPath: string | null): string | null {
-  if (packageRoot) {
-    const candidate = path.join(packageRoot, 'tools', 'install.mjs')
-    if (fs.existsSync(candidate)) return candidate
-  }
-  if (sidelitPath) {
-    let probe = path.dirname(path.resolve(sidelitPath))
-    for (let i = 0; i < 4; i += 1) {
-      const candidate = path.join(probe, 'tools', 'install.mjs')
-      if (fs.existsSync(candidate)) return candidate
-      const parent = path.dirname(probe)
-      if (parent === probe) break
-      probe = parent
-    }
-  }
-  return null
-}
-
 function killTree(child: ChildProcess): void {
   const { pid } = child
   if (!pid) return
@@ -281,10 +263,12 @@ export function createSidelitRunner({
   sidelitPath,
   wslPath = null,
   packageRoot = null,
+  installScriptPath,
 }: {
   sidelitPath: string | null
   wslPath?: string | null
   packageRoot?: string | null
+  installScriptPath?: string | null
 }) {
   const quotasInFlight = new Map<string, Promise<QuotaReport>>()
   const quotaCache = new Map<string, QuotaReport>()
@@ -317,9 +301,16 @@ export function createSidelitRunner({
   }
 
   const requireInstallScript = (): string => {
-    const installScript = findInstallScript(packageRoot, sidelitPath)
-    if (!installScript) throw new HttpError(503, 'sidelit skill installer (tools/install.mjs) was not found.')
-    return installScript
+    const candidate =
+      installScriptPath !== undefined
+        ? installScriptPath
+        : packageRoot
+          ? path.join(packageRoot, 'tools', 'install.mjs')
+          : null
+    if (!candidate || !fs.existsSync(candidate)) {
+      throw new HttpError(503, 'sidelit skill installer (tools/install.mjs) was not found.')
+    }
+    return candidate
   }
 
   const getSkillStatus = async (): Promise<SkillStatusPayload> => {

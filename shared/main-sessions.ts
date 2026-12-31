@@ -177,8 +177,8 @@ function launchesOf(runs: Run[]): Run[][] {
 }
 
 /** Launches close in time join one round, until an agent would appear in it twice. */
-function buildRounds(sessions: Session[]): Round[] {
-  const runs = sessions.flatMap(sessionRuns).sort((a, b) => a.startedAt.localeCompare(b.startedAt))
+function buildRounds(sessions: Session[], runsOf: (session: Session) => Run[] = sessionRuns): Round[] {
+  const runs = sessions.flatMap(runsOf).sort((a, b) => a.startedAt.localeCompare(b.startedAt))
   const groups: Run[][] = []
   for (const launch of launchesOf(runs)) {
     const previous = groups.at(-1)
@@ -242,6 +242,16 @@ function parentSelfKeyOf(session: Session): string | null {
  * - Unowned `sidelit`/`ext:*` sessions stand alone as `session:<id>` (never merged by `cwd`).
  */
 export function buildMainSessions(sessions: Session[]): MainSession[] {
+  const runsCache = new Map<Session, Run[]>()
+  const runsOf = (session: Session): Run[] => {
+    let runs = runsCache.get(session)
+    if (!runs) {
+      runs = sessionRuns(session)
+      runsCache.set(session, runs)
+    }
+    return runs
+  }
+
   const byEnvSelfKey = new Map<string, Session>()
   const bySelfKeyAll = new Map<string, Session[]>()
   for (const session of sessions) {
@@ -260,8 +270,8 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
     return globalMatches?.length === 1 ? globalMatches[0] : undefined
   }
 
-  /** Walks parentSelfKeyOf up to MAX_LINEAGE_HOPS to locate topOwnerKey. */
-  const resolveLineage = (session: Session): { topOwnerKey: string } | null => {
+  /** Walks parentSelfKeyOf up to MAX_LINEAGE_HOPS to locate topOwnerKey and its resolved root. */
+  const resolveLineage = (session: Session): { topOwnerKey: string; topRoot?: Session } | null => {
     const directParent = parentSelfKeyOf(session)
     if (!directParent || directParent === session.selfKey) return null
 
@@ -282,34 +292,65 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       env = parentSession.env
     }
 
-    return { topOwnerKey: curKey }
+    const topRoot = resolveBySelfKey(curKey, env)
+    return { topOwnerKey: curKey, topRoot }
   }
 
-  const groupsByOwner = new Map<string, Session[]>()
+  const groupsByOwner = new Map<string, { ownerKey: string; root?: Session; children: Session[] }>()
   const unownedSessions: Session[] = []
   const attachedRoots = new Set<Session>()
 
   for (const session of sessions) {
     const lineage = resolveLineage(session)
     if (lineage) {
-      const list = groupsByOwner.get(lineage.topOwnerKey)
-      if (list) list.push(session)
-      else groupsByOwner.set(lineage.topOwnerKey, [session])
-      const root = resolveBySelfKey(lineage.topOwnerKey, session.env)
-      if (root) attachedRoots.add(root)
+      const { topOwnerKey, topRoot } = lineage
+      const groupKey = `${topRoot?.env ?? ''}\0${topOwnerKey}`
+      const group = groupsByOwner.get(groupKey)
+      if (group) group.children.push(session)
+      else groupsByOwner.set(groupKey, { ownerKey: topOwnerKey, root: topRoot, children: [session] })
+      if (topRoot) attachedRoots.add(topRoot)
     } else {
       unownedSessions.push(session)
     }
   }
 
+  const ancestorCoversChildCost = (ancestor: Session, child: Session): boolean => {
+    if (!ancestor.turns.some((t) => t.usage?.costUsd !== undefined)) return false
+    if (ancestor.origin === 'native') return ancestor.turns.every((t) => t.usage?.costUsd !== undefined)
+    const childCreatedMs = Date.parse(child.createdAt)
+    if (!Number.isFinite(childCreatedMs)) return false
+    // 1. Prefer exact interval containment [startMs, endMs ?? +Infinity].
+    let exactTurn: TurnSummary | undefined
+    let bestExactStart = Number.NEGATIVE_INFINITY
+    // 2. Fall back to closest turn boundary within 5s tolerance only when no turn contains childCreatedMs.
+    let nearTurn: TurnSummary | undefined
+    let bestNearDist = 5_001
+    for (const turn of ancestor.turns) {
+      const startMs = Date.parse(turn.startedAt)
+      if (!Number.isFinite(startMs)) continue
+      const parsedEnd = turn.endedAt ? Date.parse(turn.endedAt) : Number.NaN
+      const endMs = Number.isFinite(parsedEnd) ? parsedEnd : null
+      if (startMs <= childCreatedMs && (endMs === null || childCreatedMs <= endMs)) {
+        if (startMs >= bestExactStart) {
+          bestExactStart = startMs
+          exactTurn = turn
+        }
+        continue
+      }
+      const dist = childCreatedMs < startMs ? startMs - childCreatedMs : childCreatedMs - (endMs ?? childCreatedMs)
+      if (dist <= 5_000 && dist < bestNearDist) {
+        bestNearDist = dist
+        nearTurn = turn
+      }
+    }
+    const matched = exactTurn ?? nearTurn
+    return matched?.usage?.costUsd !== undefined
+  }
+
   const results: MainSession[] = []
 
   // 1. Owned/parented groups (with optional native coordinator `root`, cross-agent `rounds`/`helpers`, and built-in `subagents`).
-  for (const [ownerKey, allChildren] of groupsByOwner) {
-    const preferredEnv = allChildren.find((c) => !c.env)?.env ?? allChildren[0]?.env
-    const root = resolveBySelfKey(ownerKey, preferredEnv)
-    if (root) attachedRoots.add(root)
-
+  for (const { ownerKey, root, children: allChildren } of groupsByOwner.values()) {
     const subagents: Session[] = []
     const collabChildren: Session[] = []
     for (const child of allChildren) {
@@ -349,7 +390,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
     }
     for (const list of Object.values(helpers)) list.sort(newestFirst)
 
-    const rounds = buildRounds(roundMembers).reverse()
+    const rounds = buildRounds(roundMembers, runsOf).reverse()
     const allMembers = root ? [root, ...allChildren] : allChildren
     const localCwds = allMembers.filter((s) => !s.env && s.cwd).map((s) => s.cwd)
     const cwd = stripWinPrefix(root?.cwd || mostCommon(localCwds.length > 0 ? localCwds : allMembers.map((s) => s.cwd)))
@@ -370,24 +411,8 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
         ? ''
         : latestRoundTitle
 
-    // Avoid double-counting same-vendor subagent descendants when any ancestor already carries whole-tree CLI `costUsd`.
-    const memberByEnvSelfKey = new Map<string, Session>()
-    const memberBySelfKey = new Map<string, Session[]>()
-    for (const member of allMembers) {
-      if (!member.selfKey) continue
-      const scoped = `${member.env ?? ''}\0${member.selfKey}`
-      if (!memberByEnvSelfKey.has(scoped)) memberByEnvSelfKey.set(scoped, member)
-      const list = memberBySelfKey.get(member.selfKey)
-      if (list) list.push(member)
-      else memberBySelfKey.set(member.selfKey, [member])
-    }
-    const resolveMember = (key: string, env?: string): Session | undefined => {
-      const exact = memberByEnvSelfKey.get(`${env ?? ''}\0${key}`)
-      if (exact) return exact
-      const matches = memberBySelfKey.get(key)
-      return matches?.length === 1 ? matches[0] : undefined
-    }
-    const hasNativeCost = (s: Session): boolean => s.turns.some((t) => t.usage?.costUsd !== undefined)
+    // Avoid double-counting same-vendor subagent descendants when a covering ancestor turn already carries CLI `costUsd`.
+    const allMemberSet = new Set(allMembers)
     const isCoveredByAncestorNativeCost = (child: Session): boolean => {
       if (child.parent?.via !== 'subagent') return false
       const visited = new Set<string>()
@@ -397,9 +422,10 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       for (let hop = 0; hop < MAX_LINEAGE_HOPS && curKey; hop += 1) {
         if (visited.has(curKey)) break
         visited.add(curKey)
-        const ancestor = resolveMember(curKey, curEnv)
+        const candidate = resolveBySelfKey(curKey, curEnv)
+        const ancestor = candidate && allMemberSet.has(candidate) ? candidate : undefined
         if (!ancestor) break
-        if (ancestor.agent === child.agent && hasNativeCost(ancestor)) return true
+        if (ancestor.agent === child.agent && ancestorCoversChildCost(ancestor, child)) return true
         // Never climb past a separate CLI shell boundary when checking whole-tree subagent cost coverage.
         if (ancestor.parent?.via !== 'subagent') break
         curKey = parentSelfKeyOf(ancestor)
@@ -407,13 +433,13 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       }
       return false
     }
-    const rootRuns = root ? sessionRuns(root) : []
-    const childRuns = allChildren.filter((child) => !isCoveredByAncestorNativeCost(child)).flatMap(sessionRuns)
+    const rootRuns = root ? runsOf(root) : []
+    const childRuns = allChildren.filter((child) => !isCoveredByAncestorNativeCost(child)).flatMap(runsOf)
     const billableRuns = [...rootRuns, ...childRuns]
 
-    const latestRuns = allMembers.flatMap((s) => sessionRuns(s).slice(-1))
+    const latestRuns = allMembers.flatMap((s) => runsOf(s).slice(-1))
     results.push({
-      key: `owner:${ownerKey}`,
+      key: root?.env ? `owner:${root.env}:${ownerKey}` : `owner:${ownerKey}`,
       title,
       subtitle,
       ...(root && { root }),
@@ -440,7 +466,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
     const project = projectNameOf(cleanCwd)
 
     if (session.origin === 'native') {
-      const runs = sessionRuns(session)
+      const runs = runsOf(session)
       results.push({
         key,
         title: session.title?.trim() || project || session.agent,
@@ -463,7 +489,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
     }
 
     // Unowned sidelit or ext:* session stands on its own instead of merging unrelated sessions by cwd.
-    const rounds = buildRounds([session]).reverse()
+    const rounds = buildRounds([session], runsOf).reverse()
     const tag = mostCommon(rounds.map((round) => round.tag))
     const latestTitle = rounds[0]?.title ?? ''
     const single = rounds.length === 1
@@ -480,7 +506,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       billableRuns,
       agents: [session.agent],
       running: rounds.some((round) => round.running),
-      tone: mostUrgent(sessionRuns(session).slice(-1)),
+      tone: mostUrgent(runsOf(session).slice(-1)),
       updatedAt: latest(rounds),
       usage: sumUsage(billableRuns.map((run) => run.usage)),
       estimatedUsd: billableRuns.reduce((sum, run) => sum + (run.cost?.usd ?? 0), 0),

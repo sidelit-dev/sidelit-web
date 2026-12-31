@@ -1,6 +1,5 @@
 // Per-turn CLI costs and API list-price estimates from reported usage.
-import type { Usage } from './contract.ts'
-import type { PriceTier } from './local-logs.ts'
+import type { PriceTier, Usage } from './contract.ts'
 
 // Standard USD rates per million tokens. Turn totals can span multiple requests, so
 // they cannot establish whether an individual request crossed a long-context threshold.
@@ -97,8 +96,31 @@ export function estimateCost(
   usage: Usage | null | undefined,
   model: string | undefined,
   tier?: PriceTier,
-): { usd: number; uncachedUsd: number | null; label: string } | null {
+): { usd: number; uncachedUsd: number | null; label: string; partial?: boolean } | null {
   if (!usage) return null
+  if (usage.costUsd === undefined && !tier && usage.breakdown && usage.breakdown.length > 0) {
+    let usd = 0
+    let uncachedUsd = 0
+    let lastPricedLabel = ''
+    let pricedCount = 0
+    let unpricedCount = 0
+    for (const slice of usage.breakdown) {
+      const sliceCost = estimateCost(slice.usage, slice.model, slice.tier)
+      if (!sliceCost || sliceCost.partial) unpricedCount += 1
+      if (!sliceCost) continue
+      pricedCount += 1
+      usd += sliceCost.usd
+      uncachedUsd += sliceCost.uncachedUsd ?? 0
+      lastPricedLabel = sliceCost.label
+    }
+    if (pricedCount === 0) return null
+    return {
+      usd,
+      uncachedUsd,
+      label: lastPricedLabel,
+      ...(unpricedCount > 0 && { partial: true }),
+    }
+  }
   const label = model ? normalizeModelId(model) : ''
   const rates = (tier === 'high' ? HIGH_TIER_RATES.get(label) : undefined) ?? RATES.get(label)
   if (!rates) return usage.costUsd === undefined ? null : { usd: usage.costUsd, uncachedUsd: null, label: 'CLI' }
@@ -135,6 +157,7 @@ export interface StatementLine {
 interface MeteredRun {
   model?: string
   usage?: Usage
+  cost?: ReturnType<typeof estimateCost>
   session: { agent: string; model?: string }
 }
 
@@ -150,11 +173,12 @@ function statementLine(runs: MeteredRun[]): StatementLine {
   }
   let usd = 0
   let uncachedUsd = 0
-  for (const { usage, model, session } of runs) {
+  for (const run of runs) {
+    const { usage, model, session } = run
     if (!usage) continue
     const cached = Math.min(usage.inputTokens, usage.cachedInputTokens ?? 0)
-    const cost = estimateCost(usage, model ?? session.model)
-    if (!cost) line.unpriced += 1
+    const cost = run.cost !== undefined ? run.cost : estimateCost(usage, model ?? session.model)
+    if (!cost || cost.partial) line.unpriced += 1
     if (usage.costUsd !== undefined) line.native += 1
     line.reported += 1
     line.freshTokens += usage.inputTokens - cached

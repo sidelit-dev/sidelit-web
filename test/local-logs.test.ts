@@ -8,14 +8,18 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import zlib from 'node:zlib'
 import { purgeLocalLogsCache } from '../server/local-logs/cache.ts'
-import { createLocalLogsClient, execLocalLogsRequest, type LocalLogsClient } from '../server/local-logs/client.ts'
+import { createLocalLogsClient, type LocalLogsClient } from '../server/local-logs/client.ts'
 import { handleLocalLogsRequest } from '../server/local-logs/index.ts'
 import { discoverRoots } from '../server/local-logs/paths.ts'
-import { ownerKey, scanLocalLogs } from '../server/local-logs/scanner.ts'
+import * as scannerModule from '../server/local-logs/scanner.ts'
 import { createLocalLogsService } from '../server/local-logs/service.ts'
 import { cleanAgyUserInput, readNativeSwarm, readNativeTranscript } from '../server/local-logs/transcripts.ts'
-import { LOCAL_LOGS_PROTOCOL_VERSION, type LocalLogsSnapshot } from '../shared/local-logs.ts'
+import type { WslTarget } from '../shared/contract.ts'
+import { type ListedNativeSession, LOCAL_LOGS_PROTOCOL_VERSION, type LocalLogsSnapshot } from '../shared/local-logs.ts'
+import { estimateCost } from '../shared/pricing.ts'
 import { buildTurns } from '../shared/turns.ts'
+
+const { ownerKey, scanLocalLogs } = scannerModule
 
 const SLOT_MS = 900_000
 const slotOf = (iso: string): number => Math.floor(Date.parse(iso) / SLOT_MS)
@@ -979,7 +983,7 @@ test('child-process IPC round-trips scan and transcript ops, and opt-out deletes
   fs.writeFileSync(legacyJson, '{"legacy":true}', 'utf8')
 
   const env = isolatedChildEnv({ home: fakeHome, webHome, claude: claudeDir, codex: codexDir, agy: agyDir })
-  const scanRes = await execLocalLogsRequest({ version: LOCAL_LOGS_PROTOCOL_VERSION, op: 'scan' }, { env })
+  const scanRes = await createLocalLogsClient().request({ version: LOCAL_LOGS_PROTOCOL_VERSION, op: 'scan' }, { env })
   assert.equal(scanRes.ok, true)
   if (!scanRes.ok || scanRes.op !== 'scan') assert.fail('expected scan ok response')
   assert.equal(scanRes.data.buckets.length, 1)
@@ -2075,4 +2079,277 @@ test('child shell command referencing an older active parent UUID in a scratch p
   assert.ok(child, 'child session must remain present in snapshot.sessions')
   assert.equal(parent.parent, undefined, 'parent must remain a top-level root and never invert into a shell child')
   assert.deepEqual(child.parent, { selfKey: expectedOwnerKey(parentUuid), via: 'subagent' })
+})
+
+test('LocalLogsService opt-out blocks stale in-flight callers from rescanning or reading transcripts until re-enabled', async () => {
+  let scanCalls = 0
+  let clearCalls = 0
+  let transcriptCalls = 0
+
+  const makeSnap = (): LocalLogsSnapshot => ({
+    version: LOCAL_LOGS_PROTOCOL_VERSION,
+    scannedAt: '2026-10-22T14:00:00.000Z',
+    partial: false,
+    buckets: [
+      {
+        slot: slotOf('2026-10-22T14:00:00.000Z'),
+        agent: 'claude',
+        model: 'claude-opus-5-6',
+        usage: { inputTokens: 1000, outputTokens: 100 },
+        requests: 1,
+      },
+    ],
+    sessions: [
+      {
+        id: 'nat-1111222233334444',
+        selfKey: '1111222233334444',
+        agent: 'claude',
+        cwd: '/repo',
+        title: 'Active Native Session',
+        status: 'idle',
+        createdAt: '2026-10-22T14:00:00.000Z',
+        updatedAt: '2026-10-22T14:00:00.000Z',
+      },
+    ],
+    archivedSelfKeys: ['aaaa1111bbbb2222'],
+    shellLinks: [
+      {
+        parentSelfKey: '1111222233334444',
+        targetAgent: 'codex',
+        targetSelfKey: '2222333344445555',
+        toolStartMs: 1_000,
+        toolEndMs: 2_000,
+      },
+    ],
+    coverage: {},
+  })
+
+  const fakeClient: LocalLogsClient = {
+    request: async () => {
+      throw new Error('unused')
+    },
+    scan: async () => {
+      scanCalls += 1
+      return makeSnap()
+    },
+    readTranscript: async () => {
+      transcriptCalls += 1
+      return { events: [], detail: {} }
+    },
+    readSwarm: async () => null,
+    abortAll: async () => {},
+    clearCache: () => {
+      clearCalls += 1
+    },
+  }
+
+  const service = createLocalLogsService(fakeClient, { refreshWaitMs: 50 })
+  await service.onSettingsChanged({ localLogs: true })
+  const initialUsage = await service.getUsage(true, [])
+  assert.equal(initialUsage.enabled, true)
+  assert.equal(scanCalls, 1)
+  assert.equal(service.getNativeSessions([]).length, 1)
+
+  // Simulate an in-flight /api/sessions caller that saw localLogs: true before opt-out ran,
+  // then invokes service methods AFTER onSettingsChanged({ localLogs: false }) completes.
+  await service.onSettingsChanged({ localLogs: false })
+  assert.equal(clearCalls, 1)
+  const scansAfterOptOut = scanCalls
+
+  assert.deepEqual(service.getNativeSessions([]), [])
+  assert.equal(scanCalls, scansAfterOptOut, 'stale getNativeSessions after opt-out must not trigger a new scan')
+  assert.deepEqual(service.getArchivedSelfKeys?.([]), [])
+  assert.deepEqual(service.getShellLinks?.([]), [])
+  const disabledUsage = await service.getUsage(true, [])
+  assert.deepEqual(disabledUsage, { enabled: false, scanning: false, snapshot: null })
+  assert.equal(scanCalls, scansAfterOptOut, 'opted-out getUsage must not trigger a new scan')
+
+  await assert.rejects(
+    () => service.readTranscript('nat-1111222233334444', []),
+    (err: unknown) => err instanceof Error && 'code' in err && err.code === 'forbidden',
+  )
+  assert.equal(transcriptCalls, 0)
+
+  // Re-enabling restores normal scanning and transcript reads.
+  await service.onSettingsChanged({ localLogs: true })
+  const restoredUsage = await service.getUsage(true, [])
+  assert.equal(restoredUsage.enabled, true)
+  assert.equal(scanCalls, scansAfterOptOut + 1)
+  assert.equal(service.getNativeSessions([]).length, 1)
+  await service.readTranscript('nat-1111222233334444', [])
+  assert.equal(transcriptCalls, 1)
+  await service.close()
+})
+
+test('native Claude Haiku >100K conversation matches Usage bucket $0.75 total via per-(model, tier) breakdown', (t) => {
+  const tmp = makeTempDir(t)
+  const claudeRoot = path.join(tmp, 'claude')
+  const catalogPath = path.join(tmp, 'cache', 'haiku-tier-parity.sqlite')
+  const sessionUuid = '86868686-1111-4000-8000-000000000001'
+  const ts1 = '2026-10-22T15:00:00.000Z'
+  const ts2 = '2026-10-22T15:00:05.000Z'
+
+  writeJsonl(path.join(claudeRoot, 'projects', 'proj-haiku-tier', `${sessionUuid}.jsonl`), [
+    {
+      type: 'user',
+      timestamp: ts1,
+      sessionId: sessionUuid,
+      cwd: '/repo',
+      message: { role: 'user', content: 'Summarize large context' },
+    },
+    {
+      type: 'assistant',
+      timestamp: ts2,
+      sessionId: sessionUuid,
+      requestId: 'req-haiku-1m',
+      message: {
+        id: 'msg-haiku-1m',
+        model: 'claude-haiku-5-5',
+        content: [{ type: 'text', text: 'Done.' }],
+        usage: { input_tokens: 1_000_000, output_tokens: 100_000 },
+      },
+    },
+  ])
+
+  for (const snapshot of [
+    scanLocalLogs({ roots: { claude: [{ dir: claudeRoot }] }, catalogPath }),
+    scanLocalLogs({ roots: { claude: [{ dir: claudeRoot }] }, catalogPath }),
+  ]) {
+    const bucketUsd = snapshot.buckets.reduce((sum, b) => sum + (estimateCost(b.usage, b.model, b.tier)?.usd ?? 0), 0)
+    assert.equal(bucketUsd, 0.75)
+
+    const nativeSession = snapshot.sessions.find((s) => s.selfKey === expectedOwnerKey(sessionUuid))
+    assert.ok(nativeSession, 'expected native Haiku session in snapshot.sessions')
+    assert.equal(estimateCost(nativeSession.usage, nativeSession.model)?.usd, 0.75)
+  }
+})
+
+test('LocalLogsService pins authoritative WSL targets so WSL-only revocation blocks stale caller targets', async () => {
+  const staleTargets: WslTarget[] = [{ distro: 'Ubuntu-24.04', agents: ['agy'] }]
+  const scanTargets: Array<WslTarget[] | undefined> = []
+  const transcriptTargets: Array<WslTarget[] | undefined> = []
+  const swarmTargets: Array<WslTarget[] | undefined> = []
+
+  const makeSnap = (wslTargets?: WslTarget[]): LocalLogsSnapshot => ({
+    version: LOCAL_LOGS_PROTOCOL_VERSION,
+    scannedAt: '2026-10-22T16:00:00.000Z',
+    partial: false,
+    buckets: [],
+    sessions:
+      (wslTargets?.length ?? 0) > 0
+        ? [
+            {
+              id: 'nat-1234567890abcdef',
+              selfKey: '1234567890abcdef',
+              agent: 'agy',
+              env: `wsl:${wslTargets?.[0].distro}`,
+              cwd: '/repo',
+              title: 'WSL Session',
+              status: 'idle',
+              createdAt: '2026-10-22T16:00:00.000Z',
+              updatedAt: '2026-10-22T16:00:00.000Z',
+            },
+          ]
+        : [],
+    coverage: {},
+  })
+
+  const fakeClient: LocalLogsClient = {
+    request: async () => {
+      throw new Error('unused')
+    },
+    scan: async (input) => {
+      scanTargets.push(input?.wslTargets ? [...input.wslTargets] : input?.wslTargets)
+      return makeSnap(input?.wslTargets)
+    },
+    readTranscript: async (_publicId, wslTargets) => {
+      transcriptTargets.push(wslTargets ? [...wslTargets] : wslTargets)
+      return { events: [], detail: {} }
+    },
+    readSwarm: async (_publicId, wslTargets) => {
+      swarmTargets.push(wslTargets ? [...wslTargets] : wslTargets)
+      return null
+    },
+    abortAll: async () => {},
+    clearCache: () => {},
+  }
+
+  const service = createLocalLogsService(fakeClient, { refreshWaitMs: 0 })
+  try {
+    await service.onSettingsChanged({ localLogs: true, wslDistros: staleTargets })
+    scanTargets.length = 0
+    await service.onSettingsChanged({ localLogs: true, wslDistros: [] })
+
+    // Simulate stale in-flight callers still passing revoked Ubuntu-24.04 targets.
+    assert.deepEqual(service.getNativeSessions(staleTargets), [])
+    await service.readTranscript('nat-1234567890abcdef', staleTargets)
+    await service.readSwarm('nat-1234567890abcdef', staleTargets)
+
+    assert.ok(scanTargets.length >= 1, 'expected at least one scan call after revocation')
+    for (const targets of scanTargets) {
+      assert.deepEqual(targets ?? [], [], 'scan must receive [] rather than stale revoked WSL targets')
+    }
+    assert.equal(transcriptTargets.length, 1)
+    assert.deepEqual(
+      transcriptTargets[0] ?? [],
+      [],
+      'readTranscript must receive [] rather than stale revoked WSL targets',
+    )
+    assert.equal(swarmTargets.length, 1)
+    assert.deepEqual(swarmTargets[0] ?? [], [], 'readSwarm must receive [] rather than stale revoked WSL targets')
+  } finally {
+    await service.close()
+  }
+})
+
+test('selectCappedWithClosure scopes descendant closure by (env, selfKey) when capping native roots', () => {
+  const maybeSelect: unknown = Reflect.get(scannerModule, 'selectCappedWithClosure')
+  assert.equal(typeof maybeSelect, 'function', 'expected selectCappedWithClosure export from scanner.ts')
+  const selectCappedWithClosure = maybeSelect as (
+    sessions: ListedNativeSession[],
+    limitPerAgent: number,
+  ) => ListedNativeSession[]
+
+  const localRoot1: ListedNativeSession = {
+    id: 'nat-0000000000000001',
+    selfKey: 'collide000000001',
+    agent: 'claude',
+    cwd: '/repo',
+    status: 'idle',
+    createdAt: '2026-10-22T12:00:00.000Z',
+    updatedAt: '2026-10-22T12:05:00.000Z',
+  }
+  const localRoot2: ListedNativeSession = {
+    id: 'nat-0000000000000002',
+    selfKey: 'other00000000002',
+    agent: 'claude',
+    cwd: '/repo',
+    status: 'idle',
+    createdAt: '2026-10-22T11:00:00.000Z',
+    updatedAt: '2026-10-22T11:05:00.000Z',
+  }
+  const wslRoot: ListedNativeSession = {
+    id: 'nat-0000000000000003',
+    selfKey: 'collide000000001',
+    agent: 'claude',
+    env: 'wsl:Ubuntu-24.04',
+    cwd: '/repo',
+    status: 'idle',
+    createdAt: '2026-10-22T10:00:00.000Z',
+    updatedAt: '2026-10-22T10:05:00.000Z',
+  }
+  const wslChild: ListedNativeSession = {
+    id: 'nat-0000000000000004',
+    selfKey: 'wslchild00000004',
+    agent: 'claude',
+    env: 'wsl:Ubuntu-24.04',
+    cwd: '/repo',
+    status: 'idle',
+    createdAt: '2026-10-22T10:01:00.000Z',
+    updatedAt: '2026-10-22T10:04:00.000Z',
+    parent: { selfKey: 'collide000000001', via: 'subagent' },
+  }
+
+  const selected = selectCappedWithClosure([localRoot1, localRoot2, wslRoot, wslChild], 2)
+  assert.deepEqual(selected.map((s) => s.id).sort(), ['nat-0000000000000001', 'nat-0000000000000002'])
 })

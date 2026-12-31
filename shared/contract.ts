@@ -14,6 +14,15 @@ export interface ParentLink {
   turn?: number
 }
 
+/** Present only when a single request exceeds a tiered model prompt threshold (e.g., Haiku >100K). */
+export type PriceTier = 'high'
+
+export interface UsageSlice {
+  model: string
+  tier?: PriceTier
+  usage: Omit<Usage, 'costUsd' | 'breakdown'>
+}
+
 export interface Usage {
   inputTokens: number
   outputTokens: number
@@ -24,6 +33,8 @@ export interface Usage {
   cacheWrite1hInputTokens?: number
   /** CLI's own whole-tree USD cost delta for this turn (including subagents), when reliably known. */
   costUsd?: number
+  /** Per-(model, tier) token breakdown when a turn or native session spans multiple models or prompt tiers. */
+  breakdown?: UsageSlice[]
 }
 
 export interface ContextFill {
