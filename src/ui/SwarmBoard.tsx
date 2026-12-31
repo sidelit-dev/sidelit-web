@@ -1,5 +1,5 @@
 // Read-only Swarm shared message board: collapsible goal/threads, live-verified member chips, and #seq editorial ledger.
-import type { Session, SwarmPost, SwarmSnapshot } from '@shared/contract.ts'
+import type { Session, SwarmMember, SwarmPost, SwarmSnapshot } from '@shared/contract.ts'
 import { Check, ChevronDown, ChevronRight, Target } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
 import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -11,6 +11,7 @@ import type { OnOpenLink } from './Markdown'
 
 const FOLLOW_THRESHOLD_PX = 24
 const JUMP_PILL_DISTANCE_PX = 280
+const MAX_COLLAPSED_CHIPS = 10
 const POST_TOKEN_RE =
   /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[done\]|\[stall\]|conversation:\/\/[a-z0-9-]+|@[a-z0-9][a-z0-9_-]{0,31}|#\d+)/gi
 
@@ -173,11 +174,11 @@ function MemberStatus({ session }: { session?: Session }) {
 
 function ModalSidebar({
   swarm,
-  sessionByMember,
+  findSession,
   onSelectSession,
 }: {
   swarm: SwarmSnapshot
-  sessionByMember: ReadonlyMap<string, Session>
+  findSession: (selfKey?: string) => Session | undefined
   onSelectSession: (session: Session) => void
 }) {
   const { plan, members } = swarm
@@ -229,31 +230,35 @@ function ModalSidebar({
           </h3>
           <ul className="flex flex-col gap-1">
             {members.map((member) => {
-              const matched = sessionByMember.get(member.name)
+              const matched = findSession(member.selfKey)
               const live = matched !== undefined && matched.status !== 'idle'
               const quiet = !live && matched?.openTurn === true
               const clickable = member.role !== 'coordinator' && matched !== undefined
+              const statusText = live
+                ? t('state.running')
+                : quiet && matched
+                  ? t('rail.quiet', { age: formatAge(matched.updatedAt) })
+                  : ''
               const body = (
-                <>
-                  <span className="flex min-w-0 items-center gap-1.5">
+                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
                     {matched && <AgentMark agent={matched.agent} size={13} />}
                     <MemberStatus session={matched} />
                     <span
-                      className={`truncate text-[12px] font-medium ${member.killed ? 'text-[var(--ink-4)] line-through' : 'text-[var(--ink)]'}`}
+                      className={`min-w-0 flex-1 truncate text-[12px] font-medium ${member.killed ? 'text-[var(--ink-4)] line-through' : 'text-[var(--ink)]'}`}
                     >
                       {member.name}
                     </span>
-                  </span>
-                  <span className="ml-auto shrink-0 font-mono text-[10.5px] text-[var(--ink-4)]">
-                    {live
-                      ? t('state.running')
-                      : quiet && matched
-                        ? t('rail.quiet', { age: formatAge(matched.updatedAt) })
-                        : member.model
-                          ? compactModel(member.model)
-                          : ''}
-                  </span>
-                </>
+                    {statusText && (
+                      <span className="shrink-0 font-mono text-[10.5px] text-[var(--ink-3)]">{statusText}</span>
+                    )}
+                  </div>
+                  {member.model && (
+                    <span className="truncate font-mono text-[10.5px] text-[var(--ink-4)]">
+                      {compactModel(member.model)}
+                    </span>
+                  )}
+                </div>
               )
               return (
                 <li key={member.name}>
@@ -261,12 +266,12 @@ function ModalSidebar({
                     <button
                       type="button"
                       onClick={() => onSelectSession(matched)}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--hover)]"
+                      className="flex w-full cursor-pointer items-center rounded-[7px] px-2 py-1.5 text-left transition-colors hover:bg-[var(--hover)]"
                     >
                       {body}
                     </button>
                   ) : (
-                    <div className="flex items-center gap-2 rounded-[7px] px-2 py-1.5">{body}</div>
+                    <div className="flex items-center rounded-[7px] px-2 py-1.5">{body}</div>
                   )}
                 </li>
               )
@@ -289,6 +294,7 @@ export function SwarmBoard({
   onOpenLink,
 }: SwarmBoardProps) {
   const [goalOpen, setGoalOpen] = useState(false)
+  const [membersExpanded, setMembersExpanded] = useState(false)
   const [focusedSeq, setFocusedSeq] = useState<number | null>(null)
   const [farFromBottom, setFarFromBottom] = useState(false)
   const scroller = useRef<HTMLDivElement>(null)
@@ -298,18 +304,25 @@ export function SwarmBoard({
   const focusTimerRef = useRef<number | undefined>(undefined)
   const still = useReducedMotion()
 
-  const { knownMembers, sessionByMember, knownSeqs, groups } = useMemo(() => {
+  const { knownMembers, sessionByMember, sortedMembers, knownSeqs, groups } = useMemo(() => {
     const members = swarm?.members ?? []
     const posts = swarm?.posts ?? []
     const names = new Set(members.map((m) => m.name))
     const byName = new Map<string, Session>()
+    const rank = (member: SwarmMember) => {
+      const matched = findSession(member.selfKey)
+      if (matched && matched.status !== 'idle') return 0
+      if (!member.killed) return 1
+      return 2
+    }
     for (const member of members) {
       const matched = findSession(member.selfKey)
-      if (matched) byName.set(member.name, matched)
+      if (member.role !== 'coordinator' && matched) byName.set(member.name, matched)
     }
     return {
       knownMembers: names,
       sessionByMember: byName,
+      sortedMembers: [...members].sort((a, b) => rank(a) - rank(b)),
       knownSeqs: new Set(posts.map((p) => p.seq)),
       groups: groupPosts(posts),
     }
@@ -369,8 +382,14 @@ export function SwarmBoard({
   const jumpToSeq = useCallback(
     (seq: number) => {
       followingRef.current = false
+      const el = scroller.current
       const target = document.getElementById(`swarm-post-${seq}`)
-      target?.scrollIntoView({ block: 'center', behavior: still ? 'instant' : 'smooth' })
+      if (el && target) {
+        el.scrollTo({
+          top: Math.max(0, target.offsetTop - el.clientHeight / 3),
+          behavior: still ? 'instant' : 'smooth',
+        })
+      }
       setFocusedSeq(null)
       requestAnimationFrame(() => setFocusedSeq(seq))
       window.clearTimeout(focusTimerRef.current)
@@ -408,8 +427,11 @@ export function SwarmBoard({
     return <p className="p-4 text-[12.5px] text-[var(--ink-3)]">{t('swarm.empty')}</p>
   }
 
-  const { plan, members } = swarm
+  const { plan } = swarm
   const expandableGoal = Boolean(plan && (plan.goalLine || plan.threads.length > 0))
+  const overflowCount = Math.max(0, sortedMembers.length - MAX_COLLAPSED_CHIPS)
+  const visibleMembers =
+    membersExpanded || overflowCount === 0 ? sortedMembers : sortedMembers.slice(0, MAX_COLLAPSED_CHIPS)
 
   const ledger = (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
@@ -453,12 +475,14 @@ export function SwarmBoard({
         </div>
       )}
 
-      {!modal && members.length > 0 && (
-        <div className="flex shrink-0 flex-wrap gap-1.5 border-b border-[var(--line)] px-3 py-2">
-          {members.map((member) => {
-            const matched = sessionByMember.get(member.name)
+      {!modal && sortedMembers.length > 0 && (
+        <div
+          className={`flex shrink-0 flex-wrap gap-1.5 border-b border-[var(--line)] px-3 py-2 ${membersExpanded ? 'quiet-scroll max-h-[132px] overflow-y-auto' : ''}`}
+        >
+          {visibleMembers.map((member) => {
+            const matched = findSession(member.selfKey)
             const live = matched !== undefined && matched.status !== 'idle'
-            const clickable = member.role !== 'coordinator' && matched !== undefined
+            const drillTarget = sessionByMember.get(member.name)
             const chipClass = `inline-flex h-[24px] items-center gap-1.5 rounded-[6px] border px-2 text-[11.5px] font-medium transition-colors ${
               live
                 ? 'border-[var(--line-strong)] bg-[var(--raised)] text-[var(--ink)]'
@@ -472,12 +496,12 @@ export function SwarmBoard({
                 <span>{member.name}</span>
               </>
             )
-            return clickable && matched ? (
+            return drillTarget ? (
               <button
                 key={member.name}
                 type="button"
                 title={member.model ? `${member.name} · ${compactModel(member.model)}` : member.name}
-                onClick={() => onSelectSession(matched)}
+                onClick={() => onSelectSession(drillTarget)}
                 className={`${chipClass} cursor-pointer hover:border-[var(--line-strong)] hover:bg-[var(--hover)] hover:text-[var(--ink)]`}
               >
                 {content}
@@ -492,18 +516,30 @@ export function SwarmBoard({
               </span>
             )
           })}
+          {overflowCount > 0 && (
+            <button
+              type="button"
+              aria-expanded={membersExpanded}
+              onClick={() => setMembersExpanded((prev) => !prev)}
+              className="inline-flex h-[24px] cursor-pointer items-center rounded-[6px] border border-[var(--line)] bg-[var(--inset)] px-2 font-mono text-[11px] text-[var(--ink-3)] transition-colors hover:border-[var(--line-strong)] hover:text-[var(--ink)]"
+            >
+              {membersExpanded ? t('tree.less') : `+${overflowCount}`}
+            </button>
+          )}
         </div>
       )}
 
-      <div ref={scroller} onScroll={onScroll} className="quiet-scroll min-h-0 flex-1 overflow-y-auto px-3.5 py-3 pb-6">
+      <div
+        ref={scroller}
+        onScroll={onScroll}
+        className="quiet-scroll relative min-h-0 flex-1 overflow-y-auto px-3.5 py-3 pb-6"
+      >
         <div ref={contentRef} className="flex flex-col gap-3.5">
           {groups.length === 0 ? (
             <p className="py-4 text-[12px] text-[var(--ink-3)]">{t('swarm.noPosts')}</p>
           ) : (
             groups.map((group) => {
               const authorSession = sessionByMember.get(group.agent)
-              const authorClickable =
-                authorSession !== undefined && members.find((m) => m.name === group.agent)?.role !== 'coordinator'
               return (
                 <div key={group.key} className="flex flex-col gap-1">
                   {group.posts.map((post, idx) => (
@@ -517,7 +553,7 @@ export function SwarmBoard({
                       <div className="min-w-0">
                         {idx === 0 && (
                           <div className="mb-0.5 flex items-baseline gap-2">
-                            {authorClickable && authorSession ? (
+                            {authorSession ? (
                               <button
                                 type="button"
                                 onClick={() => onSelectSession(authorSession)}
@@ -571,7 +607,7 @@ export function SwarmBoard({
   if (modal) {
     return (
       <div className="grid min-h-0 flex-1 grid-cols-[268px_minmax(0,1fr)]">
-        <ModalSidebar swarm={swarm} sessionByMember={sessionByMember} onSelectSession={onSelectSession} />
+        <ModalSidebar swarm={swarm} findSession={findSession} onSelectSession={onSelectSession} />
         {ledger}
       </div>
     )

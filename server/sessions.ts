@@ -264,6 +264,22 @@ export function projectPage(raw: EventPage): EventPage {
   return { events, nextSeq, ...(raw?.more === true && { more: true }) }
 }
 
+function truncateBrief(brief: string): string {
+  if (brief.length <= BRIEF_CHARS) return brief
+  let cut = brief.slice(0, BRIEF_CHARS).trimEnd()
+  const backtickCount = (cut.match(/`/g) ?? []).length
+  if (backtickCount % 2 === 1) {
+    const lastTick = cut.lastIndexOf('`')
+    // Trim a sliced trailing inline code span before its opening backtick, or close longer spans cleanly.
+    if (lastTick > 0 && cut.length - lastTick <= 32) {
+      cut = cut.slice(0, lastTick).trimEnd()
+    } else {
+      cut = `${cut}\``
+    }
+  }
+  return `${cut}…`
+}
+
 function summarize(turn: Turn): TurnSummary {
   const brief = redactConversationLinks(turn.brief.trim())
   const usage = projectUsage(turn.usage)
@@ -280,7 +296,7 @@ function summarize(turn: Turn): TurnSummary {
     ...(context && { context }),
     ...(turn.model && { model: turn.model }),
     ...(brief && {
-      brief: brief.length > BRIEF_CHARS ? `${brief.slice(0, BRIEF_CHARS).trimEnd()}…` : brief,
+      brief: truncateBrief(brief),
       briefId: crypto.hash('sha256', brief).slice(0, 16),
     }),
   }

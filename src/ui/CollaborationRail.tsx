@@ -396,6 +396,37 @@ export function CollaborationRail(props: CollaborationRailProps) {
   const plan = swarm?.plan
   const expandableGoal = Boolean(plan && (plan.goalLine || plan.threads.length > 0))
 
+  const lowerRef = useRef<() => Promise<void>>(async () => {})
+  lowerRef.current = lower
+  const topTrailRef = useRef(topTrail)
+  topTrailRef.current = topTrail
+  const modalRef = useRef(modal)
+  modalRef.current = modal
+  const onPopTrailRef = useRef(onPopTrail)
+  onPopTrailRef.current = onPopTrail
+
+  // Escape step-back hierarchy: drilled worker -> rail view first, then expanded/narrow modal -> dock/close.
+  useEffect(() => {
+    if (!topTrail && !modal) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (document.querySelector('[popover="auto"]:popover-open')) return
+      const target = event.target as Element | null
+      if (target?.closest('input, textarea, select, [contenteditable]')) return
+      if (topTrailRef.current) {
+        event.preventDefault()
+        event.stopPropagation()
+        onPopTrailRef.current()
+      } else if (modalRef.current) {
+        event.preventDefault()
+        event.stopPropagation()
+        void lowerRef.current()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [topTrail, modal])
+
   return (
     <dialog
       ref={dialog}
@@ -404,15 +435,11 @@ export function CollaborationRail(props: CollaborationRailProps) {
       aria-labelledby={titleId}
       className="chat"
       onKeyDown={(event) => {
-        if (modal) event.stopPropagation()
-        if (event.key === 'Escape' && !modal && topTrail) {
-          event.preventDefault()
-          onPopTrail()
-        }
+        if (modal && event.key !== 'Escape') event.stopPropagation()
       }}
       onCancel={(event) => {
         event.preventDefault()
-        if (topTrail && !modal) onPopTrail()
+        if (topTrail) onPopTrail()
         else void lower()
       }}
     >
@@ -464,7 +491,10 @@ export function CollaborationRail(props: CollaborationRailProps) {
                   </IconButton>
                 </>
               )}
-              <IconButton title={t(modal ? 'flow.close' : 'rail.collapse')} onClick={() => leave(onCollapse)}>
+              <IconButton
+                title={t(modal ? 'flow.close' : 'rail.collapse')}
+                onClick={() => (modal ? void lower() : onCollapse())}
+              >
                 {modal ? <X size={15} /> : <PanelRightClose size={15} />}
               </IconButton>
             </>
@@ -542,7 +572,10 @@ export function CollaborationRail(props: CollaborationRailProps) {
                   {modal ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
                 </IconButton>
               )}
-              <IconButton title={t(modal ? 'flow.close' : 'rail.collapse')} onClick={() => leave(onCollapse)}>
+              <IconButton
+                title={t(modal ? 'flow.close' : 'rail.collapse')}
+                onClick={() => (modal ? void lower() : onCollapse())}
+              >
                 {modal ? <X size={15} /> : <PanelRightClose size={15} />}
               </IconButton>
             </>
@@ -625,7 +658,7 @@ export function CollaborationRail(props: CollaborationRailProps) {
               const earlier = cardRounds.slice(1)
               const totalUsd = cardRounds.reduce((sum, r) => sum + r.estimatedUsd, 0)
               return (
-                <section key={cardRounds.at(-1)?.key} className="card overflow-hidden">
+                <section key={cardRounds.at(-1)?.key} className="card shrink-0 overflow-hidden">
                   {parallel && (
                     <div className="flex items-center gap-1.5 border-b border-[var(--line)] px-3 py-2 text-[11.5px] text-[var(--ink-3)]">
                       <span className="shrink-0 font-mono text-[var(--ink-4)]">#{first.number}</span>

@@ -64,6 +64,8 @@ const MAX_TITLE_CHARS = 88
 const MAX_LINEAGE_HOPS = 8
 const URGENCY = ['bad', 'warn', 'live', 'good'] as const
 const WIN_EXTENDED_PREFIX = /^\\\\\?\\/
+const CODEX_SCRATCH_CWD = /(?:^|\/)documents\/codex\/\d{4}-\d{2}-\d{2}\/[^/]+$/i
+const AGY_SCRATCH_CWD = /(?:^|\/)\.gemini\/antigravity\/(?:playground|scratch)(?:\/[^/]+)?$/i
 
 const latest = (items: Array<{ updatedAt: string }>): string =>
   items.map((item) => item.updatedAt).sort()[items.length - 1]
@@ -207,7 +209,14 @@ function buildRounds(sessions: Session[]): Round[] {
   })
 }
 
+/** Identifies ephemeral Codex Desktop / Antigravity scratch directories that should group under "Other". */
+export function isScratchCwd(cwd: string): boolean {
+  const norm = normalizeCwd(cwd)
+  return CODEX_SCRATCH_CWD.test(norm) || AGY_SCRATCH_CWD.test(norm)
+}
+
 function projectNameOf(cwd: string): string {
+  if (!cwd || isScratchCwd(cwd)) return ''
   return stripWinPrefix(cwd).split(/[\\/]/).filter(Boolean).at(-1) ?? ''
 }
 
@@ -423,13 +432,13 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
   return results.sort(newestFirst)
 }
 
-/** Groups Main Sessions by directory, newest activity first. */
+/** Groups Main Sessions by directory, newest activity first. Scratch/projectless sessions share the `''` bucket. */
 export function buildProjects(mainSessions: MainSession[]): Project[] {
-  return [...Map.groupBy(mainSessions, (main) => normalizeCwd(main.cwd))]
+  return [...Map.groupBy(mainSessions, (main) => (main.project === '' ? '' : normalizeCwd(main.cwd)))]
     .map(([key, sessions]) => ({
       key,
-      name: sessions[0].project,
-      cwd: sessions[0].cwd,
+      name: key === '' ? '' : sessions[0].project,
+      cwd: key === '' ? '' : sessions[0].cwd,
       sessions,
       running: sessions.some((main) => main.running),
       updatedAt: latest(sessions),

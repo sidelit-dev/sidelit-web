@@ -1524,7 +1524,6 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         const parsed = parseClaudeFile(item.filePath, item.fileKey, item.env, maxValidMs)
         if (!parsed) {
           cov.filesSkipped += 1
-          warnings.push('Skipped unreadable Claude log file.')
           continue
         }
         ensureTx()
@@ -1547,7 +1546,6 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         const parsed = parseCodexFile(item.filePath, item.fileKey, item.env, maxValidMs)
         if (!parsed) {
           cov.filesSkipped += 1
-          warnings.push('Skipped unreadable Codex log file.')
           continue
         }
         ensureTx()
@@ -1570,7 +1568,6 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         const parsed = parseAgyTranscriptFile(item.filePath, item.fileKey, item.env, maxValidMs)
         if (!parsed) {
           cov.filesSkipped += 1
-          warnings.push('Skipped unreadable Antigravity transcript.')
           continue
         }
         ensureTx()
@@ -1911,6 +1908,7 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
 
     // Cap to newest MAX_RETURNED_SESSIONS plus parent/child closure so IPC stays small and sub-100ms.
     const selected = selectCappedWithClosure(enriched, MAX_RETURNED_SESSIONS)
+    const uniqueWarnings = [...new Set(warnings)]
 
     return {
       version: LOCAL_LOGS_PROTOCOL_VERSION,
@@ -1919,7 +1917,7 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       buckets: sortBuckets([...mergedBuckets.values()]),
       sessions: selected,
       coverage,
-      ...(warnings.length > 0 ? { warnings } : {}),
+      ...(uniqueWarnings.length > 0 ? { warnings: uniqueWarnings } : {}),
     }
   } finally {
     db.close()

@@ -638,7 +638,12 @@ function PreferencesSection(props: SettingsViewProps) {
         <Segmented
           label={t('preferences.theme')}
           value={theme}
-          onChange={setTheme}
+          onChange={(next) => {
+            setTheme(next)
+            void onSave({ ...settings, theme: next }).catch((err) =>
+              onNotify(t('app.saveFailed', { error: errorText(err) })),
+            )
+          }}
           options={{ system: t('preferences.system'), light: t('preferences.light'), dark: t('preferences.dark') }}
         />
       </Row>

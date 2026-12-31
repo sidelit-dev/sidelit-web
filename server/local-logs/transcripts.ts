@@ -159,15 +159,48 @@ function buildDetailFromEvents(events: SessionEvent[]): SessionDetail {
   return lastTurn > 0 && lastReply ? { reply: { turn: lastTurn, text: lastReply } } : {}
 }
 
-function summarizeSystemMessage(raw: string): string {
-  const contentMatch = raw.match(/\bcontent=([\s\S]+)$/)
-  const body = (contentMatch ? contentMatch[1] : raw).trim()
+const AGY_SYSTEM_WRAPPER = /The following is a <SYSTEM_MESSAGE> not actually sent by the user[\s\S]*?attention to\./g
+const AGY_SYSTEM_MESSAGE_HEADER = /^\[Message\]\s+timestamp=\S+\s+sender=\S+\s+priority=\S+\s+content=/
+const AGY_NOISY_SYSTEM_PREFIXES = [
+  '[board] the latest message is',
+  '[quota] model',
+  '[swarm] swarm_wait ends the turn',
+  '[BROWSER_HOST_FACTS',
+] as const
+
+function isNoisyAgySystemBlock(text: string): boolean {
+  return AGY_NOISY_SYSTEM_PREFIXES.some((prefix) => text.startsWith(prefix))
+}
+
+function summarizeWakeupLine(text: string): string {
   const firstLine =
-    body
+    text
       .split(/\r?\n/)
       .map((line) => line.trim())
       .find(Boolean) ?? ''
   return firstLine.replace(/\s+/g, ' ').slice(0, 160)
+}
+
+/** Strips Antigravity `<SYSTEM_MESSAGE>` wrapper prose, extracts blocks, and removes `[Message] timestamp=... content=` headers. */
+export function extractAgySystemBlocks(raw: string): string[] {
+  const withoutWrapper = raw.replace(AGY_SYSTEM_WRAPPER, '')
+  const matched: string[] = []
+  for (const match of withoutWrapper.matchAll(/<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/g)) {
+    matched.push(match[1])
+  }
+  const candidates = matched.length > 0 ? matched : withoutWrapper.trim() ? [withoutWrapper] : []
+  const out: string[] = []
+  for (const block of candidates) {
+    const cleaned = block.trim().replace(AGY_SYSTEM_MESSAGE_HEADER, '').trim()
+    if (cleaned) out.push(cleaned)
+  }
+  return out
+}
+
+function summarizeSystemMessage(raw: string): string {
+  const contentMatch = raw.match(/\bcontent=([\s\S]+)$/)
+  const body = (contentMatch ? contentMatch[1] : raw).trim()
+  return summarizeWakeupLine(body)
 }
 
 /** Extracts clean `<USER_REQUEST>` text and single-line `<SYSTEM_MESSAGE>` wakeups from Antigravity `USER_INPUT`. */
@@ -179,10 +212,7 @@ export function cleanAgyUserInput(raw: string): { userText: string; wakeups: str
   }
 
   // Strip the literal wrapper prose first because it contains an unclosed `<SYSTEM_MESSAGE>` mention.
-  const withoutWrapper = raw.replace(
-    /The following is a <SYSTEM_MESSAGE> not actually sent by the user[\s\S]*?attention to\./g,
-    '',
-  )
+  const withoutWrapper = raw.replace(AGY_SYSTEM_WRAPPER, '')
 
   const wakeups: string[] = []
   for (const match of withoutWrapper.matchAll(/<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/g)) {
@@ -621,10 +651,33 @@ function parseAgyTranscript(content: string, nowMs: number, liveHint: boolean): 
     const ts = isoOf(obj.created_at ?? obj.timestamp, lastTs)
     lastTs = ts
 
-    if (obj.type === 'SYSTEM_MESSAGE' && turnNo === 0 && !initialSystemMsg && typeof obj.content === 'string') {
+    if (obj.type === 'SYSTEM_MESSAGE' && typeof obj.content === 'string') {
       const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : 0
-      if (stepIdx <= 1 && obj.content.trim()) {
-        initialSystemMsg = { ts, text: obj.content.trim() }
+      const cleaned = extractAgySystemBlocks(obj.content).filter((block) => !isNoisyAgySystemBlock(block))
+      if (cleaned.length === 0) continue
+
+      if (turnNo === 0 && !initialSystemMsg && stepIdx <= 1) {
+        const text = cleaned.join('\n\n').trim()
+        if (text) initialSystemMsg = { ts, text }
+        continue
+      }
+
+      const wakeups = cleaned.map(summarizeWakeupLine).filter(Boolean)
+      if (wakeups.length > 0) {
+        lastTool = null
+        if (!turnOpen || !awaitingReply) {
+          closeTurn(ts)
+          turnNo += 1
+          turnOpen = true
+          if (turnNo === 1 && initialSystemMsg) {
+            push({ type: 'input', ts: initialSystemMsg.ts, turn: turnNo, text: boundText(initialSystemMsg.text) })
+            initialSystemMsg = null
+          } else {
+            push({ type: 'input', ts, turn: turnNo, text: '' })
+          }
+        }
+        awaitingReply = true
+        for (const w of wakeups) push({ type: 'notice', ts, kind: 'wakeup', text: w })
       }
       continue
     }
@@ -684,6 +737,7 @@ function parseAgyTranscript(content: string, nowMs: number, liveHint: boolean): 
           turn: turnNo,
           text: boundText(initialSystemMsg?.text ?? ''),
         })
+        initialSystemMsg = null
       }
       const model = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : undefined
       if (model) turnModel = model

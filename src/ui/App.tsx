@@ -91,7 +91,7 @@ export function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="flex h-dvh flex-col overflow-hidden bg-[var(--canvas)] text-[var(--ink)] min-[960px]:flex-row">
+      <div className="flex h-dvh flex-col overflow-clip bg-[var(--canvas)] text-[var(--ink)] min-[960px]:flex-row">
         <Sidebar {...store.sidebar} />
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">

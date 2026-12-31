@@ -328,3 +328,59 @@ test('WSL /mnt/<drive> paths normalize to Windows projects and owned WSL peers s
   assert.equal(projects.length, 1)
   assert.equal(projects[0].name, 'Joint')
 })
+
+test('Codex Desktop and Antigravity scratch directories group into a single empty-name Other project bucket', () => {
+  const mains = buildMainSessions([
+    session('nat-1000000000000001', 'codex', [turn(1, 0, 'Quick chat')], {
+      origin: 'native',
+      selfKey: '1000000000000001',
+      cwd: 'C:\\Users\\dev\\Documents\\Codex\\2026-08-30\\new-chat',
+      title: 'Quick chat',
+      nativeEnded: true,
+    }),
+    session('nat-1000000000000002', 'codex', [turn(1, 10, 'Another quick')], {
+      origin: 'native',
+      selfKey: '1000000000000002',
+      cwd: '/Users/dev/Documents/Codex/2026-09-12/run-a-quick-round-of-item',
+      title: 'Another quick',
+      nativeEnded: true,
+    }),
+    session('nat-1000000000000003', 'agy', [turn(1, 20, 'Playground')], {
+      origin: 'native',
+      selfKey: '1000000000000003',
+      cwd: '/home/dev/.gemini/antigravity/playground/demo-slug',
+      title: 'Playground',
+      nativeEnded: true,
+    }),
+    session('nat-1000000000000004', 'agy', [turn(1, 30, 'Scratch')], {
+      origin: 'native',
+      selfKey: '1000000000000004',
+      cwd: 'C:\\Users\\dev\\.gemini\\antigravity\\scratch',
+      title: 'Scratch',
+      nativeEnded: true,
+    }),
+    session('nat-1000000000000005', 'claude', [turn(1, 40, 'Real repo')], {
+      origin: 'native',
+      selfKey: '1000000000000005',
+      cwd: '/repo/real-project',
+      title: 'Real repo',
+      nativeEnded: true,
+    }),
+  ])
+
+  const scratchMains = mains.filter((m) => m.title !== 'Real repo')
+  assert.equal(scratchMains.length, 4)
+  assert.equal(
+    scratchMains.every((m) => m.project === ''),
+    true,
+  )
+
+  const projects = buildProjects(mains)
+  assert.deepEqual(
+    projects.map((p) => [p.key, p.name, p.sessions.length]),
+    [
+      ['/repo/real-project', 'real-project', 1],
+      ['', '', 4],
+    ],
+  )
+})

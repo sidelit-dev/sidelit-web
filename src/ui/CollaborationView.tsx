@@ -93,7 +93,13 @@ function CoordinatorWorkbench(
     if (focused?.runs[0]) return [{ session: focused.runs[0].session, turn: focused.runs[0].n }]
     return []
   })
-  const [modal, setModal] = useState(false)
+  const [modalMode, setModalMode] = useState<'none' | 'narrow' | 'expanded'>('none')
+  const modal = wide ? modalMode === 'expanded' : modalMode !== 'none'
+
+  // Widening across 1280px automatically exits narrow modal mode and docks the Right Rail cleanly.
+  useEffect(() => {
+    if (wide && modalMode === 'narrow') setModalMode('none')
+  }, [wide, modalMode])
 
   const rootKey = sessionKey(root)
   const swarmEntry = swarms[rootKey]
@@ -127,7 +133,7 @@ function CoordinatorWorkbench(
       if (wide) {
         onRailCollapsed(false)
       } else {
-        setModal(true)
+        setModalMode('narrow')
       }
     },
     [wide, onRailCollapsed],
@@ -141,7 +147,7 @@ function CoordinatorWorkbench(
         return [...prev, entry]
       })
       if (wide) onRailCollapsed(false)
-      else setModal(true)
+      else setModalMode('narrow')
     },
     [wide, onRailCollapsed],
   )
@@ -240,7 +246,7 @@ function CoordinatorWorkbench(
   )
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--canvas)]">
+    <div className="flex min-h-0 min-w-0 flex-1 overflow-clip bg-[var(--canvas)]">
       <Suspense fallback={<div className="flex-1 bg-[var(--canvas)]" />}>
         <RootConversationPane
           root={root}
@@ -285,9 +291,9 @@ function CoordinatorWorkbench(
               onReplaceTopTrail={replaceTopTrail}
               modal={modal}
               dockable={wide}
-              onModal={setModal}
+              onModal={(raised) => setModalMode(raised ? (wide ? 'expanded' : 'narrow') : 'none')}
               onCollapse={() => {
-                setModal(false)
+                setModalMode('none')
                 if (wide) onRailCollapsed(true)
               }}
               now={now}
@@ -361,7 +367,8 @@ function FallbackWorkspace(
   const wide = useMedia(DOCK_QUERY)
   const focused = rounds.find((round) => round.key === focusedKey)
   const [picked, setPicked] = useState<Filter>('all')
-  const [modal, setModal] = useState(false)
+  const [modalMode, setModalMode] = useState<'none' | 'narrow' | 'expanded'>('none')
+  const modal = wide ? modalMode === 'expanded' : modalMode !== 'none'
   const [selection, setSelection] = useState(() => {
     const first = focused ?? rounds[0]
     return {
@@ -369,6 +376,10 @@ function FallbackWorkspace(
       session: first?.runs[0] ? sessionKey(first.runs[0].session) : '',
     }
   })
+
+  useEffect(() => {
+    if (wide && modalMode === 'narrow') setModalMode('none')
+  }, [wide, modalMode])
 
   const groups = useMemo(
     () => ({
@@ -397,7 +408,7 @@ function FallbackWorkspace(
     (round: Round, run: Run) => {
       setSelection({ round: round.key, session: sessionKey(run.session) })
       if (wide) onDock(true)
-      else setModal(true)
+      else setModalMode('narrow')
     },
     [wide, onDock],
   )
@@ -414,7 +425,7 @@ function FallbackWorkspace(
   }
   const close = () => {
     focusSelectedLane()
-    setModal(false)
+    setModalMode('none')
     if (wide) onDock(false)
   }
 
@@ -474,7 +485,7 @@ function FallbackWorkspace(
   }
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--canvas)]">
+    <div className="flex min-h-0 min-w-0 flex-1 overflow-clip bg-[var(--canvas)]">
       <div className="stage min-h-0 min-w-0 flex-1">
         <div className="stage-body">
           <StageHeader session={session} onOpen={openRound} />
@@ -543,7 +554,7 @@ function FallbackWorkspace(
               onGoTo={goTo}
               onModal={(raised) => {
                 if (!raised) focusSelectedLane()
-                setModal(raised)
+                setModalMode(raised ? (wide ? 'expanded' : 'narrow') : 'none')
               }}
               onClose={close}
             />

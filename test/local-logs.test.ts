@@ -1518,3 +1518,90 @@ test('Antigravity Catalog v2 handles pbtxt annotations, FTS archives, agent_name
   assert.equal(ipcSwarm?.title, 'v0.2.1 Swarm')
   assert.equal(JSON.stringify(ipcSwarm).includes(workerUuid), false)
 })
+
+test('Antigravity SYSTEM_MESSAGE cleans Turn 1 assignment, filters harness noise, emits mid-session wakeups, and skips redundant unreadable-file warnings', (t) => {
+  const tmp = makeTempDir(t)
+  const agyRoot = path.join(tmp, 'agy')
+  const codexRoot = path.join(tmp, 'codex')
+  const catalogPath = path.join(tmp, 'cache', 'batch-a.sqlite')
+  const workerUuid = '30303030-1111-4000-8000-000000000001'
+  const ts1 = '2026-10-20T10:00:00.000Z'
+  const ts2 = '2026-10-20T10:01:00.000Z'
+  const ts3 = '2026-10-20T10:02:00.000Z'
+
+  writeJsonl(path.join(agyRoot, 'brain', workerUuid, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      step_index: 0,
+      type: 'SYSTEM_MESSAGE',
+      created_at: ts1,
+      content:
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-10-20T10:00:00Z sender=3e306fa1 priority=MESSAGE_PRIORITY_HIGH content=You have just started. Own the parser.\n</SYSTEM_MESSAGE>',
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: ts1,
+      model: 'gemini-4-neon',
+      content: 'Parser ready.',
+      tool_calls: [],
+      input_tokens: 100,
+      cache_read_tokens: 0,
+      output_tokens: 20,
+    },
+    // Internal harness noise must be filtered out completely.
+    {
+      step_index: 2,
+      type: 'SYSTEM_MESSAGE',
+      created_at: ts2,
+      content:
+        '<SYSTEM_MESSAGE>\n[board] the latest message is #12\n</SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>\n[quota] model gemini-4-neon-high is low on quota\n</SYSTEM_MESSAGE>',
+    },
+    // Real mid-session wakeup after Turn 1 replied must close Turn 1 and open Turn 2 wakeup notice.
+    {
+      step_index: 3,
+      type: 'SYSTEM_MESSAGE',
+      created_at: ts3,
+      content:
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-10-20T10:02:00Z sender=sys priority=HIGH content=Peer finished build\n</SYSTEM_MESSAGE>',
+    },
+    {
+      step_index: 4,
+      type: 'PLANNER_RESPONSE',
+      created_at: ts3,
+      model: 'gemini-4-neon',
+      content: 'Running verification.',
+      tool_calls: [],
+      input_tokens: 80,
+      cache_read_tokens: 0,
+      output_tokens: 15,
+    },
+  ])
+
+  // Corrupt Codex .jsonl.zst should increment filesSkipped without flooding snapshot.warnings with per-file English text.
+  const badZst = path.join(codexRoot, 'sessions', '2026', '10', '20', 'corrupt.jsonl.zst')
+  fs.mkdirSync(path.dirname(badZst), { recursive: true })
+  fs.writeFileSync(badZst, Buffer.from([0xff, 0xfe, 0xfd, 0xfc]))
+
+  const roots = { agy: [{ dir: agyRoot }], codex: [{ dir: codexRoot }] }
+  const snapshot = scanLocalLogs({ roots, catalogPath })
+  assert.equal(snapshot.coverage.codex?.filesSkipped, 1)
+  assert.equal(
+    (snapshot.warnings ?? []).some((w) => /Skipped unreadable/i.test(w)),
+    false,
+  )
+
+  const worker = snapshot.sessions.find((s) => s.selfKey === expectedOwnerKey(workerUuid))
+  assert.ok(worker)
+  const turns = buildTurns(readNativeTranscript(worker.id, { roots, catalogPath }).events)
+  assert.equal(turns.length, 2)
+  assert.equal(turns[0].brief, 'You have just started. Own the parser.')
+  assert.equal(turns[0].brief.includes('<SYSTEM_MESSAGE>'), false)
+  assert.equal(turns[0].brief.includes('[Message]'), false)
+  assert.equal(turns[0].reply, 'Parser ready.')
+
+  assert.equal(turns[1].brief, '')
+  assert.equal(turns[1].reply, 'Running verification.')
+  const wakeups = turns[1].steps.filter((step) => step.kind === 'notice' && step.label === 'wakeup')
+  assert.equal(wakeups.length, 1)
+  assert.equal(wakeups[0].kind === 'notice' ? wakeups[0].text : '', 'Peer finished build')
+})

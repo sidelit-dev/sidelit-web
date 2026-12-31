@@ -278,6 +278,10 @@ export function Sidebar(props: AppStore['sidebar']) {
   const compact = !narrow && collapsed
   const selectedKey = props.tab === 'sessions' ? props.selectedSessionKey : ''
 
+  useEffect(() => {
+    if (!narrow && drawer.current?.open) drawer.current.close()
+  }, [narrow])
+
   const revealSelection = useCallback(() => {
     list.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'nearest' })
   }, [])

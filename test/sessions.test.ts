@@ -521,3 +521,23 @@ test('untrusted sources cannot infinite-loop event pages or inject invalid sessi
   )
   assert.ok(pageReads <= 100, `expected bounded event page reads <= 100, got ${pageReads}`)
 })
+
+test('truncated TurnSummary.brief never leaks an unmatched opening backtick', async () => {
+  const prefix = 'a'.repeat(230)
+  const promptWithTrailingCode = `${prefix} \`src/ui/LedgerRound.tsx\` and more text`
+  const { runner } = fakeRunner(
+    [session('bt-1', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } })],
+    {
+      'bt-1': [
+        { type: 'input', text: promptWithTrailingCode },
+        { type: 'turn_end', outcome: 'done' },
+      ],
+    },
+  )
+
+  const [item] = await createSessionService(() => [runner]).list()
+  const brief = item.turns[0].brief ?? ''
+  assert.equal(brief.endsWith('…'), true)
+  const backticks = (brief.match(/`/g) ?? []).length
+  assert.equal(backticks % 2, 0, `expected balanced backticks in truncated brief, got: ${brief}`)
+})

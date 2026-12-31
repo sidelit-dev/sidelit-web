@@ -867,7 +867,9 @@ export function UsageView({
           : t('usage.partialNote')
       : null
 
-  const warningNotes = [...(skippedFiles > 0 ? [t('usage.skippedFiles', { n: skippedFiles })] : []), ...warnings]
+  const warningNotes = [
+    ...new Set([...(skippedFiles > 0 ? [t('usage.skippedFiles', { n: skippedFiles })] : []), ...warnings]),
+  ]
   const missingTokensFootnote =
     rowsWithoutTokens > 0 ? t('usage.rowsWithoutTokens', { n: rowsWithoutTokens }) : undefined
 
