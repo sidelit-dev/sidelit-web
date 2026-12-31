@@ -541,3 +541,197 @@ test('truncated TurnSummary.brief never leaks an unmatched opening backtick', as
   const backticks = (brief.match(/`/g) ?? []).length
   assert.equal(backticks % 2, 0, `expected balanced backticks in truncated brief, got: ${brief}`)
 })
+
+test('headlessRoot native sessions merge into matching sidelit sessions with children visible, while unattached headless roots and their children are hidden', async () => {
+  const attachedKey = '1111222233334444'
+  const attachedChildKey = '1111222233335555'
+  const orphanHeadlessKey = '9999888877776666'
+  const orphanChildKey = '9999888877775555'
+
+  const { runner } = fakeRunner(
+    [
+      session('agy-11112222', {
+        agent: 'agy',
+        selfKey: attachedKey,
+        lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
+      }),
+    ],
+    { 'agy-11112222': turn('Run check', 'Done.') },
+  )
+
+  const list = await createSessionService(() => [runner], {
+    getNativeSessions: () => [
+      {
+        id: `nat-${attachedKey}`,
+        selfKey: attachedKey,
+        agent: 'agy',
+        cwd: '/repo',
+        branch: 'feat/cli',
+        title: 'Attached Headless Title',
+        status: 'idle',
+        createdAt: at(0),
+        updatedAt: at(10),
+        turnsCount: 1,
+        headlessRoot: true,
+        nativeEnded: true,
+      },
+      {
+        id: `nat-${attachedChildKey}`,
+        selfKey: attachedChildKey,
+        agent: 'agy',
+        cwd: '/repo',
+        title: 'Visible Attached Child',
+        parent: { selfKey: attachedKey, via: 'subagent' },
+        status: 'idle',
+        createdAt: at(1),
+        updatedAt: at(11),
+        turnsCount: 1,
+        nativeEnded: true,
+      },
+      {
+        id: `nat-${orphanHeadlessKey}`,
+        selfKey: orphanHeadlessKey,
+        agent: 'agy',
+        cwd: '/repo',
+        title: 'Hidden Unattached Headless',
+        status: 'idle',
+        createdAt: at(2),
+        updatedAt: at(12),
+        turnsCount: 1,
+        headlessRoot: true,
+        nativeEnded: true,
+      },
+      {
+        id: `nat-${orphanChildKey}`,
+        selfKey: orphanChildKey,
+        agent: 'agy',
+        cwd: '/repo',
+        title: 'Hidden Child Of Unattached Headless',
+        parent: { selfKey: orphanHeadlessKey, via: 'subagent' },
+        status: 'idle',
+        createdAt: at(3),
+        updatedAt: at(13),
+        turnsCount: 1,
+        nativeEnded: true,
+      },
+    ],
+  }).list()
+
+  const ids = list.map((s) => s.id).sort()
+  assert.deepEqual(ids, ['agy-11112222', `nat-${attachedChildKey}`])
+  const merged = list.find((s) => s.id === 'agy-11112222')
+  assert.equal(merged?.branch, 'feat/cli')
+  assert.equal(merged?.title, 'Attached Headless Title')
+})
+
+test('unowned sidelit sessions attribute via in-window shellLinks and transitively hide archivedSelfKeys descendants without leaking native duplicates', async () => {
+  const activeParentKey = 'aaaa1111bbbb2222'
+  const archivedParentKey = 'dddd3333eeee4444'
+  const archivedChildSelfKey = 'cccc5555dddd6666'
+  const archivedGrandchildKey = 'cccc5555dddd7777'
+
+  const baseMs = Date.parse(at(0))
+  const { runner } = fakeRunner(
+    [
+      // Unowned sidelit session overlapping shell link -> gets parent via 'shell'.
+      session('agy-a1b2c3d4', {
+        agent: 'agy',
+        createdAt: at(0),
+        updatedAt: at(10),
+        lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
+      }),
+      // Unowned sidelit session with shell link outside [createdAt - 15s, updatedAt + 60s] -> stays unparented.
+      session('codex-b2c3d4e5', {
+        agent: 'codex',
+        createdAt: at(0),
+        updatedAt: at(10),
+        lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
+      }),
+      // Owned by an archived parent -> must be hidden along with its native duplicate and native child.
+      session('claude-c3d4e5f6', {
+        agent: 'claude',
+        ownerKey: archivedParentKey,
+        selfKey: archivedChildSelfKey,
+        createdAt: at(0),
+        updatedAt: at(10),
+        lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
+      }),
+      // Unowned but attributed via shell link to archivedParentKey -> must also be hidden!
+      session('agy-d4e5f607', {
+        agent: 'agy',
+        createdAt: at(0),
+        updatedAt: at(10),
+        lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
+      }),
+    ],
+    {
+      'agy-a1b2c3d4': turn('In window', 'Done.'),
+      'codex-b2c3d4e5': turn('Out of window', 'Done.'),
+      'claude-c3d4e5f6': turn('Archived owned', 'Done.'),
+      'agy-d4e5f607': turn('Archived shell', 'Done.'),
+    },
+  )
+
+  const list = await createSessionService(() => [runner], {
+    getArchivedSelfKeys: () => [archivedParentKey],
+    getShellLinks: () => [
+      {
+        parentSelfKey: activeParentKey,
+        targetAgent: 'agy',
+        targetSelfKey: ownerDigest('agy-a1b2c3d4'),
+        toolStartMs: baseMs - 5_000,
+        toolEndMs: baseMs + 5_000,
+      },
+      // Too early (< createdAt - 15s) -> must NOT match codex-b2c3d4e5.
+      {
+        parentSelfKey: activeParentKey,
+        targetAgent: 'codex',
+        targetSelfKey: ownerDigest('codex-b2c3d4e5'),
+        toolStartMs: baseMs - 60_000,
+        toolEndMs: baseMs - 30_000,
+      },
+      // Points to archived parent -> agy-d4e5f607 must be transitively hidden.
+      {
+        parentSelfKey: archivedParentKey,
+        targetAgent: 'agy',
+        targetSelfKey: ownerDigest('agy-d4e5f607'),
+        toolStartMs: baseMs - 2_000,
+        toolEndMs: baseMs + 2_000,
+      },
+    ],
+    getNativeSessions: () => [
+      // Underlying native duplicate of claude-c3d4e5f6 must NOT leak when claude-c3d4e5f6 is archived-filtered!
+      {
+        id: `nat-${archivedChildSelfKey}`,
+        selfKey: archivedChildSelfKey,
+        agent: 'claude',
+        cwd: '/repo',
+        title: 'Duplicate Of Archived Sidelit',
+        status: 'idle',
+        createdAt: at(0),
+        updatedAt: at(10),
+        turnsCount: 1,
+        nativeEnded: true,
+      },
+      // Native child of archived claude-c3d4e5f6 must also be transitively hidden!
+      {
+        id: `nat-${archivedGrandchildKey}`,
+        selfKey: archivedGrandchildKey,
+        agent: 'claude',
+        cwd: '/repo',
+        title: 'Child Of Archived Sidelit',
+        parent: { selfKey: archivedChildSelfKey, via: 'subagent' },
+        status: 'idle',
+        createdAt: at(1),
+        updatedAt: at(11),
+        turnsCount: 1,
+        nativeEnded: true,
+      },
+    ],
+  }).list()
+
+  const byId = new Map(list.map((s) => [s.id, s]))
+  assert.deepEqual([...byId.keys()].sort(), ['agy-a1b2c3d4', 'codex-b2c3d4e5'])
+  assert.deepEqual(byId.get('agy-a1b2c3d4')?.parent, { selfKey: activeParentKey, via: 'shell' })
+  assert.equal(byId.get('codex-b2c3d4e5')?.parent, undefined)
+})

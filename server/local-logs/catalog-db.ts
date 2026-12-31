@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import type { Agent, Usage } from '../../shared/contract.ts'
 import type { PriceTier, UsageBucket } from '../../shared/local-logs.ts'
 
-export const CATALOG_PARSER_VERSION = 2
+export const CATALOG_PARSER_VERSION = 3
 const SCHEMA_VERSION = 2
 
 export interface FileRow {

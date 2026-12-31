@@ -159,7 +159,9 @@ export function useAppStore() {
     () =>
       agentFilter === 'all'
         ? mainSessions
-        : mainSessions.filter((main) => main.agents.includes(agentFilter) || main.root?.agent === agentFilter),
+        : mainSessions.filter((main) =>
+            main.root ? main.root.agent === agentFilter : main.agents.includes(agentFilter),
+          ),
     [mainSessions, agentFilter],
   )
   const projects = useMemo(() => buildProjects(filteredMainSessions), [filteredMainSessions])

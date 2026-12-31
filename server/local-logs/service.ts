@@ -1,6 +1,11 @@
 // Single-toggle server coordinator for local-log usage snapshots, native sessions, and lazy transcript reads.
 import type { SwarmSnapshot, UsageApiPayload, WebSettings, WslTarget } from '../../shared/contract.ts'
-import type { ListedNativeSession, LocalLogsSnapshot, NativeTranscript } from '../../shared/local-logs.ts'
+import type {
+  ListedNativeSession,
+  LocalLogsSnapshot,
+  NativeTranscript,
+  ShellLinkHint,
+} from '../../shared/local-logs.ts'
 import { createLocalLogsClient, type LocalLogsClient } from './client.ts'
 
 const DEFAULT_REFRESH_WAIT_MS = 800
@@ -11,6 +16,8 @@ const DEFAULT_SESSION_STALE_MS = 15_000
 export interface LocalLogsService {
   getUsage(refresh: boolean, wslTargets: WslTarget[]): Promise<UsageApiPayload>
   getNativeSessions(wslTargets: WslTarget[]): ListedNativeSession[]
+  getArchivedSelfKeys?(wslTargets: WslTarget[]): string[]
+  getShellLinks?(wslTargets: WslTarget[]): ShellLinkHint[]
   readTranscript(publicId: string, wslTargets: WslTarget[]): Promise<NativeTranscript>
   readSwarm(publicId: string, wslTargets: WslTarget[]): Promise<SwarmSnapshot | null>
   onSettingsChanged(settings: Pick<WebSettings, 'localLogs'> & { wslDistros?: WslTarget[] }): Promise<void>
@@ -146,6 +153,16 @@ export function createLocalLogsService(
         void startScan(wslTargets, maxAutoPasses)
       }
       return snapshot?.sessions ?? []
+    },
+
+    getArchivedSelfKeys(wslTargets: WslTarget[]): string[] {
+      syncWsl(wslTargets)
+      return snapshot?.archivedSelfKeys ?? []
+    },
+
+    getShellLinks(wslTargets: WslTarget[]): ShellLinkHint[] {
+      syncWsl(wslTargets)
+      return snapshot?.shellLinks ?? []
     },
 
     readTranscript(publicId: string, wslTargets: WslTarget[]): Promise<NativeTranscript> {

@@ -1605,3 +1605,272 @@ test('Antigravity SYSTEM_MESSAGE cleans Turn 1 assignment, filters harness noise
   assert.equal(wakeups.length, 1)
   assert.equal(wakeups[0].kind === 'notice' ? wakeups[0].text : '', 'Peer finished build')
 })
+
+test('transitive archive exclusion hides parent, child, and grandchild from sessions while preserving all usage buckets', (t) => {
+  const tmp = makeTempDir(t)
+  const agyRoot = path.join(tmp, 'agy')
+  const catalogPath = path.join(tmp, 'cache', 'transitive-archive.sqlite')
+  const ts = '2026-10-21T10:00:00.000Z'
+
+  const parentUuid = '40404040-1111-4000-8000-000000000001'
+  const childUuid = '40404040-1111-4000-8000-000000000002'
+  const grandchildUuid = '40404040-1111-4000-8000-000000000003'
+
+  fs.mkdirSync(path.join(agyRoot, 'annotations'), { recursive: true })
+  fs.writeFileSync(
+    path.join(agyRoot, 'annotations', `${parentUuid}.pbtxt`),
+    'archived: true\ntitle: "Old Parent"\n',
+    'utf8',
+  )
+
+  const parentSubDir = path.join(agyRoot, 'brain', parentUuid, '.system_generated', 'subagents')
+  fs.mkdirSync(parentSubDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(parentSubDir, 'child.json'),
+    JSON.stringify({ conversationId: childUuid, subagentDescriptor: { role: 'Child Worker' } }),
+    'utf8',
+  )
+
+  const childSubDir = path.join(agyRoot, 'brain', childUuid, '.system_generated', 'subagents')
+  fs.mkdirSync(childSubDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(childSubDir, 'grandchild.json'),
+    JSON.stringify({ conversationId: grandchildUuid, subagentDescriptor: { role: 'Grandchild Helper' } }),
+    'utf8',
+  )
+
+  for (const [id, tokens] of [
+    [parentUuid, 100],
+    [childUuid, 200],
+    [grandchildUuid, 300],
+  ] as const) {
+    writeJsonl(path.join(agyRoot, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), [
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: ts,
+        model: 'gemini-4-neon',
+        content: 'Done.',
+        tool_calls: [],
+        input_tokens: tokens,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+      },
+    ])
+  }
+
+  const snapshot = scanLocalLogs({ roots: { agy: [{ dir: agyRoot }] }, catalogPath })
+  assert.deepEqual(snapshot.sessions, [])
+  const archived = new Set(snapshot.archivedSelfKeys ?? [])
+  assert.equal(archived.has(expectedOwnerKey(parentUuid)), true)
+  assert.equal(archived.has(expectedOwnerKey(childUuid)), true)
+  assert.equal(archived.has(expectedOwnerKey(grandchildUuid)), true)
+  assert.equal(
+    snapshot.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
+    600,
+  )
+})
+
+test('orphan native subagents whose parent root is missing on disk are dropped from sessions while keeping usage buckets', (t) => {
+  const tmp = makeTempDir(t)
+  const codexRoot = path.join(tmp, 'codex')
+  const claudeRoot = path.join(tmp, 'claude')
+  const catalogPath = path.join(tmp, 'cache', 'orphan-drop.sqlite')
+  const ts = '2026-10-21T11:00:00.000Z'
+
+  const missingCodexParent = '50505050-1111-4000-8000-000000000001'
+  const orphanCodexChild = '50505050-1111-4000-8000-000000000002'
+  const missingClaudeParent = '50505050-1111-4000-8000-000000000003'
+  const normalClaudeRoot = '50505050-1111-4000-8000-000000000004'
+
+  writeJsonl(path.join(codexRoot, 'sessions', '2026', '10', '21', 'orphan-codex.jsonl'), [
+    {
+      timestamp: ts,
+      type: 'session_meta',
+      payload: {
+        id: orphanCodexChild,
+        cwd: '/repo',
+        source: { subagent: { thread_spawn: { parent_thread_id: missingCodexParent } } },
+      },
+    },
+    { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    {
+      timestamp: ts,
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_usage_includes_reasoning: true,
+          last_token_usage: { input_tokens: 150, output_tokens: 15 },
+          total_token_usage: { input_tokens: 150, output_tokens: 15 },
+        },
+      },
+    },
+  ])
+
+  writeJsonl(path.join(claudeRoot, 'projects', 'proj-o', missingClaudeParent, 'subagents', 'agent-orphan.jsonl'), [
+    {
+      type: 'assistant',
+      timestamp: ts,
+      sessionId: 'agent-orphan',
+      cwd: '/repo',
+      requestId: 'req-o1',
+      message: { id: 'msg-o1', model: 'claude-sonnet-5-6', usage: { input_tokens: 250, output_tokens: 25 } },
+    },
+  ])
+  writeJsonl(path.join(claudeRoot, 'projects', 'proj-o', `${normalClaudeRoot}.jsonl`), [
+    {
+      type: 'assistant',
+      timestamp: ts,
+      sessionId: normalClaudeRoot,
+      cwd: '/repo',
+      requestId: 'req-n1',
+      message: { id: 'msg-n1', model: 'claude-opus-5-6', usage: { input_tokens: 100, output_tokens: 10 } },
+    },
+  ])
+
+  const snapshot = scanLocalLogs({
+    roots: { codex: [{ dir: codexRoot }], claude: [{ dir: claudeRoot }] },
+    catalogPath,
+  })
+  assert.deepEqual(
+    snapshot.sessions.map((s) => s.selfKey),
+    [expectedOwnerKey(normalClaudeRoot)],
+  )
+  assert.equal(
+    snapshot.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
+    500,
+  )
+})
+
+test('shell link extraction captures <agent>-<8hex> sidelit IDs from SYSTEM_MESSAGE/GENERIC while ignoring list outputs and >4 ID dumps', (t) => {
+  const tmp = makeTempDir(t)
+  const agyRoot = path.join(tmp, 'agy')
+  const catalogPath = path.join(tmp, 'cache', 'shell-links.sqlite')
+  const parentUuid = '60606060-1111-4000-8000-000000000001'
+  const ts1 = '2026-10-21T12:00:00.000Z'
+  const ts2 = '2026-10-21T12:02:00.000Z'
+  const ts3 = '2026-10-21T12:04:00.000Z'
+  const ts4 = '2026-10-21T12:06:00.000Z'
+
+  writeJsonl(path.join(agyRoot, 'brain', parentUuid, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      step_index: 0,
+      type: 'SYSTEM_MESSAGE',
+      created_at: ts1,
+      content: 'Track child agy-a1b2c3d4 closely.',
+    },
+    {
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: ts2,
+      model: 'gemini-4-neon',
+      content: 'Checking',
+      tool_calls: [{ id: 'tc-1', name: 'run_command', args: { CommandLine: 'node sidelit.mjs start codex' } }],
+      input_tokens: 100,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+    },
+    {
+      step_index: 2,
+      type: 'GENERIC',
+      created_at: ts2,
+      content: 'Started session codex-deadbeef',
+    },
+    // List output must NOT emit shell links.
+    {
+      step_index: 3,
+      type: 'GENERIC',
+      created_at: ts3,
+      content: 'node sidelit.mjs list --json -> {"sessions":[{"id":"claude-11112222"}]}',
+    },
+    // Dump with > 4 distinct <agent>-<8hex> IDs must NOT emit shell links.
+    {
+      step_index: 4,
+      type: 'GENERIC',
+      created_at: ts4,
+      content: 'codex-00000001 codex-00000002 codex-00000003 codex-00000004 codex-00000005',
+    },
+  ])
+
+  const snapshot = scanLocalLogs({ roots: { agy: [{ dir: agyRoot }] }, catalogPath })
+  const links = snapshot.shellLinks ?? []
+  const parentKey = expectedOwnerKey(parentUuid)
+
+  assert.equal(
+    links.some(
+      (l) =>
+        l.parentSelfKey === parentKey &&
+        l.targetAgent === 'agy' &&
+        l.targetSelfKey === expectedOwnerKey('agy-a1b2c3d4'),
+    ),
+    true,
+  )
+  assert.equal(
+    links.some(
+      (l) =>
+        l.parentSelfKey === parentKey &&
+        l.targetAgent === 'codex' &&
+        l.targetSelfKey === expectedOwnerKey('codex-deadbeef'),
+    ),
+    true,
+  )
+  assert.equal(
+    links.some((l) => l.targetSelfKey === expectedOwnerKey('claude-11112222')),
+    false,
+  )
+  for (const dumped of ['codex-00000001', 'codex-00000002', 'codex-00000003', 'codex-00000004', 'codex-00000005']) {
+    assert.equal(
+      links.some((l) => l.targetSelfKey === expectedOwnerKey(dumped)),
+      false,
+      `dumped ID should be ignored: ${dumped}`,
+    )
+  }
+})
+
+test('unparented Antigravity transcripts under antigravity-cli are flagged headlessRoot: true while still counting usage buckets', (t) => {
+  const tmp = makeTempDir(t)
+  const cliRoot = path.join(tmp, 'antigravity-cli')
+  const appRoot = path.join(tmp, 'antigravity')
+  const catalogPath = path.join(tmp, 'cache', 'headless-root.sqlite')
+  const ts = '2026-10-21T13:00:00.000Z'
+
+  const cliUuid = '70707070-1111-4000-8000-000000000001'
+  const appUuid = '70707070-1111-4000-8000-000000000002'
+
+  writeJsonl(path.join(cliRoot, 'brain', cliUuid, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: ts,
+      model: 'gemini-4-neon',
+      content: 'Headless output',
+      tool_calls: [],
+      input_tokens: 250,
+      cache_read_tokens: 0,
+      output_tokens: 25,
+    },
+  ])
+  writeJsonl(path.join(appRoot, 'brain', appUuid, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: ts,
+      model: 'gemini-4-neon',
+      content: 'Desktop output',
+      tool_calls: [],
+      input_tokens: 150,
+      cache_read_tokens: 0,
+      output_tokens: 15,
+    },
+  ])
+
+  const snapshot = scanLocalLogs({
+    roots: { agy: [{ dir: cliRoot }, { dir: appRoot }] },
+    catalogPath,
+  })
+  const byKey = new Map(snapshot.sessions.map((s) => [s.selfKey, s]))
+  assert.equal(byKey.get(expectedOwnerKey(cliUuid))?.headlessRoot, true)
+  assert.equal(Boolean(byKey.get(expectedOwnerKey(appUuid))?.headlessRoot), false)
+  assert.equal(
+    snapshot.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
+    400,
+  )
+})

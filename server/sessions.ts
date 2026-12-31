@@ -15,7 +15,7 @@ import {
   type TurnSummary,
   type Usage,
 } from '../shared/contract.ts'
-import type { ListedNativeSession } from '../shared/local-logs.ts'
+import type { ListedNativeSession, ShellLinkHint } from '../shared/local-logs.ts'
 import { buildTurns, type Turn } from '../shared/turns.ts'
 
 /** One enabled read-only environment. Sources own their transport. */
@@ -29,6 +29,10 @@ export interface SessionSource {
 export interface SessionServiceOptions {
   /** Optional native sessions from the local-logs SQLite catalog (empty when localLogs is disabled). */
   getNativeSessions?: () => ListedNativeSession[]
+  /** Optional archived/internal native selfKeys used to transitively hide descendant sessions. */
+  getArchivedSelfKeys?: () => readonly string[]
+  /** Optional shell-link hints harvested from native logs for attributing sidelit sessions. */
+  getShellLinks?: () => readonly ShellLinkHint[]
 }
 
 const LIST_LIMIT = 500
@@ -530,11 +534,32 @@ export function createSessionService(getSources: () => SessionSource[], options:
         ),
       )
 
+      const shellLinksByTarget = new Map<string, ShellLinkHint[]>()
+      for (const link of options.getShellLinks?.() ?? []) {
+        const key = `${link.targetAgent}\0${link.targetSelfKey}`
+        const list = shellLinksByTarget.get(key)
+        if (list) list.push(link)
+        else shellLinksByTarget.set(key, [link])
+      }
+
       const projected: Session[] = []
       const sidelitByEnvSelfKey = new Map<string, Session>()
       for (const { session, env, logged } of batches.flat()) {
         const entry = projectSession(session, env, logged)
         if (!entry) continue
+        if (entry.origin === 'sidelit' && !entry.ownerKey && !entry.parent) {
+          const candidates = shellLinksByTarget.get(`${entry.agent}\0${ownerDigest(entry.id.toLowerCase())}`)
+          if (candidates) {
+            const createdMs = Date.parse(entry.createdAt)
+            const updatedMs = Date.parse(entry.updatedAt)
+            if (Number.isFinite(createdMs) && Number.isFinite(updatedMs)) {
+              const match = candidates.find(
+                (link) => link.toolEndMs >= createdMs - 15_000 && link.toolStartMs <= updatedMs + 60_000,
+              )
+              if (match) entry.parent = { selfKey: match.parentSelfKey, via: 'shell' }
+            }
+          }
+        }
         projected.push(entry)
         if (entry.origin === 'sidelit' && entry.selfKey) {
           const dedupKey = `${entry.env ?? ''}\0${entry.selfKey}`
@@ -542,6 +567,7 @@ export function createSessionService(getSources: () => SessionSource[], options:
         }
       }
 
+      const hiddenKeys = new Set<string>(options.getArchivedSelfKeys?.() ?? [])
       const nativeSessions = options.getNativeSessions?.() ?? []
       for (const native of nativeSessions) {
         const nativeEnv = native.env && native.env !== 'local' ? native.env : ''
@@ -555,8 +581,37 @@ export function createSessionService(getSources: () => SessionSource[], options:
           if (native.openTurn) existing.openTurn = true
           continue
         }
+        if (native.headlessRoot === true) {
+          hiddenKeys.add(native.selfKey)
+          continue
+        }
         const projectedNative = projectNativeSession(native)
         if (projectedNative) projected.push(projectedNative)
+      }
+
+      if (hiddenKeys.size > 0) {
+        let changed = true
+        while (changed) {
+          changed = false
+          for (const s of projected) {
+            if (!s.selfKey || hiddenKeys.has(s.selfKey)) continue
+            const hiddenByParent =
+              (s.ownerKey !== undefined && hiddenKeys.has(s.ownerKey)) ||
+              (s.parent?.selfKey !== undefined && hiddenKeys.has(s.parent.selfKey))
+            if (hiddenByParent) {
+              hiddenKeys.add(s.selfKey)
+              changed = true
+            }
+          }
+        }
+        return projected.filter(
+          (s) =>
+            !(
+              (s.selfKey !== undefined && hiddenKeys.has(s.selfKey)) ||
+              (s.ownerKey !== undefined && hiddenKeys.has(s.ownerKey)) ||
+              (s.parent?.selfKey !== undefined && hiddenKeys.has(s.parent.selfKey))
+            ),
+        )
       }
 
       return projected

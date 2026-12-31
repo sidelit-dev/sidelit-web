@@ -380,6 +380,8 @@ export function createAppServer({
   const localLogsEnabled = (): boolean => !disableLocalLogs && loadSettings(settingsHome).settings.localLogs === true
   const sessions = createSessionService(sources, {
     getNativeSessions: () => (localLogsEnabled() ? localLogs.getNativeSessions(enabledTargets()) : []),
+    getArchivedSelfKeys: () => (localLogsEnabled() ? (localLogs.getArchivedSelfKeys?.(enabledTargets()) ?? []) : []),
+    getShellLinks: () => (localLogsEnabled() ? (localLogs.getShellLinks?.(enabledTargets()) ?? []) : []),
   })
   const capabilities = (): Capabilities => {
     const { settings } = loadSettings(settingsHome)

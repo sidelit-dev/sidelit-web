@@ -34,6 +34,14 @@ export interface AgentCoverage {
   earliestTs?: string
 }
 
+export interface ShellLinkHint {
+  parentSelfKey: string
+  targetAgent: Agent
+  targetSelfKey: string
+  toolStartMs: number
+  toolEndMs: number
+}
+
 /** Lightweight native conversation metadata returned from SQLite catalog (zero raw vendor UUIDs or file paths). */
 export interface ListedNativeSession {
   /** Safe public ID (`nat-<16-hex>`), valid as a URL/SESSION_ID parameter and resolved inside the child worker. */
@@ -58,6 +66,7 @@ export interface ListedNativeSession {
   hint?: LaunchHint
   hasSwarm?: boolean
   openTurn?: boolean
+  headlessRoot?: boolean
   nativeEnded: boolean
 }
 
@@ -70,6 +79,8 @@ export interface LocalLogsSnapshot {
   /** Capped newest native conversations plus their parent/child closures. */
   sessions: ListedNativeSession[]
   coverage: Partial<Record<Agent, AgentCoverage>>
+  archivedSelfKeys?: string[]
+  shellLinks?: ShellLinkHint[]
   warnings?: string[]
 }
 

@@ -37,11 +37,13 @@ const MAX_TITLE_CHARS = 160
 const MAX_LOG_FILE_BYTES = 128 * 1024 * 1024
 const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024
 const MAX_SQLITE_COPY_BYTES = 256 * 1024 * 1024
-const MAX_RETURNED_SESSIONS = 500
+const MAX_TOP_SESSIONS_PER_AGENT = 300
 const LIVE_WINDOW_MS = 5 * 60_000
 const SHELL_LINK_WINDOW_MS = 5_000
 const CANONICAL_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const SHELL_CLI_PATTERN = /\b(codex|claude|agy)\b/i
+const SIDELIT_SESSION_ID = /\b(codex|claude|agy)-[0-9a-f]{8}\b/gi
+const SIDELIT_LIST_OUTPUT = /"sessions"\s*:\s*\[|\b(?:sidelit(?:\.mjs)?|wsl\.mjs)\b[^\n]*\blist\b/i
 const WIN_EXTENDED_PREFIX = /^\\\\\?\\/
 const PBTXT_ARCHIVED = /\barchived\s*:\s*true\b/i
 const PBTXT_TITLE = /\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/
@@ -230,17 +232,38 @@ function collectShellLinks(
   seen: Set<string>,
 ): void {
   const cliMatch = text.match(SHELL_CLI_PATTERN)
-  if (!cliMatch) return
-  const targetAgent = cliMatch[1].toLowerCase() as Agent
-  const uuids = text.match(CANONICAL_UUID)
-  if (!uuids) return
-  for (const uuid of uuids) {
-    const targetSelfKey = ownerKey(uuid.toLowerCase())
-    if (targetSelfKey === parentSelfKey) continue
-    const key = `${targetAgent}\0${targetSelfKey}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push({ parentSelfKey, targetAgent, targetSelfKey, toolStartMs, toolEndMs })
+  if (cliMatch) {
+    const targetAgent = cliMatch[1].toLowerCase() as Agent
+    const uuids = text.match(CANONICAL_UUID)
+    if (uuids) {
+      for (const uuid of uuids) {
+        const targetSelfKey = ownerKey(uuid.toLowerCase())
+        if (targetSelfKey === parentSelfKey) continue
+        const key = `uuid:${targetAgent}\0${targetSelfKey}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        out.push({ parentSelfKey, targetAgent, targetSelfKey, toolStartMs, toolEndMs })
+      }
+    }
+  }
+
+  if (!SIDELIT_LIST_OUTPUT.test(text)) {
+    const rawMatches = text.match(SIDELIT_SESSION_ID)
+    if (rawMatches) {
+      const uniqueIds = [...new Set(rawMatches.map((id) => id.toLowerCase()))]
+      if (uniqueIds.length <= 4) {
+        const bucketMin = Math.floor(toolStartMs / 60_000)
+        for (const rawId of uniqueIds) {
+          const targetAgent = rawId.split('-')[0] as Agent
+          const targetSelfKey = ownerKey(rawId)
+          if (targetSelfKey === parentSelfKey) continue
+          const key = `sid:${targetAgent}\0${targetSelfKey}\0${bucketMin}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          out.push({ parentSelfKey, targetAgent, targetSelfKey, toolStartMs, toolEndMs })
+        }
+      }
+    }
   }
 }
 
@@ -882,7 +905,7 @@ function parseAgyTranscriptFile(
       continue
     }
 
-    if (obj.type === 'GENERIC' && tsMs !== null && typeof obj.content === 'string') {
+    if ((obj.type === 'GENERIC' || obj.type === 'SYSTEM_MESSAGE') && tsMs !== null && typeof obj.content === 'string') {
       collectShellLinks(obj.content, selfKey, tsMs, tsMs, shellLinks, seenShell)
       continue
     }
@@ -1846,8 +1869,9 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       })
     }
 
+    const allShellLinks = db.readShellLinks(seenKeys)
     const shellLinksByTarget = new Map<string, StoredShellLink[]>()
-    for (const link of db.readShellLinks(seenKeys)) {
+    for (const link of allShellLinks) {
       const key = `${link.targetAgent}\0${link.targetSelfKey}`
       const list = shellLinksByTarget.get(key)
       if (list) list.push(link)
@@ -1855,14 +1879,44 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
     }
 
     const allConvs = db.readConversations(seenKeys)
+    const archivedSelfKeys = new Set<string>()
+    const parentBySelfKey = new Map<string, string>()
+
+    for (const meta of metaOverlay.values()) {
+      if (meta.archived || meta.isInternal) archivedSelfKeys.add(meta.selfKey)
+      if (meta.parentSelfKey && !parentBySelfKey.has(meta.selfKey)) {
+        parentBySelfKey.set(meta.selfKey, meta.parentSelfKey)
+      }
+    }
+    for (const conv of allConvs) {
+      if (conv.archived) archivedSelfKeys.add(conv.selfKey)
+      if (conv.parentSelfKey) {
+        parentBySelfKey.set(conv.selfKey, conv.parentSelfKey)
+      } else if (!parentBySelfKey.has(conv.selfKey)) {
+        const candidates = shellLinksByTarget.get(`${conv.agent}\0${conv.selfKey}`)
+        const match = candidates?.find(
+          (link) =>
+            conv.createdAtMs >= link.toolStartMs - SHELL_LINK_WINDOW_MS &&
+            conv.createdAtMs <= link.toolEndMs + SHELL_LINK_WINDOW_MS,
+        )
+        if (match) parentBySelfKey.set(conv.selfKey, match.parentSelfKey)
+      }
+    }
+
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const [childKey, parentKey] of parentBySelfKey) {
+        if (archivedSelfKeys.has(parentKey) && !archivedSelfKeys.has(childKey)) {
+          archivedSelfKeys.add(childKey)
+          changed = true
+        }
+      }
+    }
+
     const enriched: ListedNativeSession[] = []
     for (const conv of allConvs) {
       const meta = metaOverlay.get(`${conv.agent}\0${conv.env}\0${conv.selfKey}`)
-      // Exclude archived and internal guardian sessions from ListedNativeSession (Usage buckets remain untouched).
-      if (conv.archived || meta?.archived || meta?.isInternal) continue
-
-      const title = conv.vendorTitle || meta?.title || undefined
-      const cwd = stripWinPrefix(conv.cwd || meta?.cwd || '')
       let parentSelfKey = conv.parentSelfKey ?? meta?.parentSelfKey ?? null
       let parentVia: 'subagent' | 'shell' | null = parentSelfKey ? (conv.parentVia ?? 'subagent') : null
 
@@ -1881,6 +1935,24 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         }
       }
 
+      // Exclude archived/internal sessions and their descendants from ListedNativeSession (Usage buckets remain untouched).
+      if (
+        conv.archived ||
+        meta?.archived ||
+        meta?.isInternal ||
+        archivedSelfKeys.has(conv.selfKey) ||
+        (parentSelfKey !== null && archivedSelfKeys.has(parentSelfKey))
+      ) {
+        archivedSelfKeys.add(conv.selfKey)
+        continue
+      }
+
+      const title = conv.vendorTitle || meta?.title || undefined
+      const cwd = stripWinPrefix(conv.cwd || meta?.cwd || '')
+      const headlessRoot =
+        !parentSelfKey &&
+        conv.agent === 'agy' &&
+        conv.filePath.split(/[\\/]/).some((seg) => seg === 'antigravity-cli' || seg === 'antigravity-acp')
       const isLive = conv.lastTurnOpen && nowMs - conv.updatedAtMs < LIVE_WINDOW_MS
       const hasUsage = conv.usage.inputTokens > 0 || conv.usage.outputTokens > 0
       enriched.push({
@@ -1902,12 +1974,13 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         ...(conv.forkedFromSelfKey ? { forkedFrom: conv.forkedFromSelfKey } : {}),
         ...(conv.hasSwarm ? { hasSwarm: true } : {}),
         ...(conv.lastTurnOpen ? { openTurn: true } : {}),
+        ...(headlessRoot ? { headlessRoot: true } : {}),
         nativeEnded: !isLive,
       })
     }
 
-    // Cap to newest MAX_RETURNED_SESSIONS plus parent/child closure so IPC stays small and sub-100ms.
-    const selected = selectCappedWithClosure(enriched, MAX_RETURNED_SESSIONS)
+    // Cap newest top-level roots per agent and expand downward to their descendants (dropping orphan subagents).
+    const selected = selectCappedWithClosure(enriched, MAX_TOP_SESSIONS_PER_AGENT)
     const uniqueWarnings = [...new Set(warnings)]
 
     return {
@@ -1917,6 +1990,8 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       buckets: sortBuckets([...mergedBuckets.values()]),
       sessions: selected,
       coverage,
+      archivedSelfKeys: [...archivedSelfKeys].sort(),
+      shellLinks: allShellLinks,
       ...(uniqueWarnings.length > 0 ? { warnings: uniqueWarnings } : {}),
     }
   } finally {
@@ -1924,36 +1999,33 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
   }
 }
 
-function selectCappedWithClosure(sessions: ListedNativeSession[], limit: number): ListedNativeSession[] {
-  if (sessions.length <= limit) return sessions
-  const bySelfKey = new Map<string, ListedNativeSession[]>()
+function selectCappedWithClosure(sessions: ListedNativeSession[], limitPerAgent: number): ListedNativeSession[] {
   const childrenByParent = new Map<string, ListedNativeSession[]>()
+  const topLevel: ListedNativeSession[] = []
   for (const s of sessions) {
-    const sk = bySelfKey.get(s.selfKey)
-    if (sk) sk.push(s)
-    else bySelfKey.set(s.selfKey, [s])
     if (s.parent?.selfKey) {
       const ch = childrenByParent.get(s.parent.selfKey)
       if (ch) ch.push(s)
       else childrenByParent.set(s.parent.selfKey, [s])
+    } else {
+      topLevel.push(s)
     }
   }
 
+  topLevel.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   const kept = new Map<string, ListedNativeSession>()
-  const queue: ListedNativeSession[] = sessions.slice(0, limit)
-  for (const s of queue) kept.set(s.id, s)
+  const queue: ListedNativeSession[] = []
+  const countByAgent: Record<Agent, number> = { claude: 0, codex: 0, agy: 0 }
+  for (const s of topLevel) {
+    if (countByAgent[s.agent] >= limitPerAgent) continue
+    countByAgent[s.agent] += 1
+    kept.set(s.id, s)
+    queue.push(s)
+  }
 
   while (queue.length > 0) {
     const cur = queue.pop()
     if (!cur) break
-    if (cur.parent?.selfKey) {
-      for (const p of bySelfKey.get(cur.parent.selfKey) ?? []) {
-        if (!kept.has(p.id)) {
-          kept.set(p.id, p)
-          queue.push(p)
-        }
-      }
-    }
     for (const child of childrenByParent.get(cur.selfKey) ?? []) {
       if (!kept.has(child.id)) {
         kept.set(child.id, child)
