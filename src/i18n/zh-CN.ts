@@ -161,6 +161,7 @@ const zhCN: Record<MessageKey, Message> = {
   'quota.noWindows': '无用量窗口',
   'quota.fiveHours': '5 小时窗口',
   'quota.weekly': '每周',
+  'quota.scoped': '专属模型',
   'quota.geminiFiveHours': 'Gemini · 5 小时',
   'quota.geminiWeekly': 'Gemini · 每周',
   'quota.otherFiveHours': '其他 · 5 小时',

@@ -95,3 +95,48 @@ test('texts follow the chosen locale, and an unknown or automatic choice resolve
     assert.equal(currentLocale(), expected, languages.join())
   }
 })
+
+test('quota window titles localize scoped models cleanly and zero credit balances remain visible', async (t) => {
+  const { setLocale } = await load('i18n/index.ts')
+  const format = (await import(pathToFileURL(path.join(SRC, 'store/format.ts')).href)) as {
+    formatQuotaWindowTitle: (w: { label: string; scope?: string }) => { title: string; embeddedScope: boolean }
+    formatQuotaCredits: (c: {
+      balance?: number
+      unlimited?: boolean
+      unit?: string
+      used?: number
+      limit?: number
+    }) => string
+  }
+  t.after(async () => {
+    await setLocale('en')
+  })
+
+  await setLocale('en')
+  assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_fable', scope: 'Fable' }), {
+    title: 'Weekly · Fable',
+    embeddedScope: true,
+  })
+  assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_opus', scope: 'opus' }), {
+    title: 'Weekly · Opus',
+    embeddedScope: true,
+  })
+  assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_scoped' }), {
+    title: 'Weekly · Model-scoped',
+    embeddedScope: true,
+  })
+  assert.equal(format.formatQuotaCredits({ balance: 0, unit: 'credits' }), '0 credits')
+  assert.equal(format.formatQuotaCredits({ balance: 0 }), '0')
+  assert.equal(format.formatQuotaCredits({ balance: 250, unit: 'credits' }), '250 credits')
+  assert.equal(format.formatQuotaCredits({ unlimited: true, unit: 'credits' }), 'Unlimited')
+
+  await setLocale('zh-CN')
+  assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_fable', scope: 'Fable' }), {
+    title: '每周 · Fable',
+    embeddedScope: true,
+  })
+  assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_scoped' }), {
+    title: '每周 · 专属模型',
+    embeddedScope: true,
+  })
+})

@@ -165,6 +165,7 @@ const en = {
   'quota.noWindows': 'No usage windows',
   'quota.fiveHours': '5h window',
   'quota.weekly': 'Weekly',
+  'quota.scoped': 'Model-scoped',
   'quota.geminiFiveHours': 'Gemini · 5h',
   'quota.geminiWeekly': 'Gemini · weekly',
   'quota.otherFiveHours': 'Other · 5h',

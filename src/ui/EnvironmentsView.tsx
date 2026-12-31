@@ -7,9 +7,12 @@ import {
   agentDisplayName,
   formatClock,
   formatCountdown,
+  formatLimitPair,
   formatMoment,
+  formatQuotaCredits,
+  formatQuotaWindowTitle,
   formatRelativeTime,
-  formatUsd,
+  QUOTA_WINDOW_ORDER,
   quotaLevel,
   type Status,
 } from '../store/format'
@@ -20,17 +23,7 @@ import { Button, IconButton, Page, StatusMark } from './kit'
 
 type EnvironmentsViewProps = AppStore['environments']
 
-// Listed in display order.
-const WINDOW_NAMES: Record<string, MessageKey> = {
-  '5h': 'quota.fiveHours',
-  '7d': 'quota.weekly',
-  'gemini-5h': 'quota.geminiFiveHours',
-  'gemini-weekly': 'quota.geminiWeekly',
-  '3p-5h': 'quota.otherFiveHours',
-  '3p-weekly': 'quota.otherWeekly',
-}
-const WINDOW_ORDER = Object.keys(WINDOW_NAMES)
-const windowRank = ({ label }: QuotaWindow) => WINDOW_ORDER.indexOf(label) + 1 || Infinity
+const windowRank = ({ label }: QuotaWindow) => QUOTA_WINDOW_ORDER.indexOf(label) + 1 || Infinity
 
 const CHECK_NAMES: Record<string, MessageKey> = {
   config: 'doctor.config',
@@ -55,17 +48,6 @@ function windowTone(window: QuotaWindow, leftPercent: number | null): 'warn' | '
   if (window.severity === 'limit_reached' || window.remaining === 0) return 'bad'
   if (window.severity === 'warning') return 'warn'
   return leftPercent !== null ? quotaLevel(leftPercent) : undefined
-}
-
-function formatLimitPair(used: number | undefined, limit: number | undefined, unit: string): string {
-  const isUsd = unit.toUpperCase() === 'USD'
-  const fmt = (value: number) => (isUsd ? formatUsd(value) : `${value}`)
-  if (used !== undefined && limit !== undefined) {
-    return isUsd ? `${fmt(used)} / ${fmt(limit)}` : `${fmt(used)} / ${fmt(limit)} ${unit}`.trim()
-  }
-  if (limit !== undefined) return isUsd ? fmt(limit) : `${fmt(limit)} ${unit}`.trim()
-  if (used !== undefined) return isUsd ? fmt(used) : `${fmt(used)} ${unit}`.trim()
-  return '—'
 }
 
 function SpendLimitRow({ spendLimit }: { spendLimit: QuotaSpendLimit }) {
@@ -99,16 +81,17 @@ function SpendLimitRow({ spendLimit }: { spendLimit: QuotaSpendLimit }) {
 }
 
 function QuotaMeter({ window }: { window: QuotaWindow }) {
-  const name = WINDOW_NAMES[window.label]
+  const { title, embeddedScope } = formatQuotaWindowTitle(window)
   const leftPercent = leftPercentOf(window)
   const tone = windowTone(window, leftPercent)
-  const showScope = Boolean(window.scope && !window.label.toLowerCase().includes(window.scope.toLowerCase()))
+  const showScope =
+    !embeddedScope && Boolean(window.scope && !window.label.toLowerCase().includes(window.scope.toLowerCase()))
 
   return (
     <div data-tone={tone} className="grid gap-2">
       <div className="flex items-baseline justify-between gap-2">
         <span className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12px] text-[var(--ink-2)]">
-          <span className="truncate">{name ? t(name) : window.label}</span>
+          <span className="truncate">{title}</span>
           {showScope && <span className="tag tag-micro">{window.scope}</span>}
           {window.active && <span className="tag tag-micro">{t('quota.active')}</span>}
           {window.severity === 'limit_reached' && (
@@ -164,13 +147,7 @@ function QuotaBody({ quota, busy }: { quota?: QuotaReport; busy: boolean }) {
 
   const windows = [...(quota.windows ?? [])].sort((a, b) => windowRank(a) - windowRank(b))
   const { credits, spendLimit } = quota
-  const creditsValue = credits
-    ? credits.unlimited
-      ? t('quota.unlimited')
-      : credits.balance !== undefined
-        ? [credits.balance, credits.unit].filter(Boolean).join(' ')
-        : formatLimitPair(credits.used, credits.limit, credits.unit ?? '')
-    : ''
+  const creditsValue = credits ? formatQuotaCredits(credits) : ''
 
   return (
     <>

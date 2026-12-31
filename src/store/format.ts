@@ -1,7 +1,7 @@
 // Localized names, durations, ages, and amounts, and the words for how a run is doing.
-import type { Session, Usage } from '@shared/contract.ts'
+import type { QuotaReport, QuotaWindow, Session, Usage } from '@shared/contract.ts'
 import type { Run, Tone } from '@shared/main-sessions.ts'
-import { currentLocale, type MessageKey, t } from '../i18n'
+import { currentLocale, type MessageKey, t } from '../i18n/index.ts'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -128,6 +128,63 @@ export const compactModel = (model: string) => model.replace(/^.*\//, '').replac
 export function quotaLevel(leftPercent: number): 'warn' | 'bad' | undefined {
   if (leftPercent <= 15) return 'bad'
   return leftPercent <= 35 ? 'warn' : undefined
+}
+
+const QUOTA_WINDOW_NAMES: Record<string, MessageKey> = {
+  '5h': 'quota.fiveHours',
+  '7d': 'quota.weekly',
+  'gemini-5h': 'quota.geminiFiveHours',
+  'gemini-weekly': 'quota.geminiWeekly',
+  '3p-5h': 'quota.otherFiveHours',
+  '3p-weekly': 'quota.otherWeekly',
+}
+
+export const QUOTA_WINDOW_ORDER = Object.keys(QUOTA_WINDOW_NAMES)
+
+function humanizeScope(raw: string): string {
+  const cleaned = raw.trim()
+  if (!cleaned) return ''
+  if (/[A-Z\s]/.test(cleaned)) return cleaned
+  return cleaned
+    .split(/[_-]+/)
+    .filter(Boolean)
+    .map((part) => (part.toLowerCase() === 'oauth' ? 'OAuth' : part[0].toUpperCase() + part.slice(1)))
+    .join(' ')
+}
+
+/** Localizes known and scoped (`5h_*` / `7d_*`) quota window titles without leaking raw snake_case keys. */
+export function formatQuotaWindowTitle(window: Pick<QuotaWindow, 'label' | 'scope'>): {
+  title: string
+  embeddedScope: boolean
+} {
+  const known = QUOTA_WINDOW_NAMES[window.label]
+  if (known) return { title: t(known), embeddedScope: false }
+
+  const scoped = /^(5h|7d)_(.+)$/.exec(window.label)
+  if (scoped) {
+    const base = t(scoped[1] === '5h' ? 'quota.fiveHours' : 'quota.weekly')
+    const rawScope = window.scope?.trim() || scoped[2]
+    const suffix = rawScope.toLowerCase() === 'scoped' ? t('quota.scoped') : humanizeScope(rawScope)
+    return { title: `${base} · ${suffix}`, embeddedScope: true }
+  }
+  return { title: window.label, embeddedScope: false }
+}
+
+export function formatLimitPair(used: number | undefined, limit: number | undefined, unit: string): string {
+  const isUsd = unit.toUpperCase() === 'USD'
+  const fmt = (value: number) => (isUsd ? formatUsd(value) : `${value}`)
+  if (used !== undefined && limit !== undefined) {
+    return isUsd ? `${fmt(used)} / ${fmt(limit)}` : `${fmt(used)} / ${fmt(limit)} ${unit}`.trim()
+  }
+  if (limit !== undefined) return isUsd ? fmt(limit) : `${fmt(limit)} ${unit}`.trim()
+  if (used !== undefined) return isUsd ? fmt(used) : `${fmt(used)} ${unit}`.trim()
+  return '—'
+}
+
+export function formatQuotaCredits(credits: NonNullable<QuotaReport['credits']>): string {
+  if (credits.unlimited) return t('quota.unlimited')
+  if (credits.balance !== undefined) return credits.unit ? `${credits.balance} ${credits.unit}` : `${credits.balance}`
+  return formatLimitPair(credits.used, credits.limit, credits.unit ?? '')
 }
 
 export const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err))
