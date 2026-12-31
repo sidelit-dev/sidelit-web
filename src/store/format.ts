@@ -165,7 +165,7 @@ export function formatQuotaWindowTitle(window: Pick<QuotaWindow, 'label' | 'scop
     const base = t(scoped[1] === '5h' ? 'quota.fiveHours' : 'quota.weekly')
     const rawScope = window.scope?.trim() || scoped[2]
     const suffix = rawScope.toLowerCase() === 'scoped' ? t('quota.scoped') : humanizeScope(rawScope)
-    return { title: `${base} · ${suffix}`, embeddedScope: true }
+    return { title: `${base} (${suffix})`, embeddedScope: true }
   }
   return { title: window.label, embeddedScope: false }
 }

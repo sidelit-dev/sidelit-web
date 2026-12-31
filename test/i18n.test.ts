@@ -114,15 +114,15 @@ test('quota window titles localize scoped models cleanly and zero credit balance
 
   await setLocale('en')
   assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_fable', scope: 'Fable' }), {
-    title: 'Weekly · Fable',
+    title: 'Weekly (Fable)',
     embeddedScope: true,
   })
   assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_opus', scope: 'opus' }), {
-    title: 'Weekly · Opus',
+    title: 'Weekly (Opus)',
     embeddedScope: true,
   })
   assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_scoped' }), {
-    title: 'Weekly · Model-scoped',
+    title: 'Weekly (Scoped)',
     embeddedScope: true,
   })
   assert.equal(format.formatQuotaCredits({ balance: 0, unit: 'credits' }), '0 credits')
@@ -132,11 +132,11 @@ test('quota window titles localize scoped models cleanly and zero credit balance
 
   await setLocale('zh-CN')
   assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_fable', scope: 'Fable' }), {
-    title: '每周 · Fable',
+    title: '每周 (Fable)',
     embeddedScope: true,
   })
   assert.deepEqual(format.formatQuotaWindowTitle({ label: '7d_scoped' }), {
-    title: '每周 · 专属模型',
+    title: '每周 (模型)',
     embeddedScope: true,
   })
 })
