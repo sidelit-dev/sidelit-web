@@ -7,6 +7,7 @@ import type {
   ShellLinkHint,
 } from '../../shared/local-logs.ts'
 import { createLocalLogsClient, type LocalLogsClient } from './client.ts'
+import { wslTargetsKey } from './paths.ts'
 
 const DEFAULT_REFRESH_WAIT_MS = 800
 const DEFAULT_CONTINUE_DELAY_MS = 250
@@ -34,13 +35,6 @@ export interface LocalLogsServiceOptions {
 
 type LocalLogsClientLike = Pick<LocalLogsClient, 'scan' | 'readTranscript' | 'clearCache'> &
   Partial<Pick<LocalLogsClient, 'readSwarm' | 'abortAll'>>
-
-function wslSignature(targets: WslTarget[]): string {
-  return targets
-    .map((t) => `${t.distro.toLowerCase()}:${[...t.agents].sort().join(',')}`)
-    .sort()
-    .join('|')
-}
 
 function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -122,7 +116,7 @@ export function createLocalLogsService(
   }
 
   const syncWsl = (wslTargets: WslTarget[]): void => {
-    const sig = wslSignature(wslTargets)
+    const sig = wslTargetsKey(wslTargets)
     if (activeWslSig !== null && sig !== activeWslSig) resetState()
     activeWslSig = sig
   }
@@ -175,7 +169,7 @@ export function createLocalLogsService(
 
     async onSettingsChanged(settings: Pick<WebSettings, 'localLogs'> & { wslDistros?: WslTarget[] }): Promise<void> {
       const enabled = settings.localLogs === true
-      const nextWslSig = settings.wslDistros !== undefined ? wslSignature(settings.wslDistros) : null
+      const nextWslSig = settings.wslDistros !== undefined ? wslTargetsKey(settings.wslDistros) : null
       const wslChanged = nextWslSig !== null && activeWslSig !== null && nextWslSig !== activeWslSig
       const hadState = scanning || snapshot !== null
       const turnedOff = !enabled && (lastEnabled === true || hadState)

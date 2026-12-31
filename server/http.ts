@@ -1,5 +1,6 @@
 // Loopback-only HTTP server: serves the built UI, and a fixed set of API routes behind the security guards.
 import { AsyncLocalStorage } from 'node:async_hooks'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -171,11 +172,20 @@ export function createAppServer({
     }
   }
 
-  const readNativeSwarm = async (id: string) => {
+  const readNativeSwarm = async (id: string, envParam?: string) => {
     if (!localLogsEnabled()) throw new HttpError(403, 'Local log reading is disabled.')
-    if (!id.startsWith('nat-')) return null
+    let targetId = id
+    if (!targetId.startsWith('nat-')) {
+      if (!targetId.startsWith('agy-')) return null
+      const { sessions: listed } = await sourceOf(envParam).list(500)
+      const matched = Array.isArray(listed) ? listed.find((s) => s.id === id) : undefined
+      const selfKey = typeof matched?.selfKey === 'string' ? matched.selfKey : ''
+      if (!selfKey) return null
+      const nativeEnv = envParam && envParam !== 'local' ? envParam : ''
+      targetId = `nat-${crypto.hash('sha256', `agy\0${nativeEnv}\0${selfKey}`).slice(0, 16)}`
+    }
     try {
-      return projectSwarmSnapshot(await localLogs.readSwarm(id, enabledTargets()))
+      return projectSwarmSnapshot(await localLogs.readSwarm(targetId, enabledTargets()))
     } catch (err) {
       return mapTranscriptError(err)
     }
@@ -212,13 +222,19 @@ export function createAppServer({
       }
       return projectPage(await sourceOf(query.get('env') ?? undefined).readEvents(id, since))
     },
-    'GET /api/sessions/:id/swarm': ({ id }) => readNativeSwarm(id),
-    'GET /api/usage': ({ query }) => {
+    'GET /api/sessions/:id/swarm': ({ id, query }) => readNativeSwarm(id, query.get('env') ?? undefined),
+    'GET /api/usage': async ({ query }) => {
       if (!localLogsEnabled()) {
         return { enabled: false, scanning: false, snapshot: null }
       }
       const refresh = query.get('refresh') === '1' || query.get('refresh') === 'true'
-      return localLogs.getUsage(refresh, enabledTargets())
+      const usagePayload = await localLogs.getUsage(refresh, enabledTargets())
+      return {
+        ...usagePayload,
+        snapshot: usagePayload.snapshot
+          ? { ...usagePayload.snapshot, sessions: [], archivedSelfKeys: undefined, shellLinks: undefined }
+          : null,
+      }
     },
     'GET /api/skill': () => runner.getSkillStatus(),
     'POST /api/skill': ({ body }) => {

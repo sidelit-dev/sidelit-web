@@ -892,3 +892,132 @@ test('GET /api/sessions/:id maps structured local-logs error codes to 404 and 40
   const forbiddenRes = await fetch(`${origin}/api/sessions/${blockedId}`, { headers })
   assert.equal(forbiddenRes.status, 403)
 })
+
+test('GET /api/sessions/:id/swarm resolves a native Swarm board for a sidelit agy-* session matching by selfKey', async (t) => {
+  const selfKey = 'aabbccdd11223344'
+  const expectedNatId = `nat-${crypto.createHash('sha256').update(`agy\0\0${selfKey}`).digest('hex').slice(0, 16)}`
+  const ts = '2026-10-22T10:00:00.000Z'
+  const readSwarmCalls: string[] = []
+
+  const localLogs: LocalLogsService = {
+    getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
+    getNativeSessions: () => [
+      {
+        id: expectedNatId,
+        selfKey,
+        agent: 'agy',
+        cwd: '/repo',
+        title: 'Swarm Owner',
+        status: 'idle',
+        createdAt: ts,
+        updatedAt: ts,
+        hasSwarm: true,
+      },
+    ],
+    readTranscript: async () => ({ events: [], detail: {} }),
+    readSwarm: async (id) => {
+      readSwarmCalls.push(id)
+      if (id !== expectedNatId) return null
+      return {
+        title: 'Agy Sidelit Swarm',
+        members: [{ name: 'coordinator', role: 'coordinator', selfKey }],
+        posts: [{ seq: 1, agent: 'coordinator', text: 'Swarm board resolved', time: ts }],
+      }
+    },
+    onSettingsChanged: async () => {},
+    close: async () => {},
+  }
+
+  const { origin, token, runner } = await startTestServer(t, { localLogs })
+  const headers = { Authorization: `Bearer ${token}` }
+  runner.list = async () => ({
+    sessions: [
+      {
+        id: 'agy-1234abcd',
+        agent: 'agy',
+        cwd: '/repo',
+        selfKey,
+        status: 'idle',
+        createdAt: ts,
+        updatedAt: ts,
+        lastTurn: { n: 1, startedAt: ts, outcome: 'done', tools: 0 },
+      },
+    ],
+  })
+  runner.readEvents = async () => ({ events: [], nextSeq: 0 })
+
+  const listJson = (await (await fetch(`${origin}/api/sessions`, { headers })).json()) as {
+    ok: true
+    result: Session[]
+  }
+  const agySession = listJson.result.find((s) => s.id === 'agy-1234abcd')
+  assert.equal(agySession?.hasSwarm, true)
+
+  const swarmRes = await fetch(`${origin}/api/sessions/agy-1234abcd/swarm`, { headers })
+  assert.equal(swarmRes.status, 200)
+  const { result: swarm } = (await swarmRes.json()) as { ok: true; result: SwarmSnapshot | null }
+  assert.deepEqual(readSwarmCalls, [expectedNatId])
+  assert.equal(swarm?.title, 'Agy Sidelit Swarm')
+  assert.equal(swarm?.posts[0]?.text, 'Swarm board resolved')
+})
+
+test('GET /api/usage preserves snapshot.buckets while trimming snapshot.sessions to an empty array', async (t) => {
+  const ts = '2026-10-10T00:00:00.000Z'
+  const fakeClient: LocalLogsClient = {
+    request: async () => {
+      throw new Error('unused')
+    },
+    scan: async () => ({
+      version: LOCAL_LOGS_PROTOCOL_VERSION,
+      scannedAt: ts,
+      partial: false,
+      buckets: [
+        {
+          slot: Math.floor(Date.parse(ts) / 900_000),
+          agent: 'claude',
+          model: 'claude-opus-5-6',
+          usage: { inputTokens: 1000, outputTokens: 100 },
+          requests: 1,
+        },
+      ],
+      sessions: [
+        {
+          id: 'nat-0123456789abcdef',
+          selfKey: '0123456789abcdef',
+          agent: 'claude',
+          cwd: '/repo',
+          title: 'Native session excluded from /api/usage',
+          status: 'idle',
+          createdAt: ts,
+          updatedAt: ts,
+        },
+      ],
+      coverage: { claude: { filesSeen: 1, filesRead: 1, filesSkipped: 0 } },
+    }),
+    readTranscript: async () => ({ events: [], detail: {} }),
+    readSwarm: async () => null,
+    abortAll: async () => {},
+    clearCache: () => {},
+  }
+
+  const localLogs = createLocalLogsService(fakeClient, { refreshWaitMs: 200 })
+  const { origin, token, runner } = await startTestServer(t, { localLogs })
+  const headers = { Authorization: `Bearer ${token}` }
+  runner.list = async () => ({ sessions: [] })
+
+  const usageRes = await fetch(`${origin}/api/usage?refresh=1`, { headers })
+  assert.equal(usageRes.status, 200)
+  const { result: usage } = (await usageRes.json()) as { ok: true; result: UsageApiPayload }
+  assert.equal(usage.enabled, true)
+  assert.equal(usage.snapshot?.buckets.length, 1)
+  assert.equal(usage.snapshot?.buckets[0]?.usage.inputTokens, 1000)
+  assert.deepEqual(usage.snapshot?.sessions, [])
+
+  // Trimming /api/usage must not wipe the cached native sessions served by /api/sessions.
+  const sessionsRes = await fetch(`${origin}/api/sessions`, { headers })
+  const { result: listed } = (await sessionsRes.json()) as { ok: true; result: Session[] }
+  assert.equal(
+    listed.some((s) => s.id === 'nat-0123456789abcdef'),
+    true,
+  )
+})

@@ -1,5 +1,5 @@
 // What the session was worth and what caching saved, opening a statement of what each agent used.
-import { type MainSession, type Round, roundHeadline, sessionRuns } from '@shared/main-sessions.ts'
+import { type MainSession, type Round, roundHeadline } from '@shared/main-sessions.ts'
 import { cacheHitPercent, costStatement, type StatementLine } from '@shared/pricing.ts'
 import { ChevronDown } from 'lucide-react'
 import { type ReactNode, useId, useMemo, useRef } from 'react'
@@ -58,13 +58,8 @@ export function TelemetryPopover({
 }) {
   const id = useId()
   const popover = useRef<HTMLDivElement>(null)
-  const { rounds, root, usage, estimatedUsd } = session
-  const statementRuns = useMemo(() => {
-    const childRuns = rounds.flatMap((round) => round.runs)
-    if (childRuns.length > 0) return childRuns
-    return root ? sessionRuns(root) : []
-  }, [rounds, root])
-  const { agents, total } = useMemo(() => costStatement(statementRuns), [statementRuns])
+  const { rounds, billableRuns, usage, estimatedUsd } = session
+  const { agents, total } = useMemo(() => costStatement(billableRuns), [billableRuns])
   const cached = cacheHitPercent(usage)
   // Whole-tree CLI costs can include subagents outside the token counts.
   const saved = total.native || total.unpriced ? 0 : total.uncachedUsd - total.usd

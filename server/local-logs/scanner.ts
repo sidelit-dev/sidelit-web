@@ -50,7 +50,6 @@ import {
 } from './vendors/codex.ts'
 
 export { ownerKey } from './decode.ts'
-export { decodeWorkspaceUri } from './vendors/agy.ts'
 
 const DEFAULT_BUDGET_MS = 15_000
 const CHECKPOINT_EVERY = 40
@@ -86,6 +85,30 @@ function sameFile(cached: FileRow | undefined, fp: FileFingerprint): boolean {
   return Boolean(
     cached && cached.parserVer === CATALOG_PARSER_VERSION && cached.mtimeMs === fp.mtimeMs && cached.size === fp.size,
   )
+}
+
+function makeLogFileRow(
+  item: WorkItem,
+  extra: {
+    earliestMs: number | null
+    rowsWithoutTokens?: number
+    sessionHash?: string | null
+    forkedFromHash?: string | null
+  },
+): FileRow {
+  return {
+    fileKey: item.fileKey,
+    agent: item.agent,
+    env: item.env,
+    filePath: item.filePath,
+    mtimeMs: item.fp.mtimeMs,
+    size: item.fp.size,
+    parserVer: CATALOG_PARSER_VERSION,
+    rowsWithoutTokens: extra.rowsWithoutTokens ?? 0,
+    earliestMs: extra.earliestMs,
+    sessionHash: extra.sessionHash ?? null,
+    forkedFromHash: extra.forkedFromHash ?? null,
+  }
 }
 
 function makeMetaFileRow(desc: MetaImportDescriptor): FileRow {
@@ -298,19 +321,7 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
           continue
         }
         ensureTx()
-        const fileRow: FileRow = {
-          fileKey: item.fileKey,
-          agent: 'claude',
-          env: item.env,
-          filePath: item.filePath,
-          mtimeMs: item.fp.mtimeMs,
-          size: item.fp.size,
-          parserVer: CATALOG_PARSER_VERSION,
-          rowsWithoutTokens: 0,
-          earliestMs: parsed.earliestMs,
-          sessionHash: null,
-          forkedFromHash: null,
-        }
+        const fileRow = makeLogFileRow(item, { earliestMs: parsed.earliestMs })
         db.saveClaudeFile(fileRow, parsed.records, parsed.conversation, parsed.shellLinks)
         existingFiles.set(item.fileKey, fileRow)
       } else if (item.agent === 'codex') {
@@ -320,19 +331,11 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
           continue
         }
         ensureTx()
-        const fileRow: FileRow = {
-          fileKey: item.fileKey,
-          agent: 'codex',
-          env: item.env,
-          filePath: item.filePath,
-          mtimeMs: item.fp.mtimeMs,
-          size: item.fp.size,
-          parserVer: CATALOG_PARSER_VERSION,
-          rowsWithoutTokens: 0,
+        const fileRow = makeLogFileRow(item, {
           earliestMs: parsed.earliestMs,
           sessionHash: parsed.sessionHash,
           forkedFromHash: parsed.forkedFromHash,
-        }
+        })
         db.saveCodexFile(fileRow, parsed.events, parsed.conversation, parsed.shellLinks)
         existingFiles.set(item.fileKey, fileRow)
       } else {
@@ -342,19 +345,10 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
           continue
         }
         ensureTx()
-        const fileRow: FileRow = {
-          fileKey: item.fileKey,
-          agent: 'agy',
-          env: item.env,
-          filePath: item.filePath,
-          mtimeMs: item.fp.mtimeMs,
-          size: item.fp.size,
-          parserVer: CATALOG_PARSER_VERSION,
-          rowsWithoutTokens: parsed.rowsWithoutTokens,
+        const fileRow = makeLogFileRow(item, {
           earliestMs: parsed.earliestMs,
-          sessionHash: null,
-          forkedFromHash: null,
-        }
+          rowsWithoutTokens: parsed.rowsWithoutTokens,
+        })
         db.saveAgyFile(fileRow, parsed.buckets, parsed.conversation, parsed.shellLinks)
         existingFiles.set(item.fileKey, fileRow)
       }

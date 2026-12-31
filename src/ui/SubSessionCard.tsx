@@ -14,7 +14,7 @@ import { Button, CopyReply, Dot, EnvTag, IconButton, StatusMark, Usd } from './k
 import { Markdown, type OnCopy, type OnOpenLink } from './Markdown'
 import { StepList } from './StepList'
 
-const LIVE_POLL_MS = 2500
+const LIVE_POLL_MS = 3000
 
 export interface SubSessionCardProps {
   session: Session
@@ -50,15 +50,19 @@ export const SubSessionCard = memo(function SubSessionCard({
   const sessionRef = useRef(session)
   sessionRef.current = session
 
+  // Collapsed cards stay fed by the 3s session poll; only expanded cards fetch transcripts.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload only while expanded and when session identity or state updates
   useEffect(() => {
-    if (live || open) onLoad(session)
-  }, [live, open, session, onLoad])
+    if (open) onLoad(sessionRef.current)
+  }, [open, session.id, session.env, session.status, session.updatedAt, session.turns.length, onLoad])
 
   useEffect(() => {
-    if (!live) return
-    const timer = window.setInterval(() => onLoad(sessionRef.current, true), LIVE_POLL_MS)
+    if (!open || !live) return
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') onLoad(sessionRef.current, true)
+    }, LIVE_POLL_MS)
     return () => window.clearInterval(timer)
-  }, [live, onLoad])
+  }, [open, live, onLoad])
 
   const runs = useMemo(() => resolvedSessionRuns(session, log?.turns), [session, log?.turns])
   const latestRun = runs.at(-1)
@@ -107,7 +111,9 @@ export const SubSessionCard = memo(function SubSessionCard({
           <AgentMark agent={session.agent} size={15} />
           <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--ink)]">{title}</span>
           {!session.id.startsWith('nat-') && (
-            <span className="hidden shrink-0 font-mono text-[11px] text-[var(--ink-4)] sm:inline">{session.id}</span>
+            <span className="max-w-[112px] shrink-0 truncate font-mono text-[11px] text-[var(--ink-4)]">
+              {session.id}
+            </span>
           )}
           <EnvTag session={session} />
           <span className="ml-auto flex shrink-0 items-center gap-2 font-mono text-[11.5px] text-[var(--ink-3)] tabular-nums">
@@ -123,9 +129,11 @@ export const SubSessionCard = memo(function SubSessionCard({
                 )}
                 <span className="text-[var(--ink-2)]">{formatDuration(elapsedMs)}</span>
                 {stepCount > 0 && <span>{t('session.stepsCount', { n: stepCount })}</span>}
-                <span className="text-[var(--ink)]">
-                  <Usd value={usd} />
-                </span>
+                {(hasCost || usd > 0) && (
+                  <span className="text-[var(--ink)]">
+                    <Usd value={usd} />
+                  </span>
+                )}
               </>
             ) : (
               <>

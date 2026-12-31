@@ -5,41 +5,18 @@ import type { Agent, SwarmSnapshot, WslTarget } from '../../shared/contract.ts'
 import type { NativeTranscript } from '../../shared/local-logs.ts'
 import { openCatalogDb } from './catalog-db.ts'
 import { LIVE_WINDOW_MS, LocalLogsError, readLogText } from './decode.ts'
-import { type AgentRoots, type DiscoveredRoot, discoverRoots, isPathInsideRoots, resolveCatalogPath } from './paths.ts'
+import { type AgentRoots, discoverRoots, isDirInsideRoots, isPathInsideRoots, resolveCatalogPath } from './paths.ts'
 import { parseAgyTranscript, readAgySwarmDir } from './vendors/agy.ts'
 import { parseClaudeTranscript } from './vendors/claude.ts'
 import { parseCodexTranscript } from './vendors/codex.ts'
 
-export { cleanAgyUserInput, extractAgySystemBlocks } from './vendors/agy.ts'
+export { cleanAgyUserInput } from './vendors/agy.ts'
 
 export interface ReadTranscriptOptions {
   wslTargets?: WslTarget[]
   roots?: Partial<AgentRoots>
   catalogPath?: string
   nowMs?: number
-}
-
-function isDirInsideRoots(dirPath: string, roots: DiscoveredRoot[]): boolean {
-  let resolvedDir: string
-  try {
-    resolvedDir = fs.realpathSync(dirPath)
-    if (!fs.statSync(resolvedDir).isDirectory()) return false
-  } catch {
-    return false
-  }
-  const normDir = process.platform === 'win32' ? resolvedDir.toLowerCase() : resolvedDir
-  for (const root of roots) {
-    try {
-      const resolvedRoot = fs.realpathSync(root.dir)
-      if (!fs.statSync(resolvedRoot).isDirectory()) continue
-      const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
-      const normPrefix = process.platform === 'win32' ? prefix.toLowerCase() : prefix
-      if (normDir.startsWith(normPrefix)) return true
-    } catch {
-      // Ignore unreachable root.
-    }
-  }
-  return false
 }
 
 function resolveRoots(options: ReadTranscriptOptions): AgentRoots {

@@ -394,7 +394,10 @@ export function SwarmBoard({
     setFarFromBottom(false)
   }, [postCount, modal])
 
+  const hasSwarm = Boolean(swarm)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: attach observer once swarm mounts and across modal layout switches
   useEffect(() => {
+    if (!hasSwarm) return
     const content = contentRef.current
     if (!content || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(() => {
@@ -405,7 +408,7 @@ export function SwarmBoard({
     })
     observer.observe(content)
     return () => observer.disconnect()
-  }, [])
+  }, [hasSwarm, modal])
 
   useEffect(() => () => window.clearTimeout(focusTimerRef.current), [])
 
@@ -430,8 +433,8 @@ export function SwarmBoard({
     followingRef.current = true
     setFarFromBottom(false)
     if (!el) return
+    lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
     el.scrollTo({ top: el.scrollHeight, behavior: still ? 'instant' : 'smooth' })
-    lastScrollRef.current = { top: el.scrollHeight, height: el.scrollHeight }
   }, [still])
 
   const jumpToSeq = useCallback(

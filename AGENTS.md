@@ -49,7 +49,7 @@ src/i18n/               Locale registry and one lazily loaded dictionary per lan
 
 - Target `sidelit >= 0.6.4` (bundled as the sole runtime dependency). Prefer reported `usage.costUsd`. Otherwise price `turn.model ?? session.model` at known rates and count unpriced usage explicitly. Never infer rates from the agent.
 - Bind local and enabled WSL environments to `SessionSource` in the CLI adapter. Keep transport details out of session aggregation. Use bootstrap and saved-settings capabilities (`localLogs: 'on' | 'off' | 'locked'`, `externalSources`) to gate UI features.
-- Explicitly project the browser DTO for every listed session, turn, swarm snapshot, and nested usage object. Hash CLI `nativeId` into 16-char `selfKey` server-side for deduplication, rewrite `conversation://<uuid>` links to `conversation://<selfKey>` across prose/details/swarm posts, and never forward raw `nativeId`, vendor UUIDs, or filesystem log paths.
+- Explicitly project the browser DTO for every listed session, turn, swarm snapshot, and nested usage object. Hash CLI `nativeId`, catalog session IDs, Swarm member IDs, and `conversation://<uuid>` links into 16-char `selfKey` server-side; never add raw `nativeId` or filesystem log paths to DTOs (literal CLI text inside opened transcripts is shown as logged).
 - Resolve the core engine strictly in 2 steps (`--sidelit` / `SIDELIT_WEB_SIDELIT_PATH` verified via `version --json` with fail-fast startup error, else bundled `sidelit`). Skill management (`GET/POST /api/skill`) resolves fixed `'claude' | 'agents'` targets server-side and passes `--expect-stamp` to `tools/install.mjs` (`409` on drift); never accept arbitrary paths from the browser or mutate skill folders on startup. Keep quota probing lazy until the Environments tab opens or Refresh is clicked.
 
 ## Data model
@@ -58,7 +58,7 @@ One grouping pass in `shared/main-sessions.ts` turns the flat list from `GET /ap
 
 - A **session** is one `sidelit`, `ext:*`, or `native` conversation (`origin`). A **run** is one of its turns, so a reused session has several.
 - A **round** holds the depth-1 child runs launched together: sessions opened with the same prompt, or different agents launched within 10 minutes.
-- A **Main Session** walks multi-depth parent lineage (`<= 8` hops) to group every descendant under one top-level `owner:<topOwnerKey>` with an optional coordinator `root?: Session`, depth-1 `rounds`, and depth >= 2 `helpers: Record<string, Session[]>` (rolling up tokens, cost, agents, and live status across the whole tree); standalone native conversations render with `root` + `rounds: []`, and unowned `sidelit`/`ext:*` sessions stay separate (`session:<id>`) rather than merging by `cwd`.
+- A **Main Session** walks multi-depth parent lineage (`<= 8` hops) to group every descendant under one top-level `owner:<topOwnerKey>` with an optional coordinator `root?: Session`, depth-1 `rounds`, depth >= 2 `helpers: Record<string, Session[]>`, and deduplicated `billableRuns: Run[]` (rolling up tokens, cost, agents, and live status across the whole tree without double-counting same-vendor subagents covered by any ancestor's native `costUsd`); standalone native conversations render with `root` + `rounds: []`, and unowned `sidelit`/`ext:*` sessions stay separate (`session:<id>`) rather than merging by `cwd`.
 - A run's `tone` is its execution state as reported: `live`, `good` (done), `warn` (stopped), or `bad` (failed, interrupted, stalled). Rounds and Main Sessions take the most urgent tone of their runs.
 
 ## Non-negotiable rules

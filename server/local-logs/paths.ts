@@ -33,6 +33,14 @@ export function isValidWslDistroName(name: string): boolean {
   return DISTRO_NAME.test(name)
 }
 
+/** Canonical order-independent key for a set of per-agent WSL targets. */
+export function wslTargetsKey(targets?: WslTarget[]): string {
+  return (targets ?? [])
+    .map((t) => `${t.distro.toLowerCase()}:${[...t.agents].sort().join('+')}`)
+    .sort()
+    .join(',')
+}
+
 /** Private cache directory (`~/.sidelit-web/cache` or derived from `SIDELIT_WEB_HOME`). */
 export function resolveCacheDir(env: NodeJS.ProcessEnv = process.env): string {
   const webHome = env.SIDELIT_WEB_HOME?.trim() || path.join(os.homedir(), '.sidelit-web')
@@ -60,24 +68,34 @@ function realDir(candidate: string): string | null {
   }
 }
 
-/** Verifies that `filePath` resolves inside one of the allowed discovered roots for `agent`. */
-export function isPathInsideRoots(filePath: string, roots: DiscoveredRoot[]): boolean {
-  let resolvedFile: string
+function isEntryInsideRoots(targetPath: string, kind: 'file' | 'dir', roots: DiscoveredRoot[]): boolean {
+  let resolved: string
   try {
-    resolvedFile = fs.realpathSync(filePath)
-    if (!fs.statSync(resolvedFile).isFile()) return false
+    resolved = fs.realpathSync(targetPath)
+    const stat = fs.statSync(resolved)
+    if (kind === 'file' ? !stat.isFile() : !stat.isDirectory()) return false
   } catch {
     return false
   }
-  const normFile = process.platform === 'win32' ? resolvedFile.toLowerCase() : resolvedFile
+  const normTarget = process.platform === 'win32' ? resolved.toLowerCase() : resolved
   for (const root of roots) {
     const resolvedRoot = realDir(root.dir)
     if (!resolvedRoot) continue
     const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
     const normPrefix = process.platform === 'win32' ? prefix.toLowerCase() : prefix
-    if (normFile.startsWith(normPrefix)) return true
+    if (normTarget.startsWith(normPrefix)) return true
   }
   return false
+}
+
+/** Verifies that `filePath` resolves inside one of the allowed discovered roots for `agent`. */
+export function isPathInsideRoots(filePath: string, roots: DiscoveredRoot[]): boolean {
+  return isEntryInsideRoots(filePath, 'file', roots)
+}
+
+/** Verifies that `dirPath` resolves inside one of the allowed discovered roots for `agent`. */
+export function isDirInsideRoots(dirPath: string, roots: DiscoveredRoot[]): boolean {
+  return isEntryInsideRoots(dirPath, 'dir', roots)
 }
 
 function addExistingDirs(target: DiscoveredRoot[], seen: Set<string>, candidates: string[], env?: string): void {

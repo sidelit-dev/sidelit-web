@@ -4,7 +4,7 @@ import { type Round, type Run, sessionKey, sessionRuns } from '@shared/main-sess
 import { cacheHitPercent } from '@shared/pricing.ts'
 import { ChevronDown, ChevronUp, Copy, GitBranch, Maximize2, Minimize2, X } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
-import { Fragment, type ReactNode, useEffect, useId, useMemo } from 'react'
+import { Fragment, type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { currentLocale, t } from '../i18n'
 import {
   agentDisplayName,
@@ -163,6 +163,16 @@ export function Inspector(props: InspectorProps) {
     still,
   })
 
+  // Capture whether the selected run was already historical so a newly starting turn never jumps the reader back up.
+  const [pinnedTurn, setPinnedTurn] = useState<number | undefined>(() => (run.n < run.totalTurns ? run.n : undefined))
+  const totalTurnsRef = useRef(run.totalTurns)
+  totalTurnsRef.current = run.totalTurns
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: recompute only when switching session or explicit turn
+  useEffect(() => {
+    setPinnedTurn(run.n < totalTurnsRef.current ? run.n : undefined)
+  }, [key, run.n])
+
   // Lazily load ONLY the currently selected conversation, never eagerly fetching every peer in the round.
   useEffect(() => {
     const timer = setTimeout(() => onLoad(run.session), LOAD_DELAY_MS)
@@ -230,7 +240,7 @@ export function Inspector(props: InspectorProps) {
         <ChatThread
           key={`${key}:${currentLocale()}`}
           opened={run}
-          openedTurn={run.n < run.totalTurns ? run.n : undefined}
+          openedTurn={pinnedTurn}
           read={reads[key]}
           log={logs[key]}
           now={now}
@@ -309,9 +319,12 @@ export function RootConversationPane({
               {title}
             </h1>
             {root.branch && (
-              <span className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[5px] border border-[var(--line)] bg-[var(--inset)] px-1.5 font-mono text-[11px] text-[var(--ink-3)]">
-                <GitBranch size={10} aria-hidden="true" />
-                {root.branch}
+              <span
+                title={root.branch}
+                className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[5px] border border-[var(--line)] bg-[var(--inset)] px-1.5 font-mono text-[11px] text-[var(--ink-3)]"
+              >
+                <GitBranch size={10} className="shrink-0" aria-hidden="true" />
+                <span className="max-w-[160px] truncate">{root.branch}</span>
               </span>
             )}
             <EnvTag session={root} />
@@ -319,12 +332,6 @@ export function RootConversationPane({
           </div>
           {topbarRight && <div className="ml-auto flex shrink-0 items-center gap-2.5">{topbarRight}</div>}
         </header>
-
-        {root.hint && (
-          <p className="shrink-0 border-b border-[var(--line)] bg-[var(--inset)] px-5 py-1.5 text-[11.5px] text-[var(--ink-3)]">
-            {t('native.launchedFrom', { parent: root.hint.parentTitle || root.hint.selfKey })}
-          </p>
-        )}
 
         <div className="mx-auto flex min-h-0 w-full max-w-[820px] flex-1 flex-col [--chat-pad:24px]">
           <ChatThread
@@ -382,11 +389,6 @@ export function RootConversationPane({
             <span>{formatAge(root.updatedAt)}</span>
             <EnvTag session={root} />
           </div>
-          {root.hint && (
-            <p className="mt-2 text-[11.5px] text-[var(--ink-3)]">
-              {t('native.launchedFrom', { parent: root.hint.parentTitle || root.hint.selfKey })}
-            </p>
-          )}
         </header>
 
         <div className="flex min-h-0 flex-1 flex-col [--chat-pad:var(--gutter)]">

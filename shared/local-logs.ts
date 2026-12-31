@@ -1,14 +1,5 @@
 // Shared wire contract for the isolated local-logs catalog scanner, lazy transcript reader, and swarm board reader.
-import type {
-  Agent,
-  LaunchHint,
-  ParentLink,
-  SessionDetail,
-  SessionEvent,
-  SwarmSnapshot,
-  Usage,
-  WslTarget,
-} from './contract.ts'
+import type { Agent, ParentLink, SessionDetail, SessionEvent, SwarmSnapshot, Usage, WslTarget } from './contract.ts'
 
 export const LOCAL_LOGS_PROTOCOL_VERSION = 4 as const
 /** Single-request prompt token threshold above which Haiku switches to high-tier pricing. */
@@ -65,7 +56,6 @@ export interface ListedNativeSession {
   usage?: Usage
   parent?: ParentLink
   forkedFrom?: string
-  hint?: LaunchHint
   hasSwarm?: boolean
   openTurn?: boolean
   headlessRoot?: boolean

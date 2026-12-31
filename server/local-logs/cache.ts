@@ -15,17 +15,7 @@ function removeRegularFile(file: string): void {
 }
 
 /** Deletes catalog-v1.sqlite (plus -wal/-shm side files) and legacy local-logs-v2.json safely (refusing symlinks). */
-export function purgeLocalLogsCache(cacheDirOrEnv?: string | NodeJS.ProcessEnv): void {
-  if (typeof cacheDirOrEnv === 'string') {
-    const dir = path.resolve(cacheDirOrEnv)
-    const db = path.join(dir, 'catalog-v1.sqlite')
-    for (const file of [db, `${db}-wal`, `${db}-shm`, path.join(dir, 'local-logs-v2.json')]) {
-      removeRegularFile(file)
-    }
-    return
-  }
-
-  const env = cacheDirOrEnv ?? process.env
+export function purgeLocalLogsCache(env: NodeJS.ProcessEnv = process.env): void {
   const catalogPath = resolveCatalogPath(env)
   const legacyPath = resolveLegacyCachePath(env)
   const defaultCatalog = path.join(resolveCacheDir(env), 'catalog-v1.sqlite')

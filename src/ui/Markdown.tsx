@@ -1,7 +1,7 @@
 // Safe Markdown rendering; wide tables scroll inside their own container, code blocks copy, and internal links route cleanly.
 import type { Session } from '@shared/contract.ts'
 import { ArrowUpRight, Copy, LayoutGrid } from 'lucide-react'
-import { isValidElement, memo, type ReactNode, useMemo } from 'react'
+import { isValidElement, memo, type ReactNode, useMemo, useRef } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { t } from '../i18n'
@@ -12,6 +12,7 @@ export type OnOpenLink = (href: string) => boolean
 
 const PLUGINS = [remarkGfm]
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'sidecar:', 'conversation:'])
+const INLINE_CODE_SPAN_RE = /`+([^`\n]+)`+/g
 
 function safeUrlTransform(url: string): string {
   const trimmed = url.trim()
@@ -64,41 +65,73 @@ function CodeBlock({ children, onCopy }: { children: ReactNode; onCopy: OnCopy }
   )
 }
 
-// Memoized because the live clock re-renders its parents every second.
+interface MarkdownProps {
+  text: string
+  onCopy: OnCopy
+  onOpenLink?: OnOpenLink
+  subSessions?: ReadonlyMap<string, Session>
+  className?: string
+}
+
+/** Captures the status signature of inline sub-session code spans so unrelated polls skip Markdown re-renders. */
+function inlineSessionSig(text: string, subSessions?: ReadonlyMap<string, Session>): string {
+  if (!subSessions || subSessions.size === 0 || !text.includes('`')) return ''
+  const parts: string[] = []
+  for (const match of text.matchAll(INLINE_CODE_SPAN_RE)) {
+    const raw = match[1].trim()
+    if (!raw) continue
+    const matched = subSessions.get(raw.toLowerCase())
+    if (matched) parts.push(`${matched.id}:${matched.status}`)
+  }
+  return parts.length > 0 ? parts.join(',') : ''
+}
+
+function areMarkdownPropsEqual(prev: MarkdownProps, next: MarkdownProps): boolean {
+  if (
+    prev.text !== next.text ||
+    (prev.className ?? '') !== (next.className ?? '') ||
+    prev.onCopy !== next.onCopy ||
+    prev.onOpenLink !== next.onOpenLink
+  ) {
+    return false
+  }
+  return inlineSessionSig(prev.text, prev.subSessions) === inlineSessionSig(next.text, next.subSessions)
+}
+
+// Memoized because the live clock ticks every second and session polls recreate Maps every 3 seconds.
 export const Markdown = memo(function Markdown({
   text,
   onCopy,
   onOpenLink,
   subSessions,
   className = '',
-}: {
-  text: string
-  onCopy: OnCopy
-  onOpenLink?: OnOpenLink
-  subSessions?: ReadonlyMap<string, Session>
-  className?: string
-}) {
-  const components = useMemo<Components>(
-    () => ({
+}: MarkdownProps) {
+  const latestRef = useRef({ onCopy, onOpenLink, subSessions })
+  latestRef.current = { onCopy, onOpenLink, subSessions }
+
+  const components = useMemo<Components>(() => {
+    const handleCopy: OnCopy = (content, done) => latestRef.current.onCopy(content, done)
+    return {
       a: ({ node: _, href, children, ...props }) => {
         if (!href) return <span>{children}</span>
-        if (href.startsWith('sidecar://swarm') && onOpenLink) {
+        const openLink = latestRef.current.onOpenLink
+        if (href.startsWith('sidecar://swarm') && openLink) {
           return (
-            <button type="button" onClick={() => onOpenLink(href)} className="swarm-open-chip">
+            <button type="button" onClick={() => latestRef.current.onOpenLink?.(href)} className="swarm-open-chip">
               <LayoutGrid size={13} className="shrink-0 text-[var(--ink-3)]" aria-hidden="true" />
               <span>{children}</span>
               <ArrowUpRight size={12} className="shrink-0 text-[var(--ink-4)]" aria-hidden="true" />
             </button>
           )
         }
-        if (href.startsWith('conversation://') && onOpenLink) {
+        if (href.startsWith('conversation://') && openLink) {
           return (
             <a
               {...props}
               href={href}
               onClick={(event) => {
                 event.preventDefault()
-                onOpenLink(href)
+                latestRef.current.onOpenLink?.(href)
               }}
             >
               {children}
@@ -112,14 +145,15 @@ export const Markdown = memo(function Markdown({
         )
       },
       code: ({ node: _, className: codeClass, children, ...props }) => {
-        if (!codeClass && subSessions && onOpenLink && typeof children === 'string' && !children.includes('\n')) {
+        const { subSessions: currentSubs, onOpenLink: openLink } = latestRef.current
+        if (!codeClass && currentSubs && openLink && typeof children === 'string' && !children.includes('\n')) {
           const raw = children.trim()
-          const matched = raw ? subSessions.get(raw.toLowerCase()) : undefined
+          const matched = raw ? currentSubs.get(raw.toLowerCase()) : undefined
           if (matched) {
             return (
               <button
                 type="button"
-                onClick={() => onOpenLink(`conversation://${matched.selfKey ?? matched.id}`)}
+                onClick={() => latestRef.current.onOpenLink?.(`conversation://${matched.selfKey ?? matched.id}`)}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] border border-[var(--line-strong)] bg-[var(--surface)] px-1.5 py-[0.5px] align-baseline font-mono text-[0.86em] text-[var(--ink)] transition-colors hover:border-[var(--select)] hover:bg-[var(--raised)]"
               >
                 {matched.status !== 'idle' && <i className="led size-[5px]!" />}
@@ -139,10 +173,9 @@ export const Markdown = memo(function Markdown({
           <table {...props} />
         </div>
       ),
-      pre: ({ children }) => <CodeBlock onCopy={onCopy}>{children}</CodeBlock>,
-    }),
-    [onCopy, onOpenLink, subSessions],
-  )
+      pre: ({ children }) => <CodeBlock onCopy={handleCopy}>{children}</CodeBlock>,
+    }
+  }, [])
   return (
     <div className={`md-prose min-w-0 ${className}`}>
       <ReactMarkdown remarkPlugins={PLUGINS} urlTransform={safeUrlTransform} components={components}>
@@ -150,4 +183,4 @@ export const Markdown = memo(function Markdown({
       </ReactMarkdown>
     </div>
   )
-})
+}, areMarkdownPropsEqual)

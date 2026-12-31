@@ -94,7 +94,6 @@ export function useAppStore() {
         const data = await api.bootstrap()
         await applyAppearance(data.settings)
         setBoot(data)
-        if (data.skillStatus) setSkillStatus(data.skillStatus)
         setBootState('ready')
       } catch (err) {
         await applyAppearance(BEFORE_START.settings)

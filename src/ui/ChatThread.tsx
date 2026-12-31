@@ -522,8 +522,8 @@ export function ChatThread({
     setFinishedSinceUnfollow(false)
     unfollowStepsRef.current = totalStepsRef.current
     if (!el) return
+    lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
     el.scrollTo({ top: el.scrollHeight, behavior: still ? 'instant' : 'smooth' })
-    lastScrollRef.current = { top: el.scrollHeight, height: el.scrollHeight }
   }, [still])
 
   const deltaSteps = Math.max(0, totalSteps - unfollowStepsRef.current)

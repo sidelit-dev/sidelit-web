@@ -2,7 +2,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Session, TurnSummary } from '../shared/contract.ts'
-import { buildMainSessions, buildProjects, type MainSession, roundHeadline } from '../shared/main-sessions.ts'
+import {
+  buildMainSessions,
+  buildProjects,
+  type MainSession,
+  roundHeadline,
+  sessionRuns,
+} from '../shared/main-sessions.ts'
 
 const iso = (min: number) => new Date(Date.UTC(2026, 11, 28, 1, min)).toISOString()
 const USAGE = { inputTokens: 1_000_000, cachedInputTokens: 0, outputTokens: 0 }
@@ -370,5 +376,78 @@ test('Codex Desktop and Antigravity scratch directories group into a single empt
       ['/repo/real-project', 'real-project', 1],
       ['', '', 4],
     ],
+  )
+})
+
+test('resumed starting session with completed sole turn is not marked running while open turns stay running', () => {
+  const relaunching = session('claude-relaunch', 'claude', [turn(1, 0, 'Turn 1 complete.')], { status: 'starting' })
+  const relaunchRuns = sessionRuns(relaunching)
+  assert.equal(relaunchRuns.length, 1)
+  assert.equal(relaunchRuns[0].running, false)
+  assert.equal(relaunchRuns[0].tone, 'good')
+
+  const openTurn = turn(1, 0, 'Still running.', { outcome: undefined, endedAt: undefined })
+  const runningRuns = sessionRuns(session('codex-live', 'codex', [openTurn], { status: 'running' }))
+  assert.equal(runningRuns[0].running, true)
+  assert.equal(runningRuns[0].tone, 'live')
+
+  const startingOpenRuns = sessionRuns(session('codex-starting', 'codex', [openTurn], { status: 'starting' }))
+  assert.equal(startingOpenRuns[0].running, true)
+  assert.equal(startingOpenRuns[0].tone, 'live')
+})
+
+test('depth>=2 native subagent cost is deduplicated against a depth-1 worker reporting costUsd and matches billableRuns', () => {
+  const rootKey = 'root000000000001'
+  const workerKey = 'work000000000001'
+  const subagentKey = 'sub0000000000001'
+
+  const root = session(`nat-${rootKey}`, 'agy', [turn(1, 0, 'Coordinate.', { usage: undefined })], {
+    origin: 'native',
+    selfKey: rootKey,
+    title: 'Agy Coordinator',
+  })
+  const worker = session(
+    'claude-11112222',
+    'claude',
+    [turn(1, 1, 'Implement feature.', { usage: { inputTokens: 10_000, outputTokens: 1_000, costUsd: 1.25 } })],
+    {
+      selfKey: workerKey,
+      ownerKey: rootKey,
+    },
+  )
+  const subagent = session(
+    'nat-sub1',
+    'claude',
+    [turn(1, 2, 'Explore files.', { usage: { inputTokens: 500_000, outputTokens: 50_000 } })],
+    {
+      origin: 'native',
+      selfKey: subagentKey,
+      parent: { selfKey: workerKey, via: 'subagent' },
+      model: 'claude-opus-5-6',
+    },
+  )
+
+  const mains = buildMainSessions([root, worker, subagent])
+  assert.equal(mains.length, 1)
+  const [main] = mains
+  assert.equal(main.root?.id, `nat-${rootKey}`)
+  assert.deepEqual(
+    main.helpers[workerKey]?.map((s) => s.id),
+    ['nat-sub1'],
+  )
+  assert.equal(main.estimatedUsd, 1.25)
+
+  const billableRuns = (
+    main as MainSession & { billableRuns?: Array<{ session: Session; cost?: { usd: number } | null }> }
+  ).billableRuns
+  assert.ok(Array.isArray(billableRuns), 'expected MainSession.billableRuns to be an array')
+  assert.equal(
+    billableRuns.some((run) => run.session.id === 'nat-sub1'),
+    false,
+    'depth-2 Claude subagent covered by depth-1 Claude costUsd must be excluded from billableRuns',
+  )
+  assert.equal(
+    billableRuns.reduce((sum, run) => sum + (run.cost?.usd ?? 0), 0),
+    main.estimatedUsd,
   )
 })

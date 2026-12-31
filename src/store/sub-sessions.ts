@@ -32,7 +32,9 @@ export function extractReferencedSubSessions(
 /** Expands a native session's catalog summary into per-turn runs once its lazy transcript loads. */
 export function resolvedSessionRuns(session: Session, turns?: Turn[]): Run[] {
   if (session.origin !== 'native' || !turns || turns.length === 0) return sessionRuns(session)
-  const summaries = turns.map((turn) => ({
+  const hasTurnUsage = turns.some((turn) => turn.usage !== undefined)
+  const catalogUsage = !hasTurnUsage ? session.turns[0]?.usage : undefined
+  const summaries = turns.map((turn, i) => ({
     n: turn.n,
     startedAt: turn.startedAt || session.createdAt,
     endedAt: turn.endedAt ?? undefined,
@@ -40,7 +42,7 @@ export function resolvedSessionRuns(session: Session, turns?: Turn[]): Run[] {
     kind: turn.kind || undefined,
     tools: turn.toolCount,
     failedTools: turn.failedTools || undefined,
-    usage: turn.usage,
+    usage: turn.usage ?? (i === turns.length - 1 ? catalogUsage : undefined),
     context: turn.context,
     model: turn.model ?? session.model,
     brief: turn.brief || undefined,

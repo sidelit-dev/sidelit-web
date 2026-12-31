@@ -42,6 +42,8 @@ export interface MainSession {
   project: string
   cwd: string
   rounds: Round[]
+  /** Deduplicated runs that contribute to `usage` and `estimatedUsd` across the whole session tree. */
+  billableRuns: Run[]
   agents: string[]
   running: boolean
   tone: Tone
@@ -130,7 +132,7 @@ function toneOf(running: boolean, stalled: boolean, outcome?: string): Tone {
 export function sessionRuns(session: Session): Run[] {
   return session.turns.map((turn, i, { length }) => {
     const next = session.turns[i + 1]
-    const running = !next && session.status !== 'idle'
+    const running = !next && session.status !== 'idle' && !turn.outcome
     const stalled = running && session.stalled === true
     const model = turn.model ?? session.model
     return {
@@ -352,12 +354,43 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
         ? ''
         : latestRoundTitle
 
-    // Avoid double-counting same-vendor subagent descendants when root already carries whole-tree CLI `costUsd`.
-    const rootHasNativeCost = root?.turns.some((t) => t.usage?.costUsd !== undefined) ?? false
+    // Avoid double-counting same-vendor subagent descendants when any ancestor already carries whole-tree CLI `costUsd`.
+    const memberByEnvSelfKey = new Map<string, Session>()
+    const memberBySelfKey = new Map<string, Session[]>()
+    for (const member of allMembers) {
+      if (!member.selfKey) continue
+      const scoped = `${member.env ?? ''}\0${member.selfKey}`
+      if (!memberByEnvSelfKey.has(scoped)) memberByEnvSelfKey.set(scoped, member)
+      const list = memberBySelfKey.get(member.selfKey)
+      if (list) list.push(member)
+      else memberBySelfKey.set(member.selfKey, [member])
+    }
+    const resolveMember = (key: string, env?: string): Session | undefined => {
+      const exact = memberByEnvSelfKey.get(`${env ?? ''}\0${key}`)
+      if (exact) return exact
+      const matches = memberBySelfKey.get(key)
+      return matches?.length === 1 ? matches[0] : undefined
+    }
+    const hasNativeCost = (s: Session): boolean => s.turns.some((t) => t.usage?.costUsd !== undefined)
+    const isCoveredByAncestorNativeCost = (child: Session): boolean => {
+      if (child.parent?.via !== 'subagent') return false
+      const visited = new Set<string>()
+      if (child.selfKey) visited.add(child.selfKey)
+      let curKey = parentSelfKeyOf(child)
+      let curEnv = child.env
+      for (let hop = 0; hop < MAX_LINEAGE_HOPS && curKey; hop += 1) {
+        if (visited.has(curKey)) break
+        visited.add(curKey)
+        const ancestor = resolveMember(curKey, curEnv)
+        if (!ancestor) break
+        if (ancestor.agent === child.agent && hasNativeCost(ancestor)) return true
+        curKey = parentSelfKeyOf(ancestor)
+        curEnv = ancestor.env
+      }
+      return false
+    }
     const rootRuns = root ? sessionRuns(root) : []
-    const childRuns = allChildren
-      .filter((child) => !(rootHasNativeCost && child.parent?.via === 'subagent' && child.agent === root?.agent))
-      .flatMap(sessionRuns)
+    const childRuns = allChildren.filter((child) => !isCoveredByAncestorNativeCost(child)).flatMap(sessionRuns)
     const billableRuns = [...rootRuns, ...childRuns]
 
     const latestRuns = allMembers.flatMap((s) => sessionRuns(s).slice(-1))
@@ -370,6 +403,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       project,
       cwd,
       rounds,
+      billableRuns,
       agents: [...new Set(allMembers.map((s) => s.agent))].sort(),
       running: allMembers.some((s) => s.status !== 'idle') || rounds.some((round) => round.running),
       tone: mostUrgent(latestRuns),
@@ -397,6 +431,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
         project,
         cwd: cleanCwd,
         rounds: [],
+        billableRuns: runs,
         agents: [session.agent],
         running: session.status === 'running',
         tone: session.status === 'running' ? 'live' : 'good',
@@ -412,6 +447,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
     const tag = mostCommon(rounds.map((round) => round.tag))
     const latestTitle = rounds[0]?.title ?? ''
     const single = rounds.length === 1
+    const billableRuns = rounds.flatMap((round) => round.runs)
     results.push({
       key,
       title: single ? [tag, latestTitle].filter(Boolean).join(' · ') : tag || project || latestTitle,
@@ -420,12 +456,13 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       project,
       cwd: cleanCwd,
       rounds,
+      billableRuns,
       agents: [session.agent],
       running: rounds.some((round) => round.running),
       tone: mostUrgent(sessionRuns(session).slice(-1)),
       updatedAt: latest(rounds),
-      usage: sumUsage(rounds.flatMap((round) => round.runs.map((run) => run.usage))),
-      estimatedUsd: rounds.reduce((sum, round) => sum + round.estimatedUsd, 0),
+      usage: sumUsage(billableRuns.map((run) => run.usage)),
+      estimatedUsd: billableRuns.reduce((sum, run) => sum + (run.cost?.usd ?? 0), 0),
     })
   }
 

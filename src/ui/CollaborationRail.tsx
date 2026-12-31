@@ -37,6 +37,7 @@ import type { OnOpenLink } from './Markdown'
 import { SwarmBoard, SwarmGoalStrip } from './SwarmBoard'
 
 const LOAD_DELAY_MS = 120
+const RAIL_LIVE_POLL_MS = 3000
 
 export type RailView = 'stream' | 'board'
 
@@ -289,14 +290,35 @@ export function CollaborationRail(props: CollaborationRailProps) {
   const hasSwarm = session.root?.hasSwarm === true
   const postCount = swarm?.posts.length ?? 0
   const topTrail = trail.at(-1)
+  const topKey = topTrail ? sessionKey(topTrail.session) : ''
+  const topUpdatedAt = topTrail?.session.updatedAt ?? ''
+  const topStatus = topTrail?.session.status ?? ''
+  const topTurnsLength = topTrail?.session.turns.length ?? 0
+  const topLive = Boolean(topTrail && topTrail.session.status !== 'idle')
+  const topSessionRef = useRef(topTrail?.session)
+  topSessionRef.current = topTrail?.session
   const wideModal = modal && !topTrail && view === 'board'
 
-  // Lazily load ONLY the drilled-in worker's transcript when trail has an active entry.
+  // Lazily load ONLY the drilled-in worker's transcript when opened or when its live state updates.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload whenever the open worker's identity or state updates
   useEffect(() => {
-    if (!topTrail) return
-    const timer = setTimeout(() => onLoad(topTrail.session), LOAD_DELAY_MS)
+    if (!topKey || !topSessionRef.current) return
+    const target = topSessionRef.current
+    const timer = setTimeout(() => onLoad(target), LOAD_DELAY_MS)
     return () => clearTimeout(timer)
-  }, [topTrail, onLoad])
+  }, [topKey, topUpdatedAt, topStatus, topTurnsLength, onLoad])
+
+  // Stream live steps while a running worker is open in the Right Rail.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: restart interval when switching to another running worker
+  useEffect(() => {
+    if (!topLive) return
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && topSessionRef.current) {
+        onLoad(topSessionRef.current, true)
+      }
+    }, RAIL_LIVE_POLL_MS)
+    return () => window.clearInterval(timer)
+  }, [topLive, topKey, onLoad])
 
   const liveCount = useMemo(() => {
     let count = 0
@@ -341,7 +363,6 @@ export function CollaborationRail(props: CollaborationRailProps) {
     ? session.rounds.find((round) => round.runs.some((run) => sessionKey(run.session) === sessionKey(topTrail.session)))
     : undefined
 
-  const topKey = topTrail ? sessionKey(topTrail.session) : ''
   const topRuns = useMemo(() => (topTrail ? sessionRuns(topTrail.session) : []), [topTrail])
   const topOpenedRun = topTrail
     ? ((topTrail.turn !== undefined ? topRuns.find((r) => r.n === topTrail.turn) : topRuns.at(-1)) ?? topRuns.at(-1))
@@ -573,50 +594,54 @@ export function CollaborationRail(props: CollaborationRailProps) {
           <SwarmGoalStrip plan={swarm?.plan} fallbackTitle={swarm?.title} />
 
           <div className="quiet-scroll flex min-h-0 flex-1 flex-col gap-[9px] overflow-y-auto p-3">
-            {cards.map((cardRounds) => {
-              const first = cardRounds[0]
-              const parallel = first.runs.length > 1
-              const earlier = cardRounds.slice(1)
-              const totalUsd = cardRounds.reduce((sum, r) => sum + r.estimatedUsd, 0)
-              return (
-                <section key={cardRounds.at(-1)?.key} className="card shrink-0 overflow-hidden">
-                  {parallel && (
-                    <div className="flex items-center gap-1.5 border-b border-[var(--line)] px-3 py-2 text-[11.5px] text-[var(--ink-3)]">
-                      <span className="shrink-0 font-mono text-[var(--ink-4)]">#{first.number}</span>
-                      <h4 className="min-w-0 truncate text-[12px] font-medium text-[var(--ink-2)]">
-                        {cardTitle(cardRounds)}
-                      </h4>
-                      <span className="shrink-0 text-[11px] text-[var(--ink-4)]">
-                        {t('flow.parallel')} · {first.runs.length}
-                      </span>
-                      {totalUsd > 0 && (
-                        <span className="ml-auto shrink-0 font-mono text-[12px] font-semibold text-[var(--ink-2)]">
-                          <Usd value={totalUsd} />
+            {cards.length === 0 && (filterLive || filterAttention) && session.rounds.length > 0 ? (
+              <p className="px-1 py-4 text-[12.5px] text-[var(--ink-3)]">{t('flow.emptyFilter')}</p>
+            ) : (
+              cards.map((cardRounds) => {
+                const first = cardRounds[0]
+                const parallel = first.runs.length > 1
+                const earlier = cardRounds.slice(1)
+                const totalUsd = cardRounds.reduce((sum, r) => sum + r.estimatedUsd, 0)
+                return (
+                  <section key={cardRounds.at(-1)?.key} className="card shrink-0 overflow-hidden">
+                    {parallel && (
+                      <div className="flex items-center gap-1.5 border-b border-[var(--line)] px-3 py-2 text-[11.5px] text-[var(--ink-3)]">
+                        <span className="shrink-0 font-mono text-[var(--ink-4)]">#{first.number}</span>
+                        <h4 className="min-w-0 truncate text-[12px] font-medium text-[var(--ink-2)]">
+                          {cardTitle(cardRounds)}
+                        </h4>
+                        <span className="shrink-0 text-[11px] text-[var(--ink-4)]">
+                          {t('flow.parallel')} · {first.runs.length}
                         </span>
-                      )}
-                    </div>
-                  )}
+                        {totalUsd > 0 && (
+                          <span className="ml-auto shrink-0 font-mono text-[12px] font-semibold text-[var(--ink-2)]">
+                            <Usd value={totalUsd} />
+                          </span>
+                        )}
+                      </div>
+                    )}
 
-                  {first.runs.map((run) => {
-                    const helpers = run.session.selfKey ? (session.helpers[run.session.selfKey] ?? []) : []
-                    return (
-                      <CompactWorkerRow
-                        key={`${sessionKey(run.session)}.${run.n}`}
-                        round={first}
-                        run={run}
-                        earlierRounds={parallel ? [] : earlier}
-                        helpers={helpers}
-                        swarm={swarm}
-                        logs={logs}
-                        now={run.running || helpers.some((h) => h.status !== 'idle') ? now : 0}
-                        showRoundNumber={!parallel}
-                        onSelectSession={onPushTrail}
-                      />
-                    )
-                  })}
-                </section>
-              )
-            })}
+                    {first.runs.map((run) => {
+                      const helpers = run.session.selfKey ? (session.helpers[run.session.selfKey] ?? []) : []
+                      return (
+                        <CompactWorkerRow
+                          key={`${sessionKey(run.session)}.${run.n}`}
+                          round={first}
+                          run={run}
+                          earlierRounds={parallel ? [] : earlier}
+                          helpers={helpers}
+                          swarm={swarm}
+                          logs={logs}
+                          now={run.running || helpers.some((h) => h.status !== 'idle') ? now : 0}
+                          showRoundNumber={!parallel}
+                          onSelectSession={onPushTrail}
+                        />
+                      )
+                    })}
+                  </section>
+                )
+              })
+            )}
           </div>
         </div>
 

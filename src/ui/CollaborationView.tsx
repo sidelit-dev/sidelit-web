@@ -104,6 +104,29 @@ function CoordinatorWorkbench(
   const rootKey = sessionKey(root)
   const swarmEntry = swarms[rootKey]
   const localMap = useMemo(() => collectSessionMap(session), [session])
+  const bySessionKey = useMemo(() => {
+    const map = new Map<string, Session>()
+    const add = (item?: Session) => {
+      if (item) map.set(sessionKey(item), item)
+    }
+    const addMain = (main: MainSession) => {
+      add(main.root)
+      for (const round of main.rounds) {
+        for (const run of round.runs) add(run.session)
+      }
+      for (const list of Object.values(main.helpers)) {
+        for (const helper of list) add(helper)
+      }
+    }
+    for (const main of allSessions) addMain(main)
+    addMain(session)
+    return map
+  }, [session, allSessions])
+
+  const resolvedTrail = useMemo(
+    () => trail.map((entry) => ({ ...entry, session: bySessionKey.get(sessionKey(entry.session)) ?? entry.session })),
+    [trail, bySessionKey],
+  )
 
   const findSession = useCallback(
     (selfKey?: string): Session | undefined => {
@@ -159,40 +182,59 @@ function CoordinatorWorkbench(
     [],
   )
 
-  const onOpenLink = useCallback(
-    (href: string): boolean => {
-      if (href.startsWith('sidecar://swarm')) {
-        setTrail([])
-        openRail('board')
+  const latestRef = useRef({
+    localMap,
+    allSessions,
+    rootKey,
+    sessionKey: session.key,
+    onSelectKey,
+    findSession,
+    pushTrail,
+    openRail,
+  })
+  latestRef.current = {
+    localMap,
+    allSessions,
+    rootKey,
+    sessionKey: session.key,
+    onSelectKey,
+    findSession,
+    pushTrail,
+    openRail,
+  }
+
+  const onOpenLink = useCallback((href: string): boolean => {
+    const latest = latestRef.current
+    if (href.startsWith('sidecar://swarm')) {
+      setTrail([])
+      latest.openRail('board')
+      return true
+    }
+    if (href.startsWith('conversation://')) {
+      const key = href.slice('conversation://'.length).split(/[/?#]/)[0]?.trim()
+      if (!key) return false
+      const local = latest.localMap.get(key.toLowerCase())
+      if (local && sessionKey(local) !== latest.rootKey) {
+        latest.pushTrail({ session: local })
         return true
       }
-      if (href.startsWith('conversation://')) {
-        const key = href.slice('conversation://'.length).split(/[/?#]/)[0]?.trim()
-        if (!key) return false
-        const local = localMap.get(key.toLowerCase())
-        if (local && sessionKey(local) !== rootKey) {
-          pushTrail({ session: local })
-          return true
-        }
-        const otherMain = allSessions.find(
-          (main) => main.key !== session.key && (main.root?.selfKey === key || main.key === `owner:${key}`),
-        )
-        if (otherMain) {
-          onSelectKey(otherMain.key)
-          return true
-        }
-        const remote = findSession(key)
-        if (remote && sessionKey(remote) !== rootKey) {
-          pushTrail({ session: remote })
-          return true
-        }
+      const otherMain = latest.allSessions.find(
+        (main) => main.key !== latest.sessionKey && (main.root?.selfKey === key || main.key === `owner:${key}`),
+      )
+      if (otherMain) {
+        latest.onSelectKey(otherMain.key)
+        return true
       }
-      return false
-    },
-    [localMap, rootKey, pushTrail, openRail, allSessions, session.key, onSelectKey, findSession],
-  )
+      const remote = latest.findSession(key)
+      if (remote && sessionKey(remote) !== latest.rootKey) {
+        latest.pushTrail({ session: remote })
+        return true
+      }
+    }
+    return false
+  }, [])
 
-  const openSubSession = useCallback((sub: Session) => pushTrail({ session: sub }), [pushTrail])
+  const openSubSession = useCallback((sub: Session) => latestRef.current.pushTrail({ session: sub }), [])
 
   const openRoundFromTelemetry = useCallback(
     (round: Round) => {
@@ -289,7 +331,7 @@ function CoordinatorWorkbench(
               session={session}
               view={railView}
               onView={setRailView}
-              trail={trail}
+              trail={resolvedTrail}
               onPushTrail={pushTrail}
               onPopTrail={popTrail}
               onReplaceTopTrail={replaceTopTrail}

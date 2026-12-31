@@ -14,13 +14,6 @@ export interface ParentLink {
   turn?: number
 }
 
-export interface LaunchHint {
-  selfKey: string
-  parentTitle?: string
-  at: string
-  command: Agent
-}
-
 export interface Usage {
   inputTokens: number
   outputTokens: number
@@ -72,7 +65,6 @@ export interface ListedSession {
   branch?: string
   parent?: ParentLink
   forkedFrom?: string
-  hint?: LaunchHint
   /** True when an Antigravity session has a companion `.system_generated/swarm/` directory. */
   hasSwarm?: boolean
   /** True when the session's final turn is still open (live or interrupted before final reply). */
@@ -310,7 +302,6 @@ export interface SavedSettings {
   settings: WebSettings
   settingsPath: string
   engineVersion: string
-  skillStatus?: SkillStatusPayload
 }
 
 export interface Bootstrap extends SavedSettings {

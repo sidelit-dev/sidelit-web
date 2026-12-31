@@ -1,24 +1,21 @@
 // Lists sidelit and native sessions together, deduplicating by (env, selfKey) and reading event logs lazily.
 import crypto from 'node:crypto'
-import {
-  AGENTS,
-  type Agent,
-  type EventPage,
-  type LaunchHint,
-  type ListedSession,
-  type ParentLink,
-  type Session,
-  type SessionDetail,
-  type SessionEvent,
-  type SessionOrigin,
-  type TurnSummary,
+import type {
+  EventPage,
+  ListedSession,
+  ParentLink,
+  Session,
+  SessionDetail,
+  SessionEvent,
+  SessionOrigin,
+  TurnSummary,
 } from '../shared/contract.ts'
 import type { ListedNativeSession, ShellLinkHint } from '../shared/local-logs.ts'
 import { buildTurns, type Turn } from '../shared/turns.ts'
 import { projectContext, projectPage, projectUsage, redactConversationLinks } from './dto.ts'
 import { identityDigest } from './identity.ts'
 
-export { projectDetail, projectPage, redactConversationLinks } from './dto.ts'
+export { projectDetail, projectPage } from './dto.ts'
 
 /** One enabled read-only environment. Sources own their transport. */
 export interface SessionSource {
@@ -86,21 +83,6 @@ function projectParentLink(raw: unknown): ParentLink | undefined {
   if (!selfKey || !via) return undefined
   const turn = safeTurnNumber(raw.turn)
   return { selfKey, via: via as ParentLink['via'], ...(turn !== undefined && { turn }) }
-}
-
-function projectLaunchHint(raw: unknown): LaunchHint | undefined {
-  if (!isRecord(raw)) return undefined
-  const selfKey = boundString(raw.selfKey, 64)
-  const at = boundString(raw.at, 64)
-  const command = typeof raw.command === 'string' ? AGENTS.find((agent) => agent === raw.command) : undefined
-  if (!selfKey || !at || !command) return undefined
-  const parentTitle = boundString(raw.parentTitle, 256)
-  return {
-    selfKey,
-    at,
-    command: command as Agent,
-    ...(parentTitle !== undefined && { parentTitle }),
-  }
 }
 
 function truncateBrief(brief: string): string {
@@ -185,7 +167,6 @@ function projectSession(session: ListedSession, env: string, logged: TurnSummary
   const branch = boundString(session.branch, 256)
   const parent = projectParentLink(session.parent)
   const forkedFrom = boundString(session.forkedFrom, 64)
-  const hint = projectLaunchHint(session.hint)
   const hasSwarm = session.hasSwarm === true ? true : undefined
   const openTurn = session.openTurn === true ? true : undefined
   const ownerKey = boundString(session.ownerKey, 64)
@@ -207,7 +188,6 @@ function projectSession(session: ListedSession, env: string, logged: TurnSummary
     ...(branch !== undefined && { branch }),
     ...(parent !== undefined && { parent }),
     ...(forkedFrom !== undefined && { forkedFrom }),
-    ...(hint !== undefined && { hint }),
     ...(hasSwarm !== undefined && { hasSwarm }),
     ...(openTurn !== undefined && { openTurn }),
     ...(title !== undefined && { title }),
@@ -240,7 +220,6 @@ function projectNativeSession(native: ListedNativeSession): Session | null {
   const effort = boundString(native.effort, 64)
   const parent = projectParentLink(native.parent)
   const forkedFrom = boundString(native.forkedFrom, 64)
-  const hint = projectLaunchHint(native.hint)
   const hasSwarm = native.hasSwarm === true ? true : undefined
   const openTurn = native.openTurn === true ? true : undefined
   const usage = projectUsage(native.usage)
@@ -264,7 +243,6 @@ function projectNativeSession(native: ListedNativeSession): Session | null {
     ...(branch !== undefined && { branch }),
     ...(parent !== undefined && { parent }),
     ...(forkedFrom !== undefined && { forkedFrom }),
-    ...(hint !== undefined && { hint }),
     ...(hasSwarm !== undefined && { hasSwarm }),
     ...(openTurn !== undefined && { openTurn }),
     status,

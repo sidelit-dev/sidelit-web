@@ -13,6 +13,7 @@ import {
 } from '../../shared/local-logs.ts'
 import { purgeLocalLogsCache } from './cache.ts'
 import { LocalLogsError } from './errors.ts'
+import { wslTargetsKey } from './paths.ts'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const MAX_STDOUT_CHARS = 32 * 1024 * 1024
@@ -94,18 +95,11 @@ function errorResponse(error: string): LocalLogsResponse {
   return { version: LOCAL_LOGS_PROTOCOL_VERSION, ok: false, error }
 }
 
-function wslKey(targets?: WslTarget[]): string {
-  return (targets ?? [])
-    .map((t) => `${t.distro.toLowerCase()}:${[...t.agents].sort().join('+')}`)
-    .sort()
-    .join(',')
-}
-
 function flightKeyOf(request: LocalLogsRequest): string {
   if (request.op === 'transcript' || request.op === 'swarm') {
-    return `${request.op}|${request.publicId}|${wslKey(request.wslTargets)}`
+    return `${request.op}|${request.publicId}|${wslTargetsKey(request.wslTargets)}`
   }
-  return `scan|${wslKey(request.wslTargets)}|${request.budgetMs ?? ''}`
+  return `scan|${wslTargetsKey(request.wslTargets)}|${request.budgetMs ?? ''}`
 }
 
 function toClientError(response: LocalLogsResponse): Error {
