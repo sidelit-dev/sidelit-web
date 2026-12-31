@@ -12,6 +12,7 @@ import {
   type NativeTranscript,
 } from '../../shared/local-logs.ts'
 import { purgeLocalLogsCache } from './cache.ts'
+import { LocalLogsError } from './errors.ts'
 
 const DEFAULT_TIMEOUT_MS = 30_000
 const MAX_STDOUT_CHARS = 32 * 1024 * 1024
@@ -107,9 +108,9 @@ function flightKeyOf(request: LocalLogsRequest): string {
   return `scan|${wslKey(request.wslTargets)}|${request.budgetMs ?? ''}`
 }
 
-/** Deletes the scanner's private SQLite catalog and legacy cache files safely. */
-export function clearLocalLogsCache(env?: NodeJS.ProcessEnv): void {
-  purgeLocalLogsCache(env)
+function toClientError(response: LocalLogsResponse): Error {
+  if (response.ok) return new Error(`Unexpected response op "${response.op}".`)
+  return response.code ? new LocalLogsError(response.code, response.error) : new Error(response.error)
 }
 
 function runLocalLogsChild(
@@ -260,7 +261,7 @@ export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
         callOptions,
       )
       if (response.ok && response.op === 'scan') return response.data
-      throw new Error(response.ok ? `Unexpected response op "${response.op}".` : response.error)
+      throw toClientError(response)
     },
 
     async readTranscript(
@@ -278,7 +279,7 @@ export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
         callOptions,
       )
       if (response.ok && response.op === 'transcript') return response.data
-      throw new Error(response.ok ? `Unexpected response op "${response.op}".` : response.error)
+      throw toClientError(response)
     },
 
     async readSwarm(
@@ -296,7 +297,7 @@ export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
         callOptions,
       )
       if (response.ok && response.op === 'swarm') return response.data
-      throw new Error(response.ok ? `Unexpected response op "${response.op}".` : response.error)
+      throw toClientError(response)
     },
 
     /** Cancels queued scans, kills every active child scanner process, and waits for all to exit. */

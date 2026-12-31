@@ -1,8 +1,8 @@
 // One read-only session thread with smart stick-to-bottom following, live step tracking, and internal link routing.
 import type { Session } from '@shared/contract.ts'
-import { type Run, sessionRuns } from '@shared/main-sessions.ts'
+import { type Run, sessionKey } from '@shared/main-sessions.ts'
 import type { Turn } from '@shared/turns.ts'
-import { Activity, Check, ChevronDown, ChevronRight, Copy, GitBranch } from 'lucide-react'
+import { Activity, ChevronDown, ChevronRight, GitBranch } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
 import {
   type MouseEvent,
@@ -17,11 +17,13 @@ import {
 } from 'react'
 import { t } from '../i18n'
 import { agentDisplayName, durationMs, formatCountdown, formatDuration, formatMoment, runStatus } from '../store/format'
+import { extractReferencedSubSessions, resolvedSessionRuns } from '../store/sub-sessions'
 import type { LogEntry, ReadEntry } from '../store/useTranscripts'
 import { Collapsible, Disclosure } from './Collapsible'
-import { Button, IconButton, StatusMark } from './kit'
+import { Button, CopyReply, StatusMark } from './kit'
 import { Markdown, type OnCopy, type OnOpenLink } from './Markdown'
 import { StepList } from './StepList'
+import { SubSessionCard } from './SubSessionCard'
 
 /** Four lines of a prompt. */
 const PROMPT_LIMIT = 88
@@ -125,24 +127,14 @@ export interface ChatThreadProps {
   openedTurn?: number
   read?: ReadEntry
   log?: LogEntry
+  reads?: Record<string, ReadEntry>
+  logs?: Record<string, LogEntry>
+  subSessions?: ReadonlyMap<string, Session>
   now: number
   onLoad: (session: Session, force?: boolean) => void
   onCopy: OnCopy
   onOpenLink?: OnOpenLink
-}
-
-function CopyReply({ text, onCopy }: { text: string; onCopy: OnCopy }) {
-  const [copied, setCopied] = useState(false)
-  const copy = () => {
-    onCopy(text, t('session.replyCopied'))
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1400)
-  }
-  return (
-    <IconButton title={t(copied ? 'session.replyCopied' : 'session.copyReply')} onClick={copy} className="mt-1 -ml-1.5">
-      {copied ? <Check size={14} /> : <Copy size={14} />}
-    </IconButton>
-  )
+  onOpenSubSession?: (session: Session) => void
 }
 
 /** Stands in for a transcript that is still on its way. */
@@ -201,9 +193,14 @@ function Work({ run, turn, read, replied, now, onCopy, onOpenLink }: WorkProps) 
   )
 }
 
-interface ChatTurnProps extends Pick<ChatThreadProps, 'read' | 'now' | 'onCopy' | 'onOpenLink'> {
+interface ChatTurnProps
+  extends Pick<
+    ChatThreadProps,
+    'read' | 'reads' | 'logs' | 'subSessions' | 'now' | 'onLoad' | 'onCopy' | 'onOpenLink' | 'onOpenSubSession'
+  > {
   run: Run
   turn?: Turn
+  matchedSubs: Session[]
   /** The log has not arrived yet, so a missing turn says nothing. */
   pending: boolean
   error: string
@@ -211,9 +208,10 @@ interface ChatTurnProps extends Pick<ChatThreadProps, 'read' | 'now' | 'onCopy' 
   onRetry: () => void
 }
 
-/** Memoized, and handed a moving clock only while it runs, so finished turns sit out the live ticks. */
+/** Memoized, and handed a moving clock only while it or a referenced sub-session runs, so finished turns sit out ticks. */
 const ChatTurn = memo(function ChatTurn(props: ChatTurnProps) {
-  const { run, turn, pending, read, error, anchor, now, onRetry, onCopy, onOpenLink } = props
+  const { run, turn, matchedSubs, pending, read, reads, logs, subSessions, error, anchor, now } = props
+  const { onLoad, onRetry, onCopy, onOpenLink, onOpenSubSession } = props
   const { running, tone } = run
   const status = runStatus(run)
   const saved = read?.data?.reply
@@ -324,9 +322,35 @@ const ChatTurn = memo(function ChatTurn(props: ChatTurnProps) {
         )}
         {reply && (
           <>
-            <Markdown text={reply} onCopy={onCopy} onOpenLink={onOpenLink} className="mt-[22px]" />
+            <Markdown
+              text={reply}
+              subSessions={subSessions}
+              onCopy={onCopy}
+              onOpenLink={onOpenLink}
+              className="mt-[22px]"
+            />
             <CopyReply text={reply} onCopy={onCopy} />
           </>
+        )}
+        {matchedSubs.length > 0 && (
+          <div className="mt-3.5 flex flex-col gap-2">
+            {matchedSubs.map((sub) => {
+              const subKey = sessionKey(sub)
+              return (
+                <SubSessionCard
+                  key={subKey}
+                  session={sub}
+                  read={reads?.[subKey]}
+                  log={logs?.[subKey]}
+                  now={sub.status !== 'idle' ? now : 0}
+                  onLoad={onLoad}
+                  onCopy={onCopy}
+                  onOpenLink={onOpenLink}
+                  onOpenInRail={onOpenSubSession}
+                />
+              )
+            })}
+          </div>
         )}
         {!pending && !error && !reply && tone === 'good' && (
           <p className="mt-4 text-[13px] text-[var(--ink-3)]">{t('transcript.noReply')}</p>
@@ -336,33 +360,48 @@ const ChatTurn = memo(function ChatTurn(props: ChatTurnProps) {
   )
 })
 
-/** Expands a native session's single catalog summary into per-turn runs once its lazy transcript loads. */
-function nativeRuns(session: Session, turns: Turn[]): Run[] {
-  const summaries = turns.map((turn) => ({
-    n: turn.n,
-    startedAt: turn.startedAt || session.createdAt,
-    endedAt: turn.endedAt ?? undefined,
-    outcome: turn.outcome || undefined,
-    kind: turn.kind || undefined,
-    tools: turn.toolCount,
-    failedTools: turn.failedTools || undefined,
-    usage: turn.usage,
-    context: turn.context,
-    model: turn.model ?? session.model,
-    brief: turn.brief || undefined,
-  }))
-  return sessionRuns({ ...session, turns: summaries }).map((run) => ({ ...run, session }))
-}
+const EMPTY_SUBS: Session[] = []
 
-export function ChatThread({ opened, openedTurn, read, log, now, onLoad, onCopy, onOpenLink }: ChatThreadProps) {
+export function ChatThread({
+  opened,
+  openedTurn,
+  read,
+  log,
+  reads,
+  logs,
+  subSessions,
+  now,
+  onLoad,
+  onCopy,
+  onOpenLink,
+  onOpenSubSession,
+}: ChatThreadProps) {
   const { session } = opened
-  const runs = useMemo(
-    () =>
-      session.origin === 'native' && log && log.turns.length > 0
-        ? nativeRuns(session, log.turns)
-        : sessionRuns(session),
-    [session, log],
-  )
+  const runs = useMemo(() => resolvedSessionRuns(session, log?.turns), [session, log?.turns])
+  const selfKey = sessionKey(session)
+  const matchedSubsByTurn = useMemo(() => {
+    if (!subSessions || subSessions.size === 0) return new Map<number, Session[]>()
+    const byTurn = new Map<number, Session[]>()
+    const lastIndex = runs.length - 1
+    for (let i = 0; i < runs.length; i += 1) {
+      const run = runs[i]
+      const latest = i === lastIndex
+      const turn = log?.turns.find((item) => item.n === run.n)
+      const saved = latest ? read?.data?.reply : undefined
+      const reply = run.running ? '' : (saved?.turn === run.n && saved.text) || turn?.reply || ''
+      const livePreview = latest && run.running ? (read?.data?.live?.preview ?? '') : ''
+      const texts = [
+        reply,
+        livePreview,
+        ...(turn?.steps ?? []).flatMap((step) =>
+          step.kind === 'tool' ? (step.detail ? [step.detail] : []) : step.text ? [step.text] : [],
+        ),
+      ]
+      const found = extractReferencedSubSessions(texts, subSessions, selfKey)
+      if (found.length > 0) byTurn.set(run.n, found)
+    }
+    return byTurn
+  }, [runs, log, read, subSessions, selfKey])
   const retry = useCallback(() => onLoad(session, true), [session, onLoad])
   const still = useReducedMotion()
   const scroller = useRef<HTMLDivElement>(null)
@@ -468,7 +507,7 @@ export function ChatThread({ opened, openedTurn, read, log, now, onLoad, onCopy,
 
   const onClickCapture = useCallback((event: MouseEvent<HTMLDivElement>) => {
     if (!followingRef.current) return
-    if ((event.target as Element).closest('summary, .reveal')) {
+    if ((event.target as Element).closest('summary, .reveal, [aria-expanded]')) {
       followingRef.current = false
       unfollowStepsRef.current = totalStepsRef.current
       setFollowing(false)
@@ -503,19 +542,27 @@ export function ChatThread({ opened, openedTurn, read, log, now, onLoad, onCopy,
           {runs.map((run, i) => {
             const latest = i === runs.length - 1
             const turn = log?.turns.find((item) => item.n === run.n)
+            const matchedSubs = matchedSubsByTurn.get(run.n) ?? EMPTY_SUBS
+            const hasLiveSub = matchedSubs.some((sub) => sub.status !== 'idle')
             return (
               <ChatTurn
                 key={run.n}
                 run={run}
                 turn={turn}
+                matchedSubs={matchedSubs}
                 read={latest ? read : undefined}
+                reads={matchedSubs.length > 0 ? reads : undefined}
+                logs={matchedSubs.length > 0 ? logs : undefined}
+                subSessions={subSessions}
                 pending={!log}
                 error={latest ? read?.error || log?.error || '' : !turn ? log?.error || '' : ''}
                 anchor={openedTurn !== undefined && run.n === openedTurn ? target : undefined}
-                now={run.running ? now : 0}
+                now={run.running || hasLiveSub ? now : 0}
+                onLoad={onLoad}
                 onRetry={retry}
                 onCopy={onCopy}
                 onOpenLink={onOpenLink}
+                onOpenSubSession={onOpenSubSession}
               />
             )
           })}

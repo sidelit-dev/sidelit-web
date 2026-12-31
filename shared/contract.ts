@@ -73,8 +73,6 @@ export interface ListedSession {
   parent?: ParentLink
   forkedFrom?: string
   hint?: LaunchHint
-  /** True for historical native logs whose turns ended without an explicit CLI success/failure verdict. */
-  nativeEnded?: boolean
   /** True when an Antigravity session has a companion `.system_generated/swarm/` directory. */
   hasSwarm?: boolean
   /** True when the session's final turn is still open (live or interrupted before final reply). */
@@ -209,6 +207,7 @@ export interface QuotaReport {
   }
   spendLimit?: QuotaSpendLimit
   note?: string
+  errorCode?: 'not_installed'
   error?: string
   checkedAt?: string
 }
@@ -296,7 +295,6 @@ export interface WebSettings {
 
 export interface Capabilities {
   localLogs: 'on' | 'off' | 'locked'
-  coreSettings: boolean
   externalSources: string[]
 }
 

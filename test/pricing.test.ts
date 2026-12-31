@@ -73,8 +73,8 @@ test('reported cost wins even at zero or with no rates, and incomplete native co
 })
 
 test('unknown vendors have no price, and sumUsage and cacheHitPercent handle edge cases cleanly', () => {
-  assert.equal(estimateCost({ inputTokens: 1, outputTokens: 1 }, 'unknown-model', 'unknown-agent'), null)
-  assert.equal(estimateCost(undefined, 'claude-opus-5-6', 'claude'), null)
+  assert.equal(estimateCost({ inputTokens: 1, outputTokens: 1 }, 'unknown-model'), null)
+  assert.equal(estimateCost(undefined, 'claude-opus-5-6'), null)
   assert.equal(cacheHitPercent({ inputTokens: 1000, outputTokens: 10 }), null)
   assert.equal(cacheHitPercent({ inputTokens: 1000, cachedInputTokens: 800, outputTokens: 10 }), 80)
   assert.equal(cacheHitPercent({ inputTokens: 1000, cachedInputTokens: 1200, outputTokens: 10 }), 100)
@@ -125,7 +125,7 @@ test('costStatement of no runs is empty, and runs without a known price still co
 test('unlisted models have no vendor fallback and statements distinguish unpriced runs from missing usage', () => {
   const usage = { inputTokens: 1_000_000, outputTokens: 0 }
   for (const model of ['argon', 'orchestrator', 'claude-unknown', 'third-party/gpt-6.3-astra', 'gemini-4', undefined]) {
-    for (const agent of ['claude', 'codex', 'agy']) assert.equal(estimateCost(usage, model, agent), null)
+    assert.equal(estimateCost(usage, model), null)
   }
   const session = { agent: 'agy', model: 'gemini-4-carbon' }
   const { total, agents } = costStatement([
@@ -172,15 +172,9 @@ test('model ID normalization handles effort, context, cloud prefix, and dated Cl
 
 test('claude-haiku-5-5 high tier (>100K prompt) bills at 5x list rates across fresh, cached, cache-write, and output', () => {
   const fresh = { inputTokens: 1_000_000, outputTokens: 0 }
-  assert.equal(estimateCost(fresh, 'claude-haiku-5-5', 'claude', 'high')?.usd, 0.5)
-  assert.equal(
-    estimateCost({ ...fresh, cachedInputTokens: 1_000_000 }, 'claude-haiku-5-5', 'claude', 'high')?.usd,
-    0.05,
-  )
-  assert.equal(
-    estimateCost({ inputTokens: 0, outputTokens: 1_000_000 }, 'claude-haiku-5-5', 'claude', 'high')?.usd,
-    2.5,
-  )
+  assert.equal(estimateCost(fresh, 'claude-haiku-5-5', 'high')?.usd, 0.5)
+  assert.equal(estimateCost({ ...fresh, cachedInputTokens: 1_000_000 }, 'claude-haiku-5-5', 'high')?.usd, 0.05)
+  assert.equal(estimateCost({ inputTokens: 0, outputTokens: 1_000_000 }, 'claude-haiku-5-5', 'high')?.usd, 2.5)
   // Cache-write tiers scale proportionally with the 5x base input rate ($0.50/M -> 5m: $0.625/M, 1h: $1.00/M).
   const mixed = {
     inputTokens: 1_000_000,
@@ -188,6 +182,6 @@ test('claude-haiku-5-5 high tier (>100K prompt) bills at 5x list rates across fr
     cacheWriteInputTokens: 1_000_000,
     cacheWrite1hInputTokens: 400_000,
   }
-  const mixedCost = estimateCost(mixed, 'claude-haiku-5-5', 'claude', 'high')?.usd
+  const mixedCost = estimateCost(mixed, 'claude-haiku-5-5', 'high')?.usd
   assert.ok(mixedCost !== undefined && Math.abs(mixedCost - (0.6 * 0.625 + 0.4 * 1.0)) < 1e-9, `got ${mixedCost}`)
 })

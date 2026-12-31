@@ -337,10 +337,8 @@ test('selfKey deduplicates sidelit sessions against native sessions, propagates 
         status: 'idle',
         createdAt: at(0),
         updatedAt: at(10),
-        turnsCount: 1,
         hasSwarm: true,
         openTurn: true,
-        nativeEnded: true,
       },
       // Standalone native session -> projected as origin: 'native' without canStop.
       {
@@ -354,12 +352,10 @@ test('selfKey deduplicates sidelit sessions against native sessions, propagates 
         status: 'idle',
         createdAt: at(2),
         updatedAt: at(20),
-        turnsCount: 3,
         usage: { inputTokens: 1000, outputTokens: 100 },
         forkedFrom: sharedSelfKey,
         hasSwarm: true,
         openTurn: true,
-        nativeEnded: true,
       },
     ],
   })
@@ -383,7 +379,6 @@ test('selfKey deduplicates sidelit sessions against native sessions, propagates 
   const native = byId.get(`nat-${nativeOnlyKey}`)
   assert.ok(native)
   assert.equal(native.origin, 'native')
-  assert.equal(native.nativeEnded, true)
   assert.equal(native.hasSwarm, true)
   assert.equal(native.openTurn, true)
   assert.equal(native.forkedFrom, sharedSelfKey)
@@ -571,9 +566,7 @@ test('headlessRoot native sessions merge into matching sidelit sessions with chi
         status: 'idle',
         createdAt: at(0),
         updatedAt: at(10),
-        turnsCount: 1,
         headlessRoot: true,
-        nativeEnded: true,
       },
       {
         id: `nat-${attachedChildKey}`,
@@ -585,8 +578,6 @@ test('headlessRoot native sessions merge into matching sidelit sessions with chi
         status: 'idle',
         createdAt: at(1),
         updatedAt: at(11),
-        turnsCount: 1,
-        nativeEnded: true,
       },
       {
         id: `nat-${orphanHeadlessKey}`,
@@ -597,9 +588,7 @@ test('headlessRoot native sessions merge into matching sidelit sessions with chi
         status: 'idle',
         createdAt: at(2),
         updatedAt: at(12),
-        turnsCount: 1,
         headlessRoot: true,
-        nativeEnded: true,
       },
       {
         id: `nat-${orphanChildKey}`,
@@ -611,8 +600,6 @@ test('headlessRoot native sessions merge into matching sidelit sessions with chi
         status: 'idle',
         createdAt: at(3),
         updatedAt: at(13),
-        turnsCount: 1,
-        nativeEnded: true,
       },
     ],
   }).list()
@@ -710,8 +697,6 @@ test('unowned sidelit sessions attribute via in-window shellLinks and transitive
         status: 'idle',
         createdAt: at(0),
         updatedAt: at(10),
-        turnsCount: 1,
-        nativeEnded: true,
       },
       // Native child of archived claude-c3d4e5f6 must also be transitively hidden!
       {
@@ -724,8 +709,6 @@ test('unowned sidelit sessions attribute via in-window shellLinks and transitive
         status: 'idle',
         createdAt: at(1),
         updatedAt: at(11),
-        turnsCount: 1,
-        nativeEnded: true,
       },
     ],
   }).list()

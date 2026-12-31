@@ -9,7 +9,9 @@ import test, { type TestContext } from 'node:test'
 import { HttpError } from '../server/errors.ts'
 import { createAppServer } from '../server/http.ts'
 import type { LocalLogsClient } from '../server/local-logs/client.ts'
+import { scanLocalLogs } from '../server/local-logs/scanner.ts'
 import { createLocalLogsService, type LocalLogsService } from '../server/local-logs/service.ts'
+import { readNativeSwarm } from '../server/local-logs/transcripts.ts'
 import type { SessionSource } from '../server/sessions.ts'
 import { saveSettings } from '../server/settings.ts'
 import { type SidelitRunner, sidelitEnvironment } from '../server/sidelit.ts'
@@ -89,7 +91,6 @@ function createFakeRunner(): SidelitRunner & { cleans: Array<{ days: number; dry
   ]
   return {
     cleans,
-    hasCore: () => true,
     getQuotaCache: () => ({}),
     help: async () => ({ configPath: path.join(os.tmpdir(), 'sidelit-web-no-such-config.json') }),
     list: async () => ({ sessions }),
@@ -191,7 +192,7 @@ test('HTTP server enforces Bearer auth on /api/bootstrap, /api/skill, and /api/s
   assert.equal(validAuth.status, 200)
   const boot = ((await validAuth.json()) as { result: Bootstrap }).result
   assert.equal(boot.engineVersion, '0.6.4')
-  assert.deepEqual(boot.capabilities, { localLogs: 'on', coreSettings: true, externalSources: [] })
+  assert.deepEqual(boot.capabilities, { localLogs: 'on', externalSources: [] })
 
   const mutatingRoutes = [
     { method: 'POST', path: '/api/doctor', body: '{}' },
@@ -389,10 +390,8 @@ test('GET /api/sessions projects sessions without canStop or nativeId, and nat-*
         status: 'idle',
         createdAt: ts,
         updatedAt: ts,
-        turnsCount: 1,
         hasSwarm: true,
         openTurn: true,
-        nativeEnded: true,
       },
     ],
     readTranscript: async (id) => {
@@ -773,4 +772,123 @@ test('SessionSource binds list, detail, and events to the same read-only CLI env
       ['x', 12, distro],
     ])
   }
+})
+
+test('GET /api/sessions/:id/swarm preserves SwarmPlan when goalTitle is empty and tasks/threads exist', async (t) => {
+  const nativeId = 'nat-0123456789abcdef'
+  const localLogs: LocalLogsService = {
+    getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
+    getNativeSessions: () => [],
+    readTranscript: async () => ({ events: [], detail: {} }),
+    readSwarm: async (id) => {
+      assert.equal(id, nativeId)
+      return {
+        plan: {
+          goalTitle: '',
+          tasks: { t1: 'Audit' },
+          threads: [{ id: 'th1', title: 'Track 1', tasks: ['t1'] }],
+        },
+        members: [],
+        posts: [],
+      }
+    },
+    onSettingsChanged: async () => {},
+    close: async () => {},
+  }
+
+  const { origin, token } = await startTestServer(t, { localLogs })
+  const res = await fetch(`${origin}/api/sessions/${nativeId}/swarm`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  assert.equal(res.status, 200)
+  const { result } = (await res.json()) as { ok: true; result: SwarmSnapshot | null }
+  assert.ok(result?.plan, 'expected plan to be preserved when goalTitle is empty')
+  assert.equal(result.plan.goalTitle, '')
+  assert.equal(result.plan.tasks.t1, 'Audit')
+  assert.equal(result.plan.threads.length, 1)
+  assert.deepEqual(result.plan.threads[0], { id: 'th1', title: 'Track 1', tasks: ['t1'] })
+})
+
+test('GET /api/sessions/:id/swarm preserves trailing ellipsis after single-pass truncation of oversized board.jsonl posts', async (t) => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'sidelit-web-swarm-trunc-'))
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }))
+
+  const agyRoot = path.join(tmp, 'agy')
+  const catalogPath = path.join(tmp, 'cache', 'catalog-v1.sqlite')
+  const convUuid = '81818181-1111-4000-8000-000000000001'
+  const ts = '2026-10-22T10:00:00.000Z'
+
+  const genDir = path.join(agyRoot, 'brain', convUuid, '.system_generated')
+  await fs.mkdir(path.join(genDir, 'logs'), { recursive: true })
+  await fs.mkdir(path.join(genDir, 'swarm'), { recursive: true })
+  await fs.writeFile(
+    path.join(genDir, 'logs', 'transcript.jsonl'),
+    `${JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      created_at: ts,
+      model: 'gemini-4-neon',
+      content: 'Done.',
+      tool_calls: [],
+      input_tokens: 100,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+    })}\n`,
+    'utf8',
+  )
+  await fs.writeFile(
+    path.join(genDir, 'swarm', 'board.jsonl'),
+    `${JSON.stringify({ seq: 1, agent: 'worker', text: 'a'.repeat(40_000), time: ts })}\n`,
+    'utf8',
+  )
+
+  const roots = { agy: [{ dir: agyRoot }] }
+  const snapshot = scanLocalLogs({ roots, catalogPath })
+  const session = snapshot.sessions[0]
+  assert.ok(session)
+
+  const localLogs: LocalLogsService = {
+    getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
+    getNativeSessions: () => snapshot.sessions,
+    readTranscript: async () => ({ events: [], detail: {} }),
+    readSwarm: async (id) => readNativeSwarm(id, { roots, catalogPath }),
+    onSettingsChanged: async () => {},
+    close: async () => {},
+  }
+
+  const { origin, token } = await startTestServer(t, { localLogs })
+  const res = await fetch(`${origin}/api/sessions/${session.id}/swarm`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  assert.equal(res.status, 200)
+  const { result } = (await res.json()) as { ok: true; result: SwarmSnapshot | null }
+  assert.equal(result?.posts.length, 1)
+  const postText = result.posts[0].text
+  assert.ok(postText.length <= 32768, `expected post.text.length <= 32768, got ${postText.length}`)
+  assert.equal(postText.endsWith('…'), true, 'expected truncated swarm post to preserve trailing ellipsis')
+})
+
+test('GET /api/sessions/:id maps structured local-logs error codes to 404 and 403 without English regexes', async (t) => {
+  const missingId = 'nat-0123456789abcdef'
+  const blockedId = 'nat-fedcba9876543210'
+  const localLogs: LocalLogsService = {
+    getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
+    getNativeSessions: () => [],
+    readTranscript: async (id) => {
+      if (id === missingId) throw Object.assign(new Error('Opaque missing key'), { code: 'not_found' })
+      if (id === blockedId) throw Object.assign(new Error('Boundary blocked'), { code: 'forbidden' })
+      return { events: [], detail: {} }
+    },
+    readSwarm: async () => null,
+    onSettingsChanged: async () => {},
+    close: async () => {},
+  }
+
+  const { origin, token } = await startTestServer(t, { localLogs })
+  const headers = { Authorization: `Bearer ${token}` }
+
+  const notFoundRes = await fetch(`${origin}/api/sessions/${missingId}`, { headers })
+  assert.equal(notFoundRes.status, 404)
+
+  const forbiddenRes = await fetch(`${origin}/api/sessions/${blockedId}`, { headers })
+  assert.equal(forbiddenRes.status, 403)
 })

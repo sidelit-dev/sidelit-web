@@ -1,4 +1,5 @@
 // Safe Markdown rendering; wide tables scroll inside their own container, code blocks copy, and internal links route cleanly.
+import type { Session } from '@shared/contract.ts'
 import { ArrowUpRight, Copy, LayoutGrid } from 'lucide-react'
 import { isValidElement, memo, type ReactNode, useMemo } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
@@ -68,11 +69,13 @@ export const Markdown = memo(function Markdown({
   text,
   onCopy,
   onOpenLink,
+  subSessions,
   className = '',
 }: {
   text: string
   onCopy: OnCopy
   onOpenLink?: OnOpenLink
+  subSessions?: ReadonlyMap<string, Session>
   className?: string
 }) {
   const components = useMemo<Components>(
@@ -108,6 +111,29 @@ export const Markdown = memo(function Markdown({
           </a>
         )
       },
+      code: ({ node: _, className: codeClass, children, ...props }) => {
+        if (!codeClass && subSessions && onOpenLink && typeof children === 'string' && !children.includes('\n')) {
+          const raw = children.trim()
+          const matched = raw ? subSessions.get(raw.toLowerCase()) : undefined
+          if (matched) {
+            return (
+              <button
+                type="button"
+                onClick={() => onOpenLink(`conversation://${matched.selfKey ?? matched.id}`)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-[5px] border border-[var(--line-strong)] bg-[var(--surface)] px-1.5 py-[0.5px] align-baseline font-mono text-[0.86em] text-[var(--ink)] transition-colors hover:border-[var(--select)] hover:bg-[var(--raised)]"
+              >
+                {matched.status !== 'idle' && <i className="led size-[5px]!" />}
+                <span>{raw}</span>
+              </button>
+            )
+          }
+        }
+        return (
+          <code {...props} className={codeClass}>
+            {children}
+          </code>
+        )
+      },
       table: ({ node: _, ...props }) => (
         <div className="table-scroll quiet-scroll">
           <table {...props} />
@@ -115,7 +141,7 @@ export const Markdown = memo(function Markdown({
       ),
       pre: ({ children }) => <CodeBlock onCopy={onCopy}>{children}</CodeBlock>,
     }),
-    [onCopy, onOpenLink],
+    [onCopy, onOpenLink, subSessions],
   )
   return (
     <div className={`md-prose min-w-0 ${className}`}>

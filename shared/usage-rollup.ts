@@ -15,8 +15,7 @@ const dateFormatters = new Map<string, Intl.DateTimeFormat>()
 /** Distinguishes API requests logged natively by CLIs from coarse `sidelit` user turns. */
 export type UsageMeasurement = 'requests' | 'turns'
 
-export interface DailyAgentUsage {
-  agent: Agent
+export interface UsageMetrics {
   inputTokens: number
   freshInputTokens: number
   cachedInputTokens: number
@@ -31,56 +30,26 @@ export interface DailyAgentUsage {
   cacheSavingsUsd: number
 }
 
-export interface DailyUsageRow {
+export interface DailyAgentUsage extends UsageMetrics {
+  agent: Agent
+}
+
+export interface DailyUsageRow extends UsageMetrics {
   /** Local calendar date (`YYYY-MM-DD`) in the effective IANA timezone. */
   date: string
   byAgent: Partial<Record<Agent, DailyAgentUsage>>
-  inputTokens: number
-  freshInputTokens: number
-  cachedInputTokens: number
-  cacheWriteInputTokens: number
-  cacheWrite1hInputTokens: number
-  outputTokens: number
-  totalTokens: number
-  requests: number
-  unpricedRequests: number
-  usd: number
-  uncachedUsd: number
-  cacheSavingsUsd: number
 }
 
-export interface ModelUsageSummary {
+export interface ModelUsageSummary extends Omit<UsageMetrics, 'usd' | 'uncachedUsd'> {
   agent: Agent
   model: string
-  inputTokens: number
-  freshInputTokens: number
-  cachedInputTokens: number
-  cacheWriteInputTokens: number
-  cacheWrite1hInputTokens: number
-  outputTokens: number
-  totalTokens: number
-  requests: number
-  unpricedRequests: number
   /** Estimated or CLI-reported USD total, or `null` when every item for this model was unpriced. */
   usd: number | null
   uncachedUsd: number | null
-  cacheSavingsUsd: number
 }
 
-export interface UsageTotals {
-  inputTokens: number
-  freshInputTokens: number
-  cachedInputTokens: number
-  cacheWriteInputTokens: number
-  cacheWrite1hInputTokens: number
-  outputTokens: number
-  totalTokens: number
-  requests: number
+export interface UsageTotals extends UsageMetrics {
   activeDays: number
-  unpricedRequests: number
-  usd: number
-  uncachedUsd: number
-  cacheSavingsUsd: number
 }
 
 export interface UsageRollup {
@@ -255,13 +224,8 @@ function addPricedBucket(acc: MetricAccumulator, priced: PricedBucket): void {
   }
 }
 
-function cacheSavingsOf(acc: MetricAccumulator): number {
-  return Math.max(0, acc.comparableUncachedUsd - acc.comparableListUsd)
-}
-
-function toDailyAgentUsage(agent: Agent, acc: MetricAccumulator): DailyAgentUsage {
+function metricsOf(acc: MetricAccumulator): UsageMetrics {
   return {
-    agent,
     inputTokens: acc.inputTokens,
     freshInputTokens: acc.freshInputTokens,
     cachedInputTokens: acc.cachedInputTokens,
@@ -273,32 +237,28 @@ function toDailyAgentUsage(agent: Agent, acc: MetricAccumulator): DailyAgentUsag
     unpricedRequests: acc.unpricedRequests,
     usd: acc.usd,
     uncachedUsd: acc.uncachedUsd,
-    cacheSavingsUsd: cacheSavingsOf(acc),
+    cacheSavingsUsd: Math.max(0, acc.comparableUncachedUsd - acc.comparableListUsd),
   }
+}
+
+function toDailyAgentUsage(agent: Agent, acc: MetricAccumulator): DailyAgentUsage {
+  return { agent, ...metricsOf(acc) }
 }
 
 function toModelSummary(agent: Agent, model: string, acc: MetricAccumulator): ModelUsageSummary {
   const allUnpriced = acc.pricedRequests === 0 && acc.unpricedRequests > 0
+  const metrics = metricsOf(acc)
   return {
+    ...metrics,
     agent,
     model,
-    inputTokens: acc.inputTokens,
-    freshInputTokens: acc.freshInputTokens,
-    cachedInputTokens: acc.cachedInputTokens,
-    cacheWriteInputTokens: acc.cacheWriteInputTokens,
-    cacheWrite1hInputTokens: acc.cacheWrite1hInputTokens,
-    outputTokens: acc.outputTokens,
-    totalTokens: acc.totalTokens,
-    requests: acc.requests,
-    unpricedRequests: acc.unpricedRequests,
-    usd: allUnpriced ? null : acc.usd,
-    uncachedUsd: acc.hasUncachedBaseline ? acc.uncachedUsd : null,
-    cacheSavingsUsd: cacheSavingsOf(acc),
+    usd: allUnpriced ? null : metrics.usd,
+    uncachedUsd: acc.hasUncachedBaseline ? metrics.uncachedUsd : null,
   }
 }
 
 function priceBucket(bucket: UsageBucket): PricedBucket {
-  const { usage, model, agent, tier } = bucket
+  const { usage, model, tier } = bucket
   const cached = Math.min(usage.inputTokens, usage.cachedInputTokens ?? 0)
   const writes = Math.min(Math.max(0, usage.inputTokens - cached), usage.cacheWriteInputTokens ?? 0)
   const writes1h = Math.min(writes, usage.cacheWrite1hInputTokens ?? 0)
@@ -312,7 +272,7 @@ function priceBucket(bucket: UsageBucket): PricedBucket {
     writes1h,
     totalTokens: usage.inputTokens + usage.outputTokens,
     requests,
-    cost: estimateCost(usage, model, agent, tier),
+    cost: estimateCost(usage, model, tier),
   }
 }
 
@@ -406,18 +366,7 @@ export function rollupUsage(buckets: readonly UsageBucket[], options: RollupOpti
       return {
         date,
         byAgent,
-        inputTokens: entry.total.inputTokens,
-        freshInputTokens: entry.total.freshInputTokens,
-        cachedInputTokens: entry.total.cachedInputTokens,
-        cacheWriteInputTokens: entry.total.cacheWriteInputTokens,
-        cacheWrite1hInputTokens: entry.total.cacheWrite1hInputTokens,
-        outputTokens: entry.total.outputTokens,
-        totalTokens: entry.total.totalTokens,
-        requests: entry.total.requests,
-        unpricedRequests: entry.total.unpricedRequests,
-        usd: entry.total.usd,
-        uncachedUsd: entry.total.uncachedUsd,
-        cacheSavingsUsd: cacheSavingsOf(entry.total),
+        ...metricsOf(entry.total),
       }
     })
 
@@ -449,19 +398,8 @@ export function rollupUsage(buckets: readonly UsageBucket[], options: RollupOpti
     byAgent,
     byModel,
     totals: {
-      inputTokens: grandTotal.inputTokens,
-      freshInputTokens: grandTotal.freshInputTokens,
-      cachedInputTokens: grandTotal.cachedInputTokens,
-      cacheWriteInputTokens: grandTotal.cacheWriteInputTokens,
-      cacheWrite1hInputTokens: grandTotal.cacheWrite1hInputTokens,
-      outputTokens: grandTotal.outputTokens,
-      totalTokens: grandTotal.totalTokens,
-      requests: grandTotal.requests,
+      ...metricsOf(grandTotal),
       activeDays,
-      unpricedRequests: grandTotal.unpricedRequests,
-      usd: grandTotal.usd,
-      uncachedUsd: grandTotal.uncachedUsd,
-      cacheSavingsUsd: cacheSavingsOf(grandTotal),
     },
   }
 }

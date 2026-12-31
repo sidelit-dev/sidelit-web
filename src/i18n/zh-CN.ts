@@ -106,6 +106,8 @@ const zhCN: Record<MessageKey, Message> = {
   'rail.filterAttention': '仅看需关注',
   'rail.working': '正在工作…',
   'rail.quiet': '静默 {age}',
+  'sub.running': '运行中',
+  'sub.openInRail': '在协作栏中打开',
   'swarm.goal': '目标',
   'swarm.threads': { other: '{n} 分组' },
   'swarm.members': { other: '{n} 名成员' },

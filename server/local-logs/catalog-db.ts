@@ -350,19 +350,29 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
     }
   }
 
+  const upsertFileRow = (file: FileRow): void => {
+    deleteFileChildren(file.fileKey)
+    upsertFileStmt.run(
+      file.fileKey,
+      file.agent,
+      file.env,
+      file.filePath,
+      file.mtimeMs,
+      file.size,
+      file.parserVer,
+      file.rowsWithoutTokens,
+      file.earliestMs,
+      file.sessionHash,
+      file.forkedFromHash,
+    )
+  }
+
   return {
     begin(): void {
       db.exec('BEGIN')
     },
     commit(): void {
       db.exec('COMMIT')
-    },
-    rollback(): void {
-      try {
-        db.exec('ROLLBACK')
-      } catch {
-        // Ignore if no active transaction.
-      }
     },
 
     loadFiles(): Map<string, FileRow> {
@@ -393,20 +403,7 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
       conv: StoredConversation | null,
       shellLinks: StoredShellLink[],
     ): void {
-      deleteFileChildren(file.fileKey)
-      upsertFileStmt.run(
-        file.fileKey,
-        file.agent,
-        file.env,
-        file.filePath,
-        file.mtimeMs,
-        file.size,
-        file.parserVer,
-        file.rowsWithoutTokens,
-        file.earliestMs,
-        file.sessionHash,
-        file.forkedFromHash,
-      )
+      upsertFileRow(file)
       for (const rec of records) {
         insertClaudeStmt.run(
           file.fileKey,
@@ -432,20 +429,7 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
       conv: StoredConversation | null,
       shellLinks: StoredShellLink[],
     ): void {
-      deleteFileChildren(file.fileKey)
-      upsertFileStmt.run(
-        file.fileKey,
-        file.agent,
-        file.env,
-        file.filePath,
-        file.mtimeMs,
-        file.size,
-        file.parserVer,
-        file.rowsWithoutTokens,
-        file.earliestMs,
-        file.sessionHash,
-        file.forkedFromHash,
-      )
+      upsertFileRow(file)
       for (const ev of events) {
         insertCodexStmt.run(
           file.fileKey,
@@ -470,20 +454,7 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
       conv: StoredConversation | null,
       shellLinks: StoredShellLink[],
     ): void {
-      deleteFileChildren(file.fileKey)
-      upsertFileStmt.run(
-        file.fileKey,
-        file.agent,
-        file.env,
-        file.filePath,
-        file.mtimeMs,
-        file.size,
-        file.parserVer,
-        file.rowsWithoutTokens,
-        file.earliestMs,
-        file.sessionHash,
-        file.forkedFromHash,
-      )
+      upsertFileRow(file)
       for (const b of buckets) {
         insertAgyStmt.run(
           file.fileKey,
@@ -501,20 +472,7 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
     },
 
     saveMetaTitlesFile(file: FileRow, items: StoredMetaTitle[]): void {
-      deleteFileChildren(file.fileKey)
-      upsertFileStmt.run(
-        file.fileKey,
-        file.agent,
-        file.env,
-        file.filePath,
-        file.mtimeMs,
-        file.size,
-        file.parserVer,
-        0,
-        null,
-        null,
-        null,
-      )
+      upsertFileRow(file)
       for (const item of items) {
         insertMetaStmt.run(
           file.fileKey,
@@ -733,7 +691,6 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
 export type CatalogDb = {
   begin(): void
   commit(): void
-  rollback(): void
   loadFiles(): Map<string, FileRow>
   saveClaudeFile(
     file: FileRow,

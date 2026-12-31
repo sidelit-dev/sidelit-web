@@ -107,6 +107,8 @@ const en = {
   'rail.filterAttention': 'Attention only',
   'rail.working': 'Working…',
   'rail.quiet': 'Quiet {age}',
+  'sub.running': 'Running',
+  'sub.openInRail': 'Open in collaboration rail',
   'swarm.goal': 'Goal',
   'swarm.threads': { one: '{n} thread', other: '{n} threads' },
   'swarm.members': { one: '{n} member', other: '{n} members' },

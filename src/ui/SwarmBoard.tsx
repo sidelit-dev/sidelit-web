@@ -1,5 +1,5 @@
 // Read-only Swarm shared message board: collapsible goal/threads, live-verified member chips, and #seq editorial ledger.
-import type { Session, SwarmMember, SwarmPost, SwarmSnapshot } from '@shared/contract.ts'
+import type { Session, SwarmMember, SwarmPlan, SwarmPost, SwarmSnapshot } from '@shared/contract.ts'
 import { Check, ChevronDown, ChevronRight, Target } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
 import { Fragment, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -172,6 +172,59 @@ function MemberStatus({ session }: { session?: Session }) {
   return null
 }
 
+function hasSwarmPlan(plan?: SwarmPlan): plan is SwarmPlan {
+  return Boolean(
+    plan && (plan.goalTitle || plan.goalLine || plan.threads.length > 0 || Object.keys(plan.tasks).length > 0),
+  )
+}
+
+/** Collapsible goal & thread summary strip shared by the Swarm Board and Collaboration Stream. */
+export function SwarmGoalStrip({ plan, fallbackTitle }: { plan?: SwarmPlan; fallbackTitle?: string }) {
+  const [goalOpen, setGoalOpen] = useState(false)
+  if (!hasSwarmPlan(plan)) return null
+  const title = plan.goalTitle || fallbackTitle || t('swarm.goal')
+  const expandable = Boolean(plan.goalLine || plan.threads.length > 0)
+  return (
+    <div className="shrink-0 border-b border-[var(--line)] bg-[var(--inset)]">
+      <button
+        type="button"
+        disabled={!expandable}
+        aria-expanded={expandable ? goalOpen : undefined}
+        onClick={() => expandable && setGoalOpen((prev) => !prev)}
+        className="flex w-full items-center gap-2 px-3.5 py-2 text-left text-[12px] text-[var(--ink-2)] enabled:cursor-pointer enabled:hover:bg-[var(--hover)]"
+      >
+        <Target size={12} className="shrink-0 text-[var(--ink-3)]" aria-hidden="true" />
+        <strong className="min-w-0 flex-1 truncate font-medium text-[var(--ink)]">{title}</strong>
+        {expandable && (
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--ink-4)]">
+            {plan.threads.length > 0 && t('swarm.threads', { n: plan.threads.length })}
+            {goalOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          </span>
+        )}
+      </button>
+      {goalOpen && expandable && (
+        <div className="border-t border-[var(--line)] px-3.5 pt-2 pb-2.5 text-[11.5px] text-[var(--ink-3)]">
+          {plan.goalLine && <p className="leading-[1.45] text-[var(--ink-2)]">{plan.goalLine}</p>}
+          {plan.threads.length > 0 && (
+            <ul className="mt-2 flex flex-col gap-1.5">
+              {plan.threads.map((thread) => (
+                <li key={thread.id} className="flex items-baseline gap-2">
+                  <span className="font-medium text-[var(--ink-2)]">{thread.title}</span>
+                  {thread.tasks.length > 0 && (
+                    <span className="truncate font-mono text-[10.5px] text-[var(--ink-4)]">
+                      {thread.tasks.join(', ')}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function ModalSidebar({
   swarm,
   findSession,
@@ -182,15 +235,18 @@ function ModalSidebar({
   onSelectSession: (session: Session) => void
 }) {
   const { plan, members } = swarm
+  const showPlan = hasSwarmPlan(plan)
   return (
     <aside className="quiet-scroll flex min-h-0 flex-col gap-4 overflow-y-auto border-r border-[var(--line)] bg-[var(--inset)] p-3.5">
-      {plan && (
+      {showPlan && (
         <section>
           <h3 className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.02em] text-[var(--ink-3)] uppercase">
             <Target size={12} aria-hidden="true" />
             {t('swarm.goal')}
           </h3>
-          <p className="text-[12.5px] leading-[1.45] font-medium text-[var(--ink)]">{plan.goalTitle}</p>
+          <p className="text-[12.5px] leading-[1.45] font-medium text-[var(--ink)]">
+            {plan.goalTitle || swarm.title || t('swarm.goal')}
+          </p>
           {plan.goalLine && <p className="mt-1 text-[12px] leading-[1.45] text-[var(--ink-3)]">{plan.goalLine}</p>}
         </section>
       )}
@@ -293,7 +349,6 @@ export function SwarmBoard({
   onRetry,
   onOpenLink,
 }: SwarmBoardProps) {
-  const [goalOpen, setGoalOpen] = useState(false)
   const [membersExpanded, setMembersExpanded] = useState(false)
   const [focusedSeq, setFocusedSeq] = useState<number | null>(null)
   const [farFromBottom, setFarFromBottom] = useState(false)
@@ -428,52 +483,13 @@ export function SwarmBoard({
   }
 
   const { plan } = swarm
-  const expandableGoal = Boolean(plan && (plan.goalLine || plan.threads.length > 0))
   const overflowCount = Math.max(0, sortedMembers.length - MAX_COLLAPSED_CHIPS)
   const visibleMembers =
     membersExpanded || overflowCount === 0 ? sortedMembers : sortedMembers.slice(0, MAX_COLLAPSED_CHIPS)
 
   const ledger = (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      {!modal && plan?.goalTitle && (
-        <div className="shrink-0 border-b border-[var(--line)] bg-[var(--inset)]">
-          <button
-            type="button"
-            disabled={!expandableGoal}
-            aria-expanded={expandableGoal ? goalOpen : undefined}
-            onClick={() => expandableGoal && setGoalOpen((prev) => !prev)}
-            className="flex w-full items-center gap-2 px-3.5 py-2 text-left text-[12px] text-[var(--ink-2)] enabled:cursor-pointer enabled:hover:bg-[var(--hover)]"
-          >
-            <Target size={12} className="shrink-0 text-[var(--ink-3)]" aria-hidden="true" />
-            <strong className="min-w-0 flex-1 truncate font-medium text-[var(--ink)]">{plan.goalTitle}</strong>
-            {expandableGoal && (
-              <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--ink-4)]">
-                {plan.threads.length > 0 && t('swarm.threads', { n: plan.threads.length })}
-                {goalOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-              </span>
-            )}
-          </button>
-          {goalOpen && expandableGoal && (
-            <div className="border-t border-[var(--line)] px-3.5 pt-2 pb-2.5 text-[11.5px] text-[var(--ink-3)]">
-              {plan.goalLine && <p className="leading-[1.45] text-[var(--ink-2)]">{plan.goalLine}</p>}
-              {plan.threads.length > 0 && (
-                <ul className="mt-2 flex flex-col gap-1.5">
-                  {plan.threads.map((thread) => (
-                    <li key={thread.id} className="flex items-baseline gap-2">
-                      <span className="font-medium text-[var(--ink-2)]">{thread.title}</span>
-                      {thread.tasks.length > 0 && (
-                        <span className="truncate font-mono text-[10.5px] text-[var(--ink-4)]">
-                          {thread.tasks.join(', ')}
-                        </span>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+      {!modal && <SwarmGoalStrip plan={plan} fallbackTitle={swarm.title} />}
 
       {!modal && sortedMembers.length > 0 && (
         <div

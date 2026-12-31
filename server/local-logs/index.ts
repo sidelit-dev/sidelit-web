@@ -3,6 +3,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AGENTS, type Agent, type WslTarget } from '../../shared/contract.ts'
 import { LOCAL_LOGS_PROTOCOL_VERSION, type LocalLogsRequest, type LocalLogsResponse } from '../../shared/local-logs.ts'
+import { LocalLogsError } from './errors.ts'
 import { scanLocalLogs } from './scanner.ts'
 import { readNativeSwarm, readNativeTranscript } from './transcripts.ts'
 
@@ -77,7 +78,7 @@ function parseRequest(raw: unknown): { ok: true; request: LocalLogsRequest } | {
 export function handleLocalLogsRequest(raw: unknown): LocalLogsResponse {
   const parsed = parseRequest(raw)
   if (!parsed.ok) {
-    return { version: LOCAL_LOGS_PROTOCOL_VERSION, ok: false, error: parsed.error }
+    return { version: LOCAL_LOGS_PROTOCOL_VERSION, ok: false, error: parsed.error, code: 'bad_request' }
   }
   const req = parsed.request
   try {
@@ -104,10 +105,12 @@ export function handleLocalLogsRequest(raw: unknown): LocalLogsResponse {
       data: readNativeTranscript(req.publicId, { wslTargets: req.wslTargets }),
     }
   } catch (err) {
+    const code = err instanceof LocalLogsError ? err.code : undefined
     return {
       version: LOCAL_LOGS_PROTOCOL_VERSION,
       ok: false,
       error: err instanceof Error ? err.message : String(err),
+      ...(code ? { code } : {}),
     }
   }
 }
@@ -126,6 +129,7 @@ async function runStdio(): Promise<void> {
       version: LOCAL_LOGS_PROTOCOL_VERSION,
       ok: false,
       error: `Invalid JSON request: ${err instanceof Error ? err.message : String(err)}`,
+      code: 'bad_request',
     }
   }
   process.stdout.write(`${JSON.stringify(response)}\n`)

@@ -1,6 +1,5 @@
 // The only module that runs sidelit.mjs, wsl.mjs, and tools/install.mjs: fixed commands in, plain --json results or HttpErrors out.
 import { type ChildProcess, spawn } from 'node:child_process'
-import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -18,6 +17,7 @@ import type {
   SkillTargetStatus,
 } from '../shared/contract.ts'
 import { HttpError } from './errors.ts'
+import { identityDigest } from './identity.ts'
 import type { SessionSource } from './sessions.ts'
 
 const DEFAULT_TIMEOUT_MS = 20_000
@@ -55,10 +55,6 @@ interface InstallerStatusTarget {
 interface InstallerStatusResult {
   bundledVersion: string
   targets: InstallerStatusTarget[]
-}
-
-function ownerDigest(raw: string): string {
-  return crypto.hash('sha256', `sidelit-owner-v1:${raw}`).slice(0, 16)
 }
 
 function pathKey(dir: string): string {
@@ -224,7 +220,7 @@ function normalizeListedSession(raw: ListedSession & { nativeId?: unknown }): Li
   const { nativeId, ...rest } = raw
   if (typeof rest.selfKey === 'string' && rest.selfKey) return rest
   if (typeof nativeId === 'string' && nativeId.length > 0) {
-    return { ...rest, selfKey: ownerDigest(nativeId) }
+    return { ...rest, selfKey: identityDigest(nativeId) }
   }
   return rest
 }
@@ -313,7 +309,11 @@ export function createSidelitRunner({
     const report: QuotaReport = envelope.ok
       ? (envelope.result?.quotas?.[0] ?? { ok: false, error: 'Empty quota response.' })
       : { ok: false, error: envelope.error.message }
-    return { ...report, missing: NOT_INSTALLED.test(report.error ?? ''), checkedAt: new Date().toISOString() }
+    return {
+      ...report,
+      missing: report.errorCode === 'not_installed' || NOT_INSTALLED.test(report.error ?? ''),
+      checkedAt: new Date().toISOString(),
+    }
   }
 
   const requireInstallScript = (): string => {
@@ -392,8 +392,6 @@ export function createSidelitRunner({
   }
 
   return {
-    hasCore: (): boolean => Boolean(sidelitPath),
-
     /** Includes where the core config lives and what is wrong with it. */
     help: (env?: Record<string, string>) => run<{ configPath: string; configError?: string }>(['help'], { env }),
 

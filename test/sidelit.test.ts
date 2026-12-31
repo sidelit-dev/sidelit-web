@@ -43,6 +43,18 @@ if (args[0] === 'help' && args.includes('--json')) {
   process.exit(0)
 }
 
+if (args[0] === 'quota' && args.includes('--json')) {
+  process.stdout.write(
+    JSON.stringify({
+      ok: true,
+      result: {
+        quotas: [{ agent: args[1] || 'codex', ok: false, errorCode: 'not_installed', error: 'binary absent' }],
+      },
+    }),
+  )
+  process.exit(0)
+}
+
 process.stdout.write(JSON.stringify({ ok: true, result: {} }))
 `
 
@@ -151,4 +163,17 @@ test('spawning bin/sidelit-web.ts inside a nested SIDELIT_SESSION exits non-zero
 
   assert.notEqual(code, 0, 'nested SIDELIT_SESSION must exit non-zero')
   assert.match(`${stdout}\n${stderr}`, /SIDELIT_SESSION|nested|session/i)
+})
+
+test('quota recognizes structured errorCode "not_installed" without matching English error text', async (t) => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sidelit-web-quota-'))
+  t.after(() => fs.rm(tempRoot, { recursive: true, force: true }))
+
+  const fakeBin = path.join(tempRoot, 'fake-sidelit.mjs')
+  await fs.writeFile(fakeBin, FAKE_SIDELIT_SOURCE, 'utf8')
+
+  const runner = createSidelitRunner({ sidelitPath: fakeBin })
+  const report = await runner.quota('codex')
+  assert.equal(report.ok, false)
+  assert.equal(report.missing, true)
 })

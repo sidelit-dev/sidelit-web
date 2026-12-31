@@ -1046,8 +1046,6 @@ test('LocalLogsService auto-continues partial scans, revokes WSL targets, and ab
             status: 'idle',
             createdAt: '2026-10-12T00:00:00.000Z',
             updatedAt: '2026-10-12T00:00:00.000Z',
-            turnsCount: 1,
-            nativeEnded: true,
           },
         ]
       : [],
@@ -1873,4 +1871,208 @@ test('unparented Antigravity transcripts under antigravity-cli are flagged headl
     snapshot.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
     400,
   )
+})
+
+test('readNativeSwarm truncates oversized board.jsonl posts within 32768 chars while preserving trailing ellipsis', (t) => {
+  const tmp = makeTempDir(t)
+  const agyRoot = path.join(tmp, 'agy')
+  const catalogPath = path.join(tmp, 'cache', 'swarm-trunc.sqlite')
+  const convUuid = '82828282-1111-4000-8000-000000000001'
+  const ts = '2026-10-22T11:00:00.000Z'
+
+  const genDir = path.join(agyRoot, 'brain', convUuid, '.system_generated')
+  writeJsonl(path.join(genDir, 'logs', 'transcript.jsonl'), [
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: ts,
+      model: 'gemini-4-neon',
+      content: 'Done.',
+      tool_calls: [],
+      input_tokens: 100,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+    },
+  ])
+  writeJsonl(path.join(genDir, 'swarm', 'board.jsonl'), [
+    { seq: 1, agent: 'worker', text: 'a'.repeat(40_000), time: ts },
+  ])
+
+  const roots = { agy: [{ dir: agyRoot }] }
+  const snapshot = scanLocalLogs({ roots, catalogPath })
+  const session = snapshot.sessions.find((s) => s.selfKey === expectedOwnerKey(convUuid))
+  assert.ok(session)
+
+  const swarm = readNativeSwarm(session.id, { roots, catalogPath })
+  assert.equal(swarm?.posts.length, 1)
+  const postText = swarm.posts[0].text
+  assert.ok(postText.length <= 32768, `expected post.text.length <= 32768, got ${postText.length}`)
+  assert.equal(postText.endsWith('…'), true, 'expected truncated swarm post to preserve trailing ellipsis')
+})
+
+test('scanLocalLogs skips re-reading unchanged Antigravity annotations/*.pbtxt files on cache hit', (t) => {
+  const tmp = makeTempDir(t)
+  const agyRoot = path.join(tmp, 'agy')
+  const catalogPath = path.join(tmp, 'cache', 'pbtxt-cache.sqlite')
+  const convUuid = '83838383-1111-4000-8000-000000000001'
+  const ts = '2026-10-22T12:00:00.000Z'
+
+  const annDir = path.join(agyRoot, 'annotations')
+  fs.mkdirSync(annDir, { recursive: true })
+  fs.writeFileSync(path.join(annDir, `${convUuid}.pbtxt`), 'title: "Cached Annotation"\n', 'utf8')
+  writeJsonl(path.join(agyRoot, 'brain', convUuid, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: ts,
+      model: 'gemini-4-neon',
+      content: 'Done.',
+      tool_calls: [],
+      input_tokens: 100,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+    },
+  ])
+
+  const roots = { agy: [{ dir: agyRoot }] }
+  const first = scanLocalLogs({ roots, catalogPath })
+  assert.equal(first.sessions.find((s) => s.selfKey === expectedOwnerKey(convUuid))?.title, 'Cached Annotation')
+
+  const readSpy = t.mock.method(fs, 'readFileSync')
+  const second = scanLocalLogs({ roots, catalogPath })
+  assert.equal(second.sessions.find((s) => s.selfKey === expectedOwnerKey(convUuid))?.title, 'Cached Annotation')
+
+  const pbtxtReads = readSpy.mock.calls.filter((call) => String(call.arguments[0]).endsWith('.pbtxt'))
+  assert.equal(
+    pbtxtReads.length,
+    0,
+    `expected zero .pbtxt fs.readFileSync calls on unchanged second scan, got ${pbtxtReads.length}`,
+  )
+})
+
+test('Claude equal-output streaming frames tie-break on higher inputTokens identically in scanLocalLogs and readNativeTranscript', (t) => {
+  const tmp = makeTempDir(t)
+  const claudeRoot = path.join(tmp, 'claude')
+  const catalogPath = path.join(tmp, 'cache', 'claude-tiebreak.sqlite')
+  const sessionUuid = '84848484-1111-4000-8000-000000000001'
+  const ts1 = '2026-10-22T13:00:00.000Z'
+  const ts2 = '2026-10-22T13:00:02.000Z'
+  const ts3 = '2026-10-22T13:00:03.000Z'
+
+  writeJsonl(path.join(claudeRoot, 'projects', 'proj-tie', `${sessionUuid}.jsonl`), [
+    {
+      type: 'user',
+      timestamp: ts1,
+      sessionId: sessionUuid,
+      cwd: '/repo',
+      message: { role: 'user', content: 'Check tie-break parity' },
+    },
+    {
+      type: 'assistant',
+      timestamp: ts2,
+      sessionId: sessionUuid,
+      requestId: 'req-tie-1',
+      message: {
+        id: 'msg-tie-1',
+        model: 'claude-sonnet-5-6',
+        content: [{ type: 'text', text: 'Working...' }],
+        usage: { input_tokens: 500, output_tokens: 10 },
+      },
+    },
+    {
+      type: 'assistant',
+      timestamp: ts3,
+      sessionId: sessionUuid,
+      requestId: 'req-tie-1',
+      message: {
+        id: 'msg-tie-1',
+        model: 'claude-sonnet-5-6',
+        content: [{ type: 'text', text: 'Done.' }],
+        usage: { input_tokens: 100, output_tokens: 10 },
+      },
+    },
+  ])
+
+  const roots = { claude: [{ dir: claudeRoot }] }
+  const snapshot = scanLocalLogs({ roots, catalogPath })
+  assert.equal(snapshot.buckets.length, 1)
+  assert.equal(snapshot.buckets[0].usage.inputTokens, 500)
+
+  const session = snapshot.sessions.find((s) => s.selfKey === expectedOwnerKey(sessionUuid))
+  assert.ok(session)
+  assert.equal(session.usage?.inputTokens, 500)
+
+  const transcript = readNativeTranscript(session.id, { roots, catalogPath })
+  const turnEnd = transcript.events.find((ev) => ev.type === 'turn_end')
+  assert.ok(turnEnd && turnEnd.type === 'turn_end')
+  assert.equal(turnEnd.usage?.inputTokens, 500)
+})
+
+test('child shell command referencing an older active parent UUID in a scratch path never inverts or cycles parent lineage', (t) => {
+  const tmp = makeTempDir(t)
+  const agyRoot = path.join(tmp, 'agy')
+  const catalogPath = path.join(tmp, 'cache', 'shell-inversion.sqlite')
+  const parentUuid = '85858585-1111-4000-8000-000000000001'
+  const childUuid = '85858585-1111-4000-8000-000000000002'
+  const t0 = '2026-10-20T10:00:00.000Z'
+  const t1 = '2026-10-22T11:00:00.000Z'
+  const t2 = '2026-10-22T12:00:00.000Z'
+
+  const parentGenDir = path.join(agyRoot, 'brain', parentUuid, '.system_generated')
+  writeJsonl(path.join(parentGenDir, 'logs', 'transcript.jsonl'), [
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: t0,
+      model: 'gemini-4-neon',
+      content: 'Starting coordinator work.',
+      tool_calls: [],
+      input_tokens: 100,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+    },
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: t2,
+      model: 'gemini-4-neon',
+      content: 'Still active after child ran.',
+      tool_calls: [],
+      input_tokens: 100,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+    },
+  ])
+
+  fs.mkdirSync(path.join(parentGenDir, 'subagents'), { recursive: true })
+  fs.writeFileSync(
+    path.join(parentGenDir, 'subagents', 'sub-1.json'),
+    JSON.stringify({ conversationId: childUuid, subagentDescriptor: { role: 'Verifier' } }),
+    'utf8',
+  )
+
+  writeJsonl(path.join(agyRoot, 'brain', childUuid, '.system_generated', 'logs', 'transcript.jsonl'), [
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: t1,
+      model: 'gemini-4-neon',
+      content: 'Checking scratch script.',
+      tool_calls: [
+        {
+          id: 'tc-inv-1',
+          name: 'run_command',
+          args: { CommandLine: `agy --version && node /tmp/brain/${parentUuid}/scratch/check.mjs` },
+        },
+      ],
+      input_tokens: 80,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+    },
+  ])
+
+  const snapshot = scanLocalLogs({ roots: { agy: [{ dir: agyRoot }] }, catalogPath })
+  const bySelfKey = new Map(snapshot.sessions.map((s) => [s.selfKey, s]))
+
+  const parent = bySelfKey.get(expectedOwnerKey(parentUuid))
+  const child = bySelfKey.get(expectedOwnerKey(childUuid))
+  assert.ok(parent, 'parent session must remain present in snapshot.sessions')
+  assert.ok(child, 'child session must remain present in snapshot.sessions')
+  assert.equal(parent.parent, undefined, 'parent must remain a top-level root and never invert into a shell child')
+  assert.deepEqual(child.parent, { selfKey: expectedOwnerKey(parentUuid), via: 'subagent' })
 })

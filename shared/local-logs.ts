@@ -11,8 +11,11 @@ import type {
 } from './contract.ts'
 
 export const LOCAL_LOGS_PROTOCOL_VERSION = 4 as const
+/** Single-request prompt token threshold above which Haiku switches to high-tier pricing. */
+export const HAIKU_HIGH_TIER_TOKENS = 100_000
 /** Present only when a single request exceeds a tiered model prompt threshold (e.g., Haiku >100K). */
 export type PriceTier = 'high'
+export type LocalLogsErrorCode = 'not_found' | 'forbidden' | 'bad_request'
 
 export interface UsageBucket {
   slot: number // Math.floor(epochMs / 900_000)
@@ -59,7 +62,6 @@ export interface ListedNativeSession {
   status: 'running' | 'idle'
   createdAt: string
   updatedAt: string
-  turnsCount: number
   usage?: Usage
   parent?: ParentLink
   forkedFrom?: string
@@ -67,7 +69,6 @@ export interface ListedNativeSession {
   hasSwarm?: boolean
   openTurn?: boolean
   headlessRoot?: boolean
-  nativeEnded: boolean
 }
 
 export interface LocalLogsSnapshot {
@@ -119,4 +120,4 @@ export type LocalLogsResponse =
   | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: true; op: 'scan'; data: LocalLogsSnapshot }
   | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: true; op: 'transcript'; data: NativeTranscript }
   | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: true; op: 'swarm'; data: SwarmSnapshot | null }
-  | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: false; error: string }
+  | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: false; error: string; code?: LocalLogsErrorCode }

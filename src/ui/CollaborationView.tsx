@@ -61,8 +61,8 @@ function collectSessionMap(session: MainSession): Map<string, Session> {
   const map = new Map<string, Session>()
   const add = (item?: Session) => {
     if (!item) return
-    if (item.selfKey) map.set(item.selfKey, item)
-    map.set(item.id, item)
+    if (item.selfKey) map.set(item.selfKey.toLowerCase(), item)
+    map.set(item.id.toLowerCase(), item)
   }
   add(session.root)
   for (const round of session.rounds) {
@@ -108,7 +108,7 @@ function CoordinatorWorkbench(
   const findSession = useCallback(
     (selfKey?: string): Session | undefined => {
       if (!selfKey) return undefined
-      const direct = localMap.get(selfKey)
+      const direct = localMap.get(selfKey.toLowerCase())
       if (direct) return direct
       for (const main of allSessions) {
         if (main.root?.selfKey === selfKey || main.root?.id === selfKey) return main.root
@@ -169,7 +169,7 @@ function CoordinatorWorkbench(
       if (href.startsWith('conversation://')) {
         const key = href.slice('conversation://'.length).split(/[/?#]/)[0]?.trim()
         if (!key) return false
-        const local = localMap.get(key)
+        const local = localMap.get(key.toLowerCase())
         if (local && sessionKey(local) !== rootKey) {
           pushTrail({ session: local })
           return true
@@ -191,6 +191,8 @@ function CoordinatorWorkbench(
     },
     [localMap, rootKey, pushTrail, openRail, allSessions, session.key, onSelectKey, findSession],
   )
+
+  const openSubSession = useCallback((sub: Session) => pushTrail({ session: sub }), [pushTrail])
 
   const openRoundFromTelemetry = useCallback(
     (round: Round) => {
@@ -262,9 +264,11 @@ function CoordinatorWorkbench(
           now={now}
           reads={reads}
           logs={logs}
+          subSessions={localMap}
           onLoad={onLoad}
           onCopy={onCopy}
           onOpenLink={onOpenLink}
+          onOpenSubSession={openSubSession}
         />
       </Suspense>
 

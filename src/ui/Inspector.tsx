@@ -4,7 +4,7 @@ import { type Round, type Run, sessionKey, sessionRuns } from '@shared/main-sess
 import { cacheHitPercent } from '@shared/pricing.ts'
 import { ChevronDown, ChevronUp, Copy, GitBranch, Maximize2, Minimize2, X } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
-import { Fragment, type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react'
+import { Fragment, type ReactNode, useEffect, useId, useMemo } from 'react'
 import { currentLocale, t } from '../i18n'
 import {
   agentDisplayName,
@@ -17,13 +17,13 @@ import {
 } from '../store/format'
 import type { AppStore } from '../store/useAppStore'
 import { ChatThread } from './ChatThread'
+import { useModalDialog } from './hooks'
 import { AgentMark } from './icons'
 import { Dot, EnvTag, IconButton, StatusMark, Usd } from './kit'
 import type { OnOpenLink } from './Markdown'
 
 /** Holding an arrow key passes many rounds; only the one it rests on is read. */
 const LOAD_DELAY_MS = 120
-const LEAVE: KeyframeAnimationOptions = { duration: 140, easing: 'ease-in', fill: 'forwards' }
 
 interface InspectorProps extends Pick<AppStore['collaboration'], 'now' | 'reads' | 'logs' | 'onLoad' | 'onCopy'> {
   round: Round
@@ -155,56 +155,19 @@ export function Inspector(props: InspectorProps) {
   const kind = kindOf(round)
   const titleId = useId()
   const still = useReducedMotion()
-  const dialog = useRef<HTMLDialogElement>(null)
-  const frame = useRef<HTMLDivElement>(null)
-  const scrim = useRef<HTMLDivElement>(null)
-  const heading = useRef<HTMLHeadingElement>(null)
-  const leaving = useRef(false)
+  const { dialog, frame, scrim, heading, leave, lower } = useModalDialog<HTMLHeadingElement>({
+    modal,
+    dockable,
+    onModal,
+    onClose,
+    still,
+  })
 
   // Lazily load ONLY the currently selected conversation, never eagerly fetching every peer in the round.
   useEffect(() => {
     const timer = setTimeout(() => onLoad(run.session), LOAD_DELAY_MS)
     return () => clearTimeout(timer)
   }, [run.session, onLoad])
-
-  // One element serves both places. As a modal it traps focus and makes the page behind inert; docked, it is
-  // opened by its attribute, because show() would pull the focus out of the stream.
-  useLayoutEffect(() => {
-    const element = dialog.current
-    if (!element) return
-    if (!modal) {
-      element.open = true
-      return () => {
-        element.open = false
-      }
-    }
-    element.showModal()
-    heading.current?.focus()
-    return () => element.close()
-  }, [modal])
-
-  /** Lets the modal fade before what follows takes it away. */
-  const leave = async (act: () => void) => {
-    if (leaving.current) return
-    leaving.current = true
-    try {
-      if (modal) {
-        const exits = still
-          ? []
-          : [
-              frame.current?.animate({ opacity: 0, transform: 'scale(0.985)' }, LEAVE),
-              scrim.current?.animate({ opacity: 0 }, LEAVE),
-            ]
-        await Promise.allSettled(exits.map((exit) => exit?.finished))
-        dialog.current?.close()
-        for (const exit of exits) exit?.cancel()
-      }
-      act()
-    } finally {
-      leaving.current = false
-    }
-  }
-  const lower = () => leave(dockable ? () => onModal(false) : onClose)
 
   return (
     <dialog
@@ -295,9 +258,11 @@ export function RootConversationPane({
   now,
   reads,
   logs,
+  subSessions,
   onLoad,
   onCopy,
   onOpenLink,
+  onOpenSubSession,
 }: {
   root: Session
   title: string
@@ -307,13 +272,20 @@ export function RootConversationPane({
   now: number
   reads: AppStore['collaboration']['reads']
   logs: AppStore['collaboration']['logs']
+  subSessions?: ReadonlyMap<string, Session>
   onLoad: AppStore['collaboration']['onLoad']
   onCopy: AppStore['collaboration']['onCopy']
   onOpenLink?: OnOpenLink
+  onOpenSubSession?: (session: Session) => void
 }) {
   const key = sessionKey(root)
   const runs = useMemo(() => sessionRuns(root), [root])
   const lastRun = runs.at(-1)
+  const hasLiveSub = useMemo(() => {
+    if (!subSessions) return false
+    for (const s of subSessions.values()) if (s !== root && s.status !== 'idle') return true
+    return false
+  }, [subSessions, root])
 
   useEffect(() => {
     onLoad(root)
@@ -322,6 +294,7 @@ export function RootConversationPane({
   if (!lastRun) return null
   const log = logs[key]
   const latestContext = log?.turns.at(-1)?.context ?? lastRun.context
+  const threadNow = root.status !== 'idle' || hasLiveSub ? now : 0
 
   if (compactHeader) {
     return (
@@ -359,10 +332,14 @@ export function RootConversationPane({
             opened={lastRun}
             read={reads[key]}
             log={log}
-            now={root.status === 'idle' ? 0 : now}
+            reads={reads}
+            logs={logs}
+            subSessions={subSessions}
+            now={threadNow}
             onLoad={onLoad}
             onCopy={onCopy}
             onOpenLink={onOpenLink}
+            onOpenSubSession={onOpenSubSession}
           />
         </div>
         <SessionFacts
@@ -418,10 +395,14 @@ export function RootConversationPane({
             opened={lastRun}
             read={reads[key]}
             log={log}
-            now={root.status === 'idle' ? 0 : now}
+            reads={reads}
+            logs={logs}
+            subSessions={subSessions}
+            now={threadNow}
             onLoad={onLoad}
             onCopy={onCopy}
             onOpenLink={onOpenLink}
+            onOpenSubSession={onOpenSubSession}
           />
           <SessionFacts
             run={lastRun}

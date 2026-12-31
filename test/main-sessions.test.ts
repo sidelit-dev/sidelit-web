@@ -79,7 +79,6 @@ test('standalone native session produces a MainSession with root set and empty r
     title: 'Direct Claude Refactor',
     branch: 'feat/native',
     model: 'claude-opus-5-6',
-    nativeEnded: true,
   })
 
   const mains = buildMainSessions([native])
@@ -98,7 +97,6 @@ test('coordinator native root attaches proven children and avoids double-countin
     selfKey: rootKey,
     title: 'Release v0.2.0 Orchestrator',
     model: 'claude-opus-5-6',
-    nativeEnded: true,
   })
   // Same-vendor subagent child whose cost is already inside rootNative's whole-tree costUsd.
   const claudeSubagent = session('nat-cccc3333dddd4444', 'claude', [turn(1, 2, 'Explore files.')], {
@@ -106,7 +104,6 @@ test('coordinator native root attaches proven children and avoids double-countin
     selfKey: 'cccc3333dddd4444',
     parent: { selfKey: rootKey, via: 'subagent' },
     model: 'claude-sonnet-5-6',
-    nativeEnded: true,
   })
   // Cross-vendor sidelit child billed independently ($8 for 1M gpt-6.3-astra input).
   const codexChild = session('x-1', 'codex', [turn(1, 3, 'Audit security.')], {
@@ -137,7 +134,6 @@ test('multi-depth lineage rolls 3-level trees into one MainSession, strips \\\\?
     cwd: '\\\\?\\C:\\Users\\dev\\my-app',
     title: 'Swarm Coordinator',
     model: 'claude-opus-5-6',
-    nativeEnded: true,
   })
   const worker = session(`nat-${workerKey}`, 'claude', [turn(1, 2, 'Build feature')], {
     origin: 'native',
@@ -145,7 +141,6 @@ test('multi-depth lineage rolls 3-level trees into one MainSession, strips \\\\?
     cwd: '\\\\?\\C:\\Users\\dev\\my-app',
     parent: { selfKey: rootKey, via: 'subagent' },
     model: 'claude-sonnet-5-6',
-    nativeEnded: true,
   })
   const helper = session(
     `nat-${helperKey}`,
@@ -183,7 +178,6 @@ test('multi-depth lineage rolls 3-level trees into one MainSession, strips \\\\?
     origin: 'native',
     selfKey: 'deadbeef00001111',
     cwd: '\\\\?\\D:\\Work\\Demo',
-    nativeEnded: true,
   })
   const [withProjectMain] = buildMainSessions([untitledWithProject])
   assert.equal(withProjectMain.title.startsWith('nat-'), false)
@@ -194,7 +188,6 @@ test('multi-depth lineage rolls 3-level trees into one MainSession, strips \\\\?
     origin: 'native',
     selfKey: 'deadbeef00002222',
     cwd: '',
-    nativeEnded: true,
   })
   const [noCwdMain] = buildMainSessions([untitledNoCwd])
   assert.equal(noCwdMain.title.startsWith('nat-'), false)
@@ -336,35 +329,30 @@ test('Codex Desktop and Antigravity scratch directories group into a single empt
       selfKey: '1000000000000001',
       cwd: 'C:\\Users\\dev\\Documents\\Codex\\2026-08-30\\new-chat',
       title: 'Quick chat',
-      nativeEnded: true,
     }),
     session('nat-1000000000000002', 'codex', [turn(1, 10, 'Another quick')], {
       origin: 'native',
       selfKey: '1000000000000002',
       cwd: '/Users/dev/Documents/Codex/2026-09-12/run-a-quick-round-of-item',
       title: 'Another quick',
-      nativeEnded: true,
     }),
     session('nat-1000000000000003', 'agy', [turn(1, 20, 'Playground')], {
       origin: 'native',
       selfKey: '1000000000000003',
       cwd: '/home/dev/.gemini/antigravity/playground/demo-slug',
       title: 'Playground',
-      nativeEnded: true,
     }),
     session('nat-1000000000000004', 'agy', [turn(1, 30, 'Scratch')], {
       origin: 'native',
       selfKey: '1000000000000004',
       cwd: 'C:\\Users\\dev\\.gemini\\antigravity\\scratch',
       title: 'Scratch',
-      nativeEnded: true,
     }),
     session('nat-1000000000000005', 'claude', [turn(1, 40, 'Real repo')], {
       origin: 'native',
       selfKey: '1000000000000005',
       cwd: '/repo/real-project',
       title: 'Real repo',
-      nativeEnded: true,
     }),
   ])
 

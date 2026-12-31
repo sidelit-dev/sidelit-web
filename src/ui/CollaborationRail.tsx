@@ -13,32 +13,30 @@ import { describeCall } from '@shared/tool-calls.ts'
 import {
   ChevronDown,
   ChevronLeft,
-  ChevronRight,
   ChevronUp,
   CircleAlert,
   Maximize2,
   Minimize2,
   PanelRightClose,
-  Target,
   X,
 } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
-import { type MouseEvent, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type MouseEvent, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { currentLocale, t } from '../i18n'
 import { agentDisplayName, compactModel, durationMs, formatAge, formatDuration, runStatus } from '../store/format'
 import type { AppStore } from '../store/useAppStore'
 import type { LogEntry, SwarmEntry } from '../store/useTranscripts'
 import { ChatThread } from './ChatThread'
 import { EffortGauge } from './EffortGauge'
+import { useModalDialog } from './hooks'
 import { SessionFacts } from './Inspector'
 import { AgentMark } from './icons'
 import { IconButton, StatusMark, Usd } from './kit'
 import { cardTitle, threadRounds } from './LedgerRound'
 import type { OnOpenLink } from './Markdown'
-import { SwarmBoard } from './SwarmBoard'
+import { SwarmBoard, SwarmGoalStrip } from './SwarmBoard'
 
 const LOAD_DELAY_MS = 120
-const LEAVE: KeyframeAnimationOptions = { duration: 140, easing: 'ease-in', fill: 'forwards' }
 
 export type RailView = 'stream' | 'board'
 
@@ -276,14 +274,15 @@ export function CollaborationRail(props: CollaborationRailProps) {
 
   const [filterLive, setFilterLive] = useState(false)
   const [filterAttention, setFilterAttention] = useState(false)
-  const [goalOpen, setGoalOpen] = useState(false)
   const titleId = useId()
   const still = useReducedMotion()
-  const dialog = useRef<HTMLDialogElement>(null)
-  const frame = useRef<HTMLDivElement>(null)
-  const scrim = useRef<HTMLDivElement>(null)
-  const heading = useRef<HTMLDivElement>(null)
-  const leaving = useRef(false)
+  const { dialog, frame, scrim, heading, lower } = useModalDialog<HTMLDivElement>({
+    modal,
+    dockable,
+    onModal,
+    onClose: onCollapse,
+    still,
+  })
 
   const swarm = swarmEntry?.data
   const hasRounds = session.rounds.length > 0
@@ -298,43 +297,6 @@ export function CollaborationRail(props: CollaborationRailProps) {
     const timer = setTimeout(() => onLoad(topTrail.session), LOAD_DELAY_MS)
     return () => clearTimeout(timer)
   }, [topTrail, onLoad])
-
-  // One dialog element serves both docked rail and expanded modal so scroll positions survive transitions.
-  useLayoutEffect(() => {
-    const element = dialog.current
-    if (!element) return
-    if (!modal) {
-      element.open = true
-      return () => {
-        element.open = false
-      }
-    }
-    element.showModal()
-    heading.current?.focus()
-    return () => element.close()
-  }, [modal])
-
-  const leave = async (act: () => void) => {
-    if (leaving.current) return
-    leaving.current = true
-    try {
-      if (modal) {
-        const exits = still
-          ? []
-          : [
-              frame.current?.animate({ opacity: 0, transform: 'scale(0.985)' }, LEAVE),
-              scrim.current?.animate({ opacity: 0 }, LEAVE),
-            ]
-        await Promise.allSettled(exits.map((exit) => exit?.finished))
-        dialog.current?.close()
-        for (const exit of exits) exit?.cancel()
-      }
-      act()
-    } finally {
-      leaving.current = false
-    }
-  }
-  const lower = () => leave(dockable ? () => onModal(false) : onCollapse)
 
   const liveCount = useMemo(() => {
     let count = 0
@@ -392,9 +354,6 @@ export function CollaborationRail(props: CollaborationRailProps) {
       : view === 'board'
         ? t('rail.board')
         : t('rail.stream')
-
-  const plan = swarm?.plan
-  const expandableGoal = Boolean(plan && (plan.goalLine || plan.threads.length > 0))
 
   const lowerRef = useRef<() => Promise<void>>(async () => {})
   lowerRef.current = lower
@@ -611,45 +570,7 @@ export function CollaborationRail(props: CollaborationRailProps) {
 
         {/* Pane A: Compact Collaboration Stream (kept mounted behind trail to preserve scroll position) */}
         <div className={!topTrail && view === 'stream' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          {plan?.goalTitle && (
-            <div className="shrink-0 border-b border-[var(--line)] bg-[var(--inset)]">
-              <button
-                type="button"
-                disabled={!expandableGoal}
-                aria-expanded={expandableGoal ? goalOpen : undefined}
-                onClick={() => expandableGoal && setGoalOpen((prev) => !prev)}
-                className="flex w-full items-center gap-2 px-3.5 py-2 text-left text-[12px] text-[var(--ink-2)] enabled:cursor-pointer enabled:hover:bg-[var(--hover)]"
-              >
-                <Target size={12} className="shrink-0 text-[var(--ink-3)]" aria-hidden="true" />
-                <strong className="min-w-0 flex-1 truncate font-medium text-[var(--ink)]">{plan.goalTitle}</strong>
-                {expandableGoal && (
-                  <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--ink-4)]">
-                    {plan.threads.length > 0 && t('swarm.threads', { n: plan.threads.length })}
-                    {goalOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                  </span>
-                )}
-              </button>
-              {goalOpen && expandableGoal && (
-                <div className="border-t border-[var(--line)] px-3.5 pt-2 pb-2.5 text-[11.5px] text-[var(--ink-3)]">
-                  {plan.goalLine && <p className="leading-[1.45] text-[var(--ink-2)]">{plan.goalLine}</p>}
-                  {plan.threads.length > 0 && (
-                    <ul className="mt-2 flex flex-col gap-1">
-                      {plan.threads.map((thread) => (
-                        <li key={thread.id} className="truncate">
-                          <span className="font-medium text-[var(--ink-2)]">{thread.title}</span>
-                          {thread.tasks.length > 0 && (
-                            <span className="ml-1.5 font-mono text-[10.5px] text-[var(--ink-4)]">
-                              {thread.tasks.join(', ')}
-                            </span>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+          <SwarmGoalStrip plan={swarm?.plan} fallbackTitle={swarm?.title} />
 
           <div className="quiet-scroll flex min-h-0 flex-1 flex-col gap-[9px] overflow-y-auto p-3">
             {cards.map((cardRounds) => {

@@ -35,7 +35,7 @@ const RATES = new Map<string, [input: number, cached: number, output: number]>([
   ['claude-haiku-4-5', [1, 0.1, 5]],
 ])
 
-// Single-request prompt-tier overrides (e.g. Haiku >100K input tokens billed at 5x).
+// Single-request prompt-tier overrides (e.g. Haiku > HAIKU_HIGH_TIER_TOKENS input tokens billed at 5x).
 const HIGH_TIER_RATES = new Map<string, [input: number, cached: number, output: number]>([
   ['claude-haiku-5-5', [0.5, 0.05, 2.5]],
 ])
@@ -96,7 +96,6 @@ export function sumUsage(list: Array<Usage | undefined>): Usage | null {
 export function estimateCost(
   usage: Usage | null | undefined,
   model: string | undefined,
-  _agent?: string,
   tier?: PriceTier,
 ): { usd: number; uncachedUsd: number | null; label: string } | null {
   if (!usage) return null

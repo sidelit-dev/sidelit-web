@@ -1,8 +1,9 @@
 // Shared building blocks for every page: page frame, controls, states, and amounts.
 import type { Session } from '@shared/contract.ts'
-import { Check, CircleAlert, CircleStop, Minus } from 'lucide-react'
+import { Check, CircleAlert, CircleStop, Copy, Minus } from 'lucide-react'
 import { motion } from 'motion/react'
-import { type ButtonHTMLAttributes, type ReactNode, useCallback, useId, useSyncExternalStore } from 'react'
+import { type ButtonHTMLAttributes, type ReactNode, useCallback, useId, useState, useSyncExternalStore } from 'react'
+import { t } from '../i18n'
 import { distroOf, formatUsd, type Status } from '../store/format'
 
 export function Page({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
@@ -143,4 +144,18 @@ export function Button({ className = '', ...props }: ButtonProps) {
 
 export function IconButton({ title, className = '', ...props }: ButtonProps & { title: string }) {
   return <button type="button" title={title} aria-label={title} className={`nav-icon ${className}`} {...props} />
+}
+
+export function CopyReply({ text, onCopy }: { text: string; onCopy: (text: string, done: string) => void }) {
+  const [copied, setCopied] = useState(false)
+  const copy = () => {
+    onCopy(text, t('session.replyCopied'))
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1400)
+  }
+  return (
+    <IconButton title={t(copied ? 'session.replyCopied' : 'session.copyReply')} onClick={copy} className="mt-1 -ml-1.5">
+      {copied ? <Check size={14} /> : <Copy size={14} />}
+    </IconButton>
+  )
 }

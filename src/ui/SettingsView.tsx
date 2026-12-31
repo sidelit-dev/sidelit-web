@@ -17,6 +17,7 @@ import type { AppStore } from '../store/useAppStore'
 import { useCoreConfig } from '../store/useCoreConfig'
 import { type Editor, useSave } from '../store/useSave'
 import { EffortGauge, isKnownEffort } from './EffortGauge'
+import { useOutsideDismiss } from './hooks'
 import { AgentMark } from './icons'
 import { Button, IconButton, Page, Segmented } from './kit'
 
@@ -147,21 +148,7 @@ function ComboField({
   const root = useRef<HTMLDivElement>(null)
   const listId = useId()
 
-  useEffect(() => {
-    if (!open) return
-    const dismiss = (event: PointerEvent) => {
-      if (!root.current?.contains(event.target as Node)) setOpen(false)
-    }
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false)
-    }
-    document.addEventListener('pointerdown', dismiss)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('pointerdown', dismiss)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [open])
+  useOutsideDismiss(open, root, () => setOpen(false))
 
   const choose = (next: string) => {
     setOpen(false)
@@ -779,9 +766,9 @@ export function SettingsView(props: SettingsViewProps) {
     <Page title={t('nav.settings')}>
       <div className="grid max-w-[820px] grid-cols-[minmax(0,1fr)] gap-[14px]">
         <SkillSection {...props} />
-        {props.capabilities.coreSettings && <CoreSection {...props} />}
+        <CoreSection {...props} />
         <PreferencesSection {...props} />
-        {props.capabilities.coreSettings && <CleanupSection {...props} />}
+        <CleanupSection {...props} />
       </div>
     </Page>
   )

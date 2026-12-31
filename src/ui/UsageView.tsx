@@ -2,10 +2,11 @@
 import { AGENTS, type Agent, type Capabilities } from '@shared/contract.ts'
 import type { DailyAgentUsage, DailyUsageRow, ModelUsageSummary, UsageMeasurement } from '@shared/usage-rollup.ts'
 import { Check, ChevronDown, Globe, RefreshCw, Settings2 } from 'lucide-react'
-import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { type ReactNode, useId, useMemo, useRef, useState } from 'react'
 import { currentLocale, t } from '../i18n'
 import { agentDisplayName, compactModel, compactNumber, formatClock, formatUsd, shortAgentName } from '../store/format'
 import type { UsageStore, UsageTimeframe } from '../store/useUsage'
+import { useOutsideDismiss } from './hooks'
 import { AgentMark } from './icons'
 import { Button, Dot, Page, Segmented, Usd } from './kit'
 
@@ -20,7 +21,8 @@ const AGENT_COLOR: Record<Agent, string> = {
   agy: 'var(--agy)',
 }
 
-const STACK_ORDER: readonly Agent[] = ['claude', 'codex', 'agy']
+const STACK_ORDER_RANK: Record<Agent, number> = { claude: 0, codex: 1, agy: 2 }
+const STACK_ORDER = [...AGENTS].sort((a, b) => STACK_ORDER_RANK[a] - STACK_ORDER_RANK[b]) satisfies readonly Agent[]
 
 const COMMON_TIMEZONES = [
   'UTC',
@@ -146,27 +148,10 @@ function TimeZonePicker({
 
   const invalidSelection = selection !== 'auto' && !isValidTimeZone(selection)
 
-  useEffect(() => {
-    if (!open) return
-    const onPointerDown = (event: PointerEvent) => {
-      if (!root.current?.contains(event.target as Node)) {
-        setOpen(false)
-        setQuery('')
-      }
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setOpen(false)
-        setQuery('')
-      }
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [open])
+  useOutsideDismiss(open, root, () => {
+    setOpen(false)
+    setQuery('')
+  })
 
   const filteredZones = useMemo(() => {
     const trimmed = query.trim().toLowerCase()

@@ -24,7 +24,6 @@ const BEFORE_START: Bootstrap = {
   platform: '',
   capabilities: {
     localLogs: 'off',
-    coreSettings: false,
     externalSources: [],
   },
   settings: {

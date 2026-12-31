@@ -1,5 +1,5 @@
 // Project and session navigation, vendor filter pills, workspace search, preferences, and footer shortcuts.
-import type { Agent } from '@shared/contract.ts'
+import { AGENTS, type Agent } from '@shared/contract.ts'
 import { type MainSession, needsAttention, type Project, type Round } from '@shared/main-sessions.ts'
 import {
   BarChart3,
@@ -30,7 +30,10 @@ import { Resizable } from './Resizable'
 const RECENT_LIMIT = 5
 const IDLE_COLLAPSE_MS = 14 * 24 * 60 * 60 * 1000
 const THEMES = ['system', 'light', 'dark'] as const
-const FILTER_AGENTS: readonly Agent[] = ['claude', 'codex', 'agy']
+const FILTER_AGENT_ORDER: Record<Agent, number> = { claude: 0, codex: 1, agy: 2 }
+const FILTER_AGENTS = [...AGENTS].sort(
+  (a, b) => FILTER_AGENT_ORDER[a] - FILTER_AGENT_ORDER[b],
+) satisfies readonly Agent[]
 
 // A search hit inside a session leads to the round that matched, or the root session itself.
 function matchSession(session: MainSession, query: string): { matched: boolean; round?: Round } {
@@ -77,7 +80,7 @@ function SessionRow({
   const single = session.rounds.length === 1
   const subject = single && !session.root ? session.rounds[0] : match
   const title = subject?.title || (session.title === session.project && session.subtitle) || session.title
-  const troubled = !session.root?.nativeEnded && needsAttention(session)
+  const troubled = !(session.root?.origin === 'native' && session.root.status === 'idle') && needsAttention(session)
   const leadAgent = session.root?.agent ?? (session.agents.length === 1 ? session.agents[0] : undefined)
   const branch = session.root?.branch
   const hasRounds = session.rounds.length > 0
