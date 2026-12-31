@@ -125,6 +125,20 @@ const forbiddenDeps = Object.keys(dependencies).filter((dep) => !ALLOWED_RUNTIME
 if (forbiddenDeps.length > 0) {
   errors.push(`package.json: extra runtime dependencies are forbidden (${forbiddenDeps.join(', ')})`)
 }
+const localDeps = Object.entries(dependencies).filter(([, spec]) => /^(?:file|link|workspace):/i.test(spec))
+if (localDeps.length > 0) {
+  errors.push(
+    `package.json: local filesystem runtime dependencies are forbidden (${localDeps.map(([k, v]) => `${k}=${v}`).join(', ')})`,
+  )
+}
+const lock = JSON.parse(read('package-lock.json')) as {
+  packages?: Record<string, { resolved?: string; link?: boolean }>
+}
+for (const [pkgPath, entry] of Object.entries(lock.packages ?? {})) {
+  if (pkgPath.startsWith('..') || entry.link || (entry.resolved && !/^https:\/\//.test(entry.resolved))) {
+    errors.push(`package-lock.json: local or linked entry "${pkgPath}" (${entry.resolved ?? 'link'}) is forbidden`)
+  }
+}
 
 const html = read('index.html')
 if (/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) || /<style\b/i.test(html) || /\son[a-z]+\s*=/i.test(html)) {
