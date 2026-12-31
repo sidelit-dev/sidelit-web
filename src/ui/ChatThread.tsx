@@ -1,22 +1,33 @@
-// One session as a chat: what the coordinator asked in each turn, what the agent did, and what it answered.
+// One read-only session thread with smart stick-to-bottom following, live step tracking, and internal link routing.
 import type { Session } from '@shared/contract.ts'
 import { type Run, sessionRuns } from '@shared/main-sessions.ts'
 import type { Turn } from '@shared/turns.ts'
-import { Check, ChevronDown, ChevronRight, Copy, GitBranch } from 'lucide-react'
+import { Activity, Check, ChevronDown, ChevronRight, Copy, GitBranch } from 'lucide-react'
 import { useReducedMotion } from 'motion/react'
-import { memo, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import {
+  type MouseEvent,
+  memo,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { t } from '../i18n'
 import { agentDisplayName, durationMs, formatCountdown, formatDuration, formatMoment, runStatus } from '../store/format'
 import type { LogEntry, ReadEntry } from '../store/useTranscripts'
 import { Collapsible, Disclosure } from './Collapsible'
 import { Button, IconButton, StatusMark } from './kit'
-import { StopButton } from './LedgerRound'
-import { Markdown, type OnCopy } from './Markdown'
+import { Markdown, type OnCopy, type OnOpenLink } from './Markdown'
 import { StepList } from './StepList'
 
 /** Four lines of a prompt. */
 const PROMPT_LIMIT = 88
 const SCROLL_MARGIN = 14
+const FOLLOW_THRESHOLD_PX = 24
+const JUMP_PILL_DISTANCE_PX = 280
 const COUNTDOWN_TICK_MS = 30_000
 const ISO_TIMESTAMP = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/g
 const QUOTA_RESET_HINT =
@@ -110,12 +121,14 @@ function ErrorDetail({ text, kind = '', className = '' }: { text: string; kind?:
 export interface ChatThreadProps {
   /** The run that was clicked; the thread shows its whole session. */
   opened: Run
+  /** Explicit historical turn number (< runs.length) to anchor to; omit to land at the latest bottom turn. */
+  openedTurn?: number
   read?: ReadEntry
   log?: LogEntry
   now: number
   onLoad: (session: Session, force?: boolean) => void
-  onStop?: (session: Session) => void
   onCopy: OnCopy
+  onOpenLink?: OnOpenLink
 }
 
 function CopyReply({ text, onCopy }: { text: string; onCopy: OnCopy }) {
@@ -141,17 +154,20 @@ const Skeleton = () => (
   </div>
 )
 
-interface WorkProps extends Pick<ChatThreadProps, 'read' | 'now' | 'onStop' | 'onCopy'> {
+interface WorkProps extends Pick<ChatThreadProps, 'read' | 'now' | 'onCopy' | 'onOpenLink'> {
   run: Run
   turn?: Turn
   replied: boolean
 }
 
+const isWakeupStep = (step: Turn['steps'][number]): boolean => step.kind === 'notice' && step.label === 'wakeup'
+
 /** Open while there is nothing else to read, folded once the reply speaks for it. */
-function Work({ run, turn, read, replied, now, onStop, onCopy }: WorkProps) {
+function Work({ run, turn, read, replied, now, onCopy, onOpenLink }: WorkProps) {
   const [picked, setPicked] = useState<boolean>()
-  const { running, session } = run
+  const { running } = run
   const open = picked ?? !replied
+  const hasWorkSteps = turn ? turn.steps.some((step) => !isWakeupStep(step)) : false
   const time = formatDuration(durationMs(run, now))
   const heading = running ? (
     <>
@@ -165,7 +181,7 @@ function Work({ run, turn, read, replied, now, onStop, onCopy }: WorkProps) {
   )
   return (
     <div className="relative mt-5">
-      {turn && (running || turn.steps.length > 0) ? (
+      {turn && (running || hasWorkSteps) ? (
         <Disclosure
           open={open}
           onToggle={setPicked}
@@ -176,21 +192,16 @@ function Work({ run, turn, read, replied, now, onStop, onCopy }: WorkProps) {
             </>
           }
         >
-          <StepList turn={turn} running={running} live={read?.data?.live} onCopy={onCopy} />
+          <StepList turn={turn} running={running} live={read?.data?.live} onCopy={onCopy} onOpenLink={onOpenLink} />
         </Disclosure>
       ) : (
         <p className="flex items-center gap-[7px] text-[13px] leading-[20px] text-[var(--ink-3)]">{heading}</p>
-      )}
-      {running && onStop && (
-        <span className="absolute -top-[2px] right-0">
-          <StopButton session={session} onStop={onStop} />
-        </span>
       )}
     </div>
   )
 }
 
-interface ChatTurnProps extends Pick<ChatThreadProps, 'read' | 'now' | 'onStop' | 'onCopy'> {
+interface ChatTurnProps extends Pick<ChatThreadProps, 'read' | 'now' | 'onCopy' | 'onOpenLink'> {
   run: Run
   turn?: Turn
   /** The log has not arrived yet, so a missing turn says nothing. */
@@ -202,16 +213,19 @@ interface ChatTurnProps extends Pick<ChatThreadProps, 'read' | 'now' | 'onStop' 
 
 /** Memoized, and handed a moving clock only while it runs, so finished turns sit out the live ticks. */
 const ChatTurn = memo(function ChatTurn(props: ChatTurnProps) {
-  const { run, turn, pending, read, error, anchor, now, onRetry, onStop, onCopy } = props
+  const { run, turn, pending, read, error, anchor, now, onRetry, onCopy, onOpenLink } = props
   const { running, tone } = run
   const status = runStatus(run)
   const saved = read?.data?.reply
   const reply = running ? '' : (saved?.turn === run.n && saved.text) || turn?.reply || ''
   const prompt = turn?.brief || run.brief || ''
+  const wakeups = (turn?.steps ?? []).filter((step): step is Extract<Turn['steps'][number], { kind: 'notice' }> =>
+    isWakeupStep(step),
+  )
 
   return (
     <section ref={anchor} aria-label={t('stage.turn', { n: run.n })} className="min-w-0 not-first:mt-[38px]">
-      {run.totalTurns > 1 && (
+      {run.totalTurns > 1 && prompt && (
         <p className="mx-1 mb-[6px] text-right text-[11.5px] text-[var(--ink-4)]">
           {t('stage.turn', { n: run.n })} · <time dateTime={run.startedAt}>{formatMoment(run.startedAt)}</time>
         </p>
@@ -219,13 +233,37 @@ const ChatTurn = memo(function ChatTurn(props: ChatTurnProps) {
       {prompt && (
         <div className="bubble">
           <Collapsible limit={PROMPT_LIMIT} more={t('chat.more')} less={t('chat.less')}>
-            <Markdown text={prompt} onCopy={onCopy} className="text-[13.5px]! leading-[1.55]! text-[var(--ink)]!" />
+            <Markdown
+              text={prompt}
+              onCopy={onCopy}
+              onOpenLink={onOpenLink}
+              className="text-[13.5px]! leading-[1.55]! text-[var(--ink)]!"
+            />
           </Collapsible>
         </div>
       )}
 
       <article aria-label={agentDisplayName(run.session.agent)} className="min-w-0">
-        <Work run={run} turn={turn} read={read} replied={Boolean(reply)} now={now} onStop={onStop} onCopy={onCopy} />
+        {wakeups.length > 0 && (
+          <div className="mt-3 flex flex-col gap-1.5">
+            {wakeups.map((wakeup, i) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: wakeups append in chronological order
+              <div key={`${wakeup.at}:${i}`} className="wakeup-strip">
+                <Activity size={12} className="shrink-0 text-[var(--ink-4)]" aria-hidden="true" />
+                <span className="min-w-0 truncate">{wakeup.text}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        <Work
+          run={run}
+          turn={turn}
+          read={read}
+          replied={Boolean(reply)}
+          now={now}
+          onCopy={onCopy}
+          onOpenLink={onOpenLink}
+        />
         {pending && !reply && !error && <Skeleton />}
         {error && (
           <div className="note mt-4 flex items-center justify-between gap-3" data-tone="bad">
@@ -247,6 +285,14 @@ const ChatTurn = memo(function ChatTurn(props: ChatTurnProps) {
                 <span className="h-px flex-1 bg-[var(--line)]" aria-hidden="true" />
                 <span>{t('chat.compacted')}</span>
                 <span className="h-px flex-1 bg-[var(--line)]" aria-hidden="true" />
+              </div>
+            )
+          }
+          if (notice.kind === 'wakeup') {
+            return (
+              <div key={key} className="wakeup-strip mt-3">
+                <Activity size={12} className="shrink-0 text-[var(--ink-4)]" aria-hidden="true" />
+                <span className="min-w-0 truncate">{notice.text}</span>
               </div>
             )
           }
@@ -278,7 +324,7 @@ const ChatTurn = memo(function ChatTurn(props: ChatTurnProps) {
         )}
         {reply && (
           <>
-            <Markdown text={reply} onCopy={onCopy} className="mt-[22px]" />
+            <Markdown text={reply} onCopy={onCopy} onOpenLink={onOpenLink} className="mt-[22px]" />
             <CopyReply text={reply} onCopy={onCopy} />
           </>
         )}
@@ -308,7 +354,7 @@ function nativeRuns(session: Session, turns: Turn[]): Run[] {
   return sessionRuns({ ...session, turns: summaries }).map((run) => ({ ...run, session }))
 }
 
-export function ChatThread({ opened, read, log, now, onLoad, onStop, onCopy }: ChatThreadProps) {
+export function ChatThread({ opened, openedTurn, read, log, now, onLoad, onCopy, onOpenLink }: ChatThreadProps) {
   const { session } = opened
   const runs = useMemo(
     () =>
@@ -320,43 +366,176 @@ export function ChatThread({ opened, read, log, now, onLoad, onStop, onCopy }: C
   const retry = useCallback(() => onLoad(session, true), [session, onLoad])
   const still = useReducedMotion()
   const scroller = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
   const target = useRef<HTMLElement>(null)
-  const settled = useRef(false)
   const loaded = Boolean(log)
-  const [measured, setMeasured] = useState<boolean | null>(null)
+  const followLatest = openedTurn === undefined || openedTurn >= runs.length
 
-  // Opens at the clicked turn, and returns to it once full texts replace the excerpts above. The state change
-  // lands together with the prompts' own measurements, so the offset is read after they are cut.
-  useLayoutEffect(() => setMeasured(loaded), [loaded])
-  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the layout above the turn has changed
+  const lastRun = runs.at(-1)
+  const isRunning = lastRun?.running === true
+  const totalSteps = useMemo(() => (log?.turns ?? []).reduce((sum, turn) => sum + turn.steps.length, 0), [log])
+  const totalStepsRef = useRef(totalSteps)
+  totalStepsRef.current = totalSteps
+
+  const [following, setFollowing] = useState(followLatest)
+  const followingRef = useRef(followLatest)
+  const [farFromBottom, setFarFromBottom] = useState(false)
+  const [finishedSinceUnfollow, setFinishedSinceUnfollow] = useState(false)
+  const unfollowStepsRef = useRef(totalSteps)
+  const lastScrollRef = useRef({ top: 0, height: 0 })
+  const openedOnceRef = useRef(false)
+  const wasRunningRef = useRef(isRunning)
+
+  // Track when an active turn completes while the reader is scrolled up inspecting history.
+  useEffect(() => {
+    if (wasRunningRef.current && !isRunning && !followingRef.current) {
+      setFinishedSinceUnfollow(true)
+    }
+    wasRunningRef.current = isRunning
+  }, [isRunning])
+
+  // Opening -> Following (or historical anchor): land at the exact bottom once the transcript loads.
   useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el) return
+    if (followLatest) {
+      if (!loaded && openedOnceRef.current) return
+      followingRef.current = true
+      setFollowing(true)
+      setFarFromBottom(false)
+      setFinishedSinceUnfollow(false)
+      unfollowStepsRef.current = totalStepsRef.current
+      el.scrollTop = el.scrollHeight
+      lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
+      if (loaded) openedOnceRef.current = true
+      return
+    }
+    if (!loaded || openedTurn === undefined) return
+    followingRef.current = false
+    setFollowing(false)
+    unfollowStepsRef.current = totalStepsRef.current
     const top = (target.current?.offsetTop ?? 0) - SCROLL_MARGIN
-    // Only moving between turns that are already on the page is worth watching.
-    scroller.current?.scrollTo({ top, behavior: settled.current && !still ? 'smooth' : 'instant' })
-    settled.current = measured === true
-  }, [measured, opened.n])
+    el.scrollTo({ top, behavior: openedOnceRef.current && !still ? 'smooth' : 'instant' })
+    lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
+    openedOnceRef.current = true
+  }, [loaded, followLatest, openedTurn, still])
+
+  // Stick to bottom seamlessly whenever streaming turns/steps grow while in Following state.
+  useEffect(() => {
+    const content = contentRef.current
+    if (!content || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      const el = scroller.current
+      if (!el) return
+      if (followingRef.current) {
+        el.scrollTop = el.scrollHeight
+        lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
+        setFarFromBottom(false)
+      } else {
+        const dist = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)
+        setFarFromBottom(dist > JUMP_PILL_DISTANCE_PX)
+      }
+    })
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [])
+
+  const onScroll = useCallback(() => {
+    const el = scroller.current
+    if (!el) return
+    const top = el.scrollTop
+    const height = el.scrollHeight
+    const dist = Math.max(0, height - top - el.clientHeight)
+    const prev = lastScrollRef.current
+    lastScrollRef.current = { top, height }
+
+    setFarFromBottom(dist > JUMP_PILL_DISTANCE_PX)
+    if (dist <= FOLLOW_THRESHOLD_PX) {
+      if (!followingRef.current) {
+        followingRef.current = true
+        setFollowing(true)
+        setFinishedSinceUnfollow(false)
+      }
+      unfollowStepsRef.current = totalStepsRef.current
+    } else if (top < prev.top && height >= prev.height) {
+      if (followingRef.current) {
+        followingRef.current = false
+        unfollowStepsRef.current = totalStepsRef.current
+        setFollowing(false)
+      }
+    }
+  }, [])
+
+  const onClickCapture = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    if (!followingRef.current) return
+    if ((event.target as Element).closest('summary, .reveal')) {
+      followingRef.current = false
+      unfollowStepsRef.current = totalStepsRef.current
+      setFollowing(false)
+    }
+  }, [])
+
+  const jumpToBottom = useCallback(() => {
+    const el = scroller.current
+    followingRef.current = true
+    setFollowing(true)
+    setFarFromBottom(false)
+    setFinishedSinceUnfollow(false)
+    unfollowStepsRef.current = totalStepsRef.current
+    if (!el) return
+    el.scrollTo({ top: el.scrollHeight, behavior: still ? 'instant' : 'smooth' })
+    lastScrollRef.current = { top: el.scrollHeight, height: el.scrollHeight }
+  }, [still])
+
+  const deltaSteps = Math.max(0, totalSteps - unfollowStepsRef.current)
+  const showPill = !following && (isRunning || finishedSinceUnfollow || farFromBottom)
+  const workingTime = isRunning && lastRun ? formatDuration(durationMs(lastRun, now)) : ''
 
   return (
-    <div ref={scroller} className="chat-scroll quiet-scroll animate-[reveal_200ms]">
-      {runs.map((run, i) => {
-        const latest = i === runs.length - 1
-        const turn = log?.turns.find((item) => item.n === run.n)
-        return (
-          <ChatTurn
-            key={run.n}
-            run={run}
-            turn={turn}
-            read={latest ? read : undefined}
-            pending={!log}
-            error={latest ? read?.error || log?.error || '' : !turn ? log?.error || '' : ''}
-            anchor={run.n === opened.n ? target : undefined}
-            now={run.running ? now : 0}
-            onRetry={retry}
-            onStop={onStop}
-            onCopy={onCopy}
-          />
-        )
-      })}
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      <div
+        ref={scroller}
+        onScroll={onScroll}
+        onClickCapture={onClickCapture}
+        className="chat-scroll quiet-scroll animate-[reveal_200ms]"
+      >
+        <div ref={contentRef} className="min-w-0">
+          {runs.map((run, i) => {
+            const latest = i === runs.length - 1
+            const turn = log?.turns.find((item) => item.n === run.n)
+            return (
+              <ChatTurn
+                key={run.n}
+                run={run}
+                turn={turn}
+                read={latest ? read : undefined}
+                pending={!log}
+                error={latest ? read?.error || log?.error || '' : !turn ? log?.error || '' : ''}
+                anchor={openedTurn !== undefined && run.n === openedTurn ? target : undefined}
+                now={run.running ? now : 0}
+                onRetry={retry}
+                onCopy={onCopy}
+                onOpenLink={onOpenLink}
+              />
+            )
+          })}
+        </div>
+      </div>
+
+      {showPill && (
+        <button type="button" onClick={jumpToBottom} className="follow-pill">
+          {isRunning && <i className="led" />}
+          <span>
+            {isRunning
+              ? deltaSteps > 0
+                ? t('chat.followWorkingSteps', { time: workingTime, n: deltaSteps })
+                : t('chat.followWorking', { time: workingTime })
+              : finishedSinceUnfollow
+                ? t('chat.followReady')
+                : t('chat.followBottom')}
+          </span>
+        </button>
+      )}
     </div>
   )
 }

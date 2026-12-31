@@ -75,6 +75,10 @@ export interface ListedSession {
   hint?: LaunchHint
   /** True for historical native logs whose turns ended without an explicit CLI success/failure verdict. */
   nativeEnded?: boolean
+  /** True when an Antigravity session has a companion `.system_generated/swarm/` directory. */
+  hasSwarm?: boolean
+  /** True when the session's final turn is still open (live or interrupted before final reply). */
+  openTurn?: boolean
   status: 'starting' | 'running' | 'idle'
   createdAt: string
   updatedAt: string
@@ -91,7 +95,47 @@ export interface ListedSession {
 /** Always has at least one turn. */
 export type Session = Omit<ListedSession, 'lastTurn'> & {
   turns: TurnSummary[]
-  canStop?: boolean
+}
+
+export interface SwarmPlanThread {
+  id: string
+  title: string
+  goal?: string
+  tasks: string[]
+}
+
+export interface SwarmPlan {
+  goalTitle: string
+  goalLine?: string
+  tasks: Record<string, string>
+  threads: SwarmPlanThread[]
+}
+
+export interface SwarmMember {
+  name: string
+  role: 'coordinator' | 'worker'
+  /** 16-char hashed selfKey of conversation_id (never raw UUID). */
+  selfKey?: string
+  model?: string
+  phase?: string
+  wakeMode?: string
+  waitSince?: number
+  lastReadSeq?: number
+  killed?: boolean
+}
+
+export interface SwarmPost {
+  seq: number
+  agent: string
+  text: string
+  time?: string
+}
+
+export interface SwarmSnapshot {
+  title?: string
+  plan?: SwarmPlan
+  members: SwarmMember[]
+  posts: SwarmPost[]
 }
 
 /** A session read in full; `live` exists only while it runs. */

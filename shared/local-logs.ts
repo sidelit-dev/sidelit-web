@@ -1,7 +1,16 @@
-// Shared wire contract for the isolated local-logs catalog scanner and lazy single-file transcript reader.
-import type { Agent, LaunchHint, ParentLink, SessionDetail, SessionEvent, Usage, WslTarget } from './contract.ts'
+// Shared wire contract for the isolated local-logs catalog scanner, lazy transcript reader, and swarm board reader.
+import type {
+  Agent,
+  LaunchHint,
+  ParentLink,
+  SessionDetail,
+  SessionEvent,
+  SwarmSnapshot,
+  Usage,
+  WslTarget,
+} from './contract.ts'
 
-export const LOCAL_LOGS_PROTOCOL_VERSION = 1 as const
+export const LOCAL_LOGS_PROTOCOL_VERSION = 4 as const
 /** Present only when a single request exceeds a tiered model prompt threshold (e.g., Haiku >100K). */
 export type PriceTier = 'high'
 
@@ -47,6 +56,8 @@ export interface ListedNativeSession {
   parent?: ParentLink
   forkedFrom?: string
   hint?: LaunchHint
+  hasSwarm?: boolean
+  openTurn?: boolean
   nativeEnded: boolean
 }
 
@@ -84,8 +95,17 @@ export type LocalLogsRequest =
       /** Exact per-distro AND per-agent consent used to verify root containment before reading. */
       wslTargets?: WslTarget[]
     }
+  | {
+      version: typeof LOCAL_LOGS_PROTOCOL_VERSION
+      op: 'swarm'
+      /** Public `nat-<16-hex>` ID resolved inside the child against catalog-v1.sqlite. */
+      publicId: string
+      /** Exact per-distro AND per-agent consent used to verify root containment before reading. */
+      wslTargets?: WslTarget[]
+    }
 
 export type LocalLogsResponse =
   | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: true; op: 'scan'; data: LocalLogsSnapshot }
   | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: true; op: 'transcript'; data: NativeTranscript }
+  | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: true; op: 'swarm'; data: SwarmSnapshot | null }
   | { version: typeof LOCAL_LOGS_PROTOCOL_VERSION; ok: false; error: string }

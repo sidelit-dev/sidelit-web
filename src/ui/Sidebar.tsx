@@ -56,7 +56,11 @@ function matchSession(session: MainSession, query: string): { matched: boolean; 
         [runSession.id, runSession.agent, model, runSession.title, runSession.branch].some(matches),
       ),
   )
-  return round ? { matched: true, round } : { matched: false }
+  if (round) return { matched: true, round }
+  const helperMatched = Object.values(session.helpers)
+    .flat()
+    .some((helper) => [helper.id, helper.agent, helper.model, helper.title, helper.branch].some(matches))
+  return helperMatched ? { matched: true, round: session.rounds[0] } : { matched: false }
 }
 
 function SessionRow({
@@ -77,6 +81,7 @@ function SessionRow({
   const leadAgent = session.root?.agent ?? (session.agents.length === 1 ? session.agents[0] : undefined)
   const branch = session.root?.branch
   const hasRounds = session.rounds.length > 0
+  const hasSwarm = session.root?.hasSwarm === true
 
   return (
     <li className="min-w-0">
@@ -104,8 +109,14 @@ function SessionRow({
         <span className="mt-[4px] flex items-center gap-[6px] text-[12px] leading-[17px] whitespace-nowrap text-[var(--ink-3)]">
           {hasRounds ? (
             <span className="min-w-0 truncate">
-              {match && !single ? session.title : t('session.rounds', { n: session.rounds.length })}
+              {match && !single
+                ? session.title
+                : hasSwarm
+                  ? `${t('session.rounds', { n: session.rounds.length })} · Swarm`
+                  : t('session.rounds', { n: session.rounds.length })}
             </span>
+          ) : hasSwarm ? (
+            <span className="min-w-0 truncate">{branch ? `${branch} · Swarm` : 'Swarm'}</span>
           ) : branch ? (
             <span className="flex min-w-0 items-center gap-1 font-mono text-[11px]">
               <GitBranch size={11} className="shrink-0 opacity-75" aria-hidden="true" />

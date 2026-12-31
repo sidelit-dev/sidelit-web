@@ -80,7 +80,6 @@ test('standalone native session produces a MainSession with root set and empty r
     branch: 'feat/native',
     model: 'claude-opus-5-6',
     nativeEnded: true,
-    canStop: false,
   })
 
   const mains = buildMainSessions([native])
@@ -125,6 +124,81 @@ test('coordinator native root attaches proven children and avoids double-countin
   assert.deepEqual(idsOf(main), [['nat-cccc3333dddd4444', 'x-1']])
   // Root whole-tree CLI cost ($10) + cross-vendor Codex child ($8) = $18 (same-vendor subagent $2 NOT double-counted).
   assert.equal(main.estimatedUsd, 18)
+})
+
+test('multi-depth lineage rolls 3-level trees into one MainSession, strips \\\\?\\ cwd, and never falls back to nat-* titles', () => {
+  const rootKey = 'aaaa000011112222'
+  const workerKey = 'bbbb000011112222'
+  const helperKey = 'cccc000011112222'
+
+  const root = session(`nat-${rootKey}`, 'claude', [turn(1, 0, '', { usage: { ...USAGE, costUsd: 10 } })], {
+    origin: 'native',
+    selfKey: rootKey,
+    cwd: '\\\\?\\C:\\Users\\dev\\my-app',
+    title: 'Swarm Coordinator',
+    model: 'claude-opus-5-6',
+    nativeEnded: true,
+  })
+  const worker = session(`nat-${workerKey}`, 'claude', [turn(1, 2, 'Build feature')], {
+    origin: 'native',
+    selfKey: workerKey,
+    cwd: '\\\\?\\C:\\Users\\dev\\my-app',
+    parent: { selfKey: rootKey, via: 'subagent' },
+    model: 'claude-sonnet-5-6',
+    nativeEnded: true,
+  })
+  const helper = session(
+    `nat-${helperKey}`,
+    'codex',
+    [turn(1, 4, 'Run deep helper', { outcome: undefined, endedAt: undefined })],
+    {
+      origin: 'native',
+      selfKey: helperKey,
+      cwd: '\\\\?\\C:\\Users\\dev\\my-app',
+      parent: { selfKey: workerKey, via: 'subagent' },
+      model: 'gpt-6.3-astra',
+      status: 'running',
+    },
+  )
+
+  const mains = buildMainSessions([root, worker, helper])
+  assert.equal(mains.length, 1)
+  const [main] = mains
+  assert.equal(main.key, `owner:${rootKey}`)
+  assert.equal(main.root?.id, `nat-${rootKey}`)
+  assert.equal(main.cwd, 'C:\\Users\\dev\\my-app')
+  assert.equal(main.project, 'my-app')
+  assert.deepEqual(idsOf(main), [[`nat-${workerKey}`]])
+  assert.deepEqual(
+    main.helpers[workerKey]?.map((s) => s.id),
+    [`nat-${helperKey}`],
+  )
+  assert.equal(main.running, true)
+  assert.deepEqual([...main.agents].sort(), ['claude', 'codex'])
+  // Root ($10) + cross-vendor depth-2 Codex helper ($8) = $18 (same-vendor Claude depth-1 subagent $2 not double-counted).
+  assert.equal(main.estimatedUsd, 18)
+
+  // Untitled native session never displays opaque nat-* ID as title (uses project or agent instead).
+  const untitledWithProject = session('nat-deadbeef00001111', 'codex', [turn(1, 10, '')], {
+    origin: 'native',
+    selfKey: 'deadbeef00001111',
+    cwd: '\\\\?\\D:\\Work\\Demo',
+    nativeEnded: true,
+  })
+  const [withProjectMain] = buildMainSessions([untitledWithProject])
+  assert.equal(withProjectMain.title.startsWith('nat-'), false)
+  assert.equal(withProjectMain.title, 'Demo')
+  assert.equal(withProjectMain.project, 'Demo')
+
+  const untitledNoCwd = session('nat-deadbeef00002222', 'codex', [turn(1, 10, '')], {
+    origin: 'native',
+    selfKey: 'deadbeef00002222',
+    cwd: '',
+    nativeEnded: true,
+  })
+  const [noCwdMain] = buildMainSessions([untitledNoCwd])
+  assert.equal(noCwdMain.title.startsWith('nat-'), false)
+  assert.equal(noCwdMain.title, 'codex')
 })
 
 test('different agents launched within 10 minutes under one owner share a round; the same agent again starts the next one', () => {

@@ -18,13 +18,12 @@ import {
 import type { ListedNativeSession } from '../shared/local-logs.ts'
 import { buildTurns, type Turn } from '../shared/turns.ts'
 
-/** One enabled environment. Sources own their transport and may be read-only. */
+/** One enabled read-only environment. Sources own their transport. */
 export interface SessionSource {
   env: string
   list(limit: number): Promise<{ sessions: ListedSession[] }>
   read(id: string): Promise<SessionDetail>
   readEvents(id: string, since: number): Promise<EventPage>
-  stop?(id: string): Promise<Record<string, unknown>>
 }
 
 export interface SessionServiceOptions {
@@ -43,6 +42,7 @@ const MAX_TURN_NUMBER = 1_000_000
 const MAX_EVENT_PAGES = 100
 const MAX_EVENTS = 20_000
 const SESSION_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i
+const CONVERSATION_UUID_LINK = /conversation:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi
 const VALID_STATUSES = new Set(['starting', 'running', 'idle'])
 const PARENT_VIAS = new Set<ParentLink['via']>(['sidelit', 'subagent', 'shell', 'reported'])
 
@@ -52,6 +52,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function ownerDigest(raw: string): string {
   return crypto.hash('sha256', `sidelit-owner-v1:${raw}`).slice(0, 16)
+}
+
+/** Rewrites raw `conversation://<uuid>` links into non-reversible `conversation://<selfKey>` links. */
+export function redactConversationLinks(text: string): string {
+  return text.replace(CONVERSATION_UUID_LINK, (_, uuid: string) => `conversation://${ownerDigest(uuid.toLowerCase())}`)
+}
+
+function boundProse(value: unknown, maxChars = MAX_FIELD_CHARS): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const redacted = redactConversationLinks(value)
+  return redacted.length > maxChars ? redacted.slice(0, maxChars) : redacted
 }
 
 function boundString(value: unknown, maxChars = MAX_FIELD_CHARS): string | undefined {
@@ -143,18 +154,17 @@ export function projectDetail(raw: SessionDetail): SessionDetail {
   const replyTurn = isRecord(raw.reply) ? safeTurnNumber(raw.reply.turn) : undefined
   const reply =
     isRecord(raw.reply) && replyTurn !== undefined && typeof raw.reply.text === 'string'
-      ? { turn: replyTurn, text: boundString(raw.reply.text, MAX_TEXT_CHARS) ?? '' }
+      ? { turn: replyTurn, text: boundProse(raw.reply.text, MAX_TEXT_CHARS) ?? '' }
       : undefined
-  const live = isRecord(raw.live)
-    ? {
-        ...(boundString(raw.live.preview, MAX_TEXT_CHARS) !== undefined && {
-          preview: boundString(raw.live.preview, MAX_TEXT_CHARS),
-        }),
-        ...(boundString(raw.live.thinking, MAX_TEXT_CHARS) !== undefined && {
-          thinking: boundString(raw.live.thinking, MAX_TEXT_CHARS),
-        }),
-      }
-    : undefined
+  const livePreview = isRecord(raw.live) ? boundProse(raw.live.preview, MAX_TEXT_CHARS) : undefined
+  const liveThinking = isRecord(raw.live) ? boundProse(raw.live.thinking, MAX_TEXT_CHARS) : undefined
+  const live =
+    livePreview !== undefined || liveThinking !== undefined
+      ? {
+          ...(livePreview !== undefined && { preview: livePreview }),
+          ...(liveThinking !== undefined && { thinking: liveThinking }),
+        }
+      : undefined
   const notices = Array.isArray(raw.notices)
     ? raw.notices
         .filter(
@@ -163,12 +173,12 @@ export function projectDetail(raw: SessionDetail): SessionDetail {
         )
         .map(({ kind, text }) => ({
           kind: boundString(kind, 128) ?? '',
-          text: boundString(text, MAX_FIELD_CHARS) ?? '',
+          text: boundProse(text, MAX_FIELD_CHARS) ?? '',
         }))
     : undefined
   return {
     ...(reply && { reply }),
-    ...(live && Object.keys(live).length > 0 && { live }),
+    ...(live && { live }),
     ...(notices && { notices }),
   }
 }
@@ -180,22 +190,22 @@ function projectEvent(raw: unknown): SessionEvent | undefined {
   switch (raw.type) {
     case 'input': {
       const turn = safeTurnNumber(raw.turn)
-      const text = boundString(raw.text, MAX_TEXT_CHARS)
+      const text = boundProse(raw.text, MAX_TEXT_CHARS)
       return turn !== undefined && text !== undefined ? { type: 'input', ts, turn, text } : undefined
     }
     case 'text': {
-      const text = boundString(raw.text, MAX_TEXT_CHARS)
+      const text = boundProse(raw.text, MAX_TEXT_CHARS)
       if (text === undefined) return undefined
       return { type: 'text', ts, text, ...(raw.commentary === true && { commentary: true }) }
     }
     case 'notice': {
       const kind = boundString(raw.kind, 128)
-      const text = boundString(raw.text, MAX_FIELD_CHARS)
+      const text = boundProse(raw.text, MAX_FIELD_CHARS)
       return kind !== undefined && text !== undefined ? { type: 'notice', ts, kind, text } : undefined
     }
     case 'handshake_failed': {
       const kind = boundString(raw.kind, 128)
-      const detail = boundString(raw.detail, MAX_FIELD_CHARS)
+      const detail = boundProse(raw.detail, MAX_FIELD_CHARS)
       return {
         type: 'handshake_failed',
         ts,
@@ -208,7 +218,7 @@ function projectEvent(raw: unknown): SessionEvent | undefined {
       const name = boundString(raw.name, 256)
       const status = boundString(raw.status, 64)
       if (key === undefined || name === undefined || status === undefined) return undefined
-      const detail = boundString(raw.detail, MAX_FIELD_CHARS)
+      const detail = boundProse(raw.detail, MAX_FIELD_CHARS)
       const ms = nonNegNumber(raw.ms)
       return {
         type: 'tool',
@@ -224,7 +234,7 @@ function projectEvent(raw: unknown): SessionEvent | undefined {
       const outcome = boundString(raw.outcome, 64)
       if (outcome === undefined) return undefined
       const kind = boundString(raw.kind, 128)
-      const detail = boundString(raw.detail, MAX_FIELD_CHARS)
+      const detail = boundProse(raw.detail, MAX_FIELD_CHARS)
       const model = boundString(raw.model, 256)
       const usage = projectUsage(raw.usage)
       const context = projectContext(raw.context)
@@ -255,7 +265,7 @@ export function projectPage(raw: EventPage): EventPage {
 }
 
 function summarize(turn: Turn): TurnSummary {
-  const brief = turn.brief.trim()
+  const brief = redactConversationLinks(turn.brief.trim())
   const usage = projectUsage(turn.usage)
   const context = projectContext((turn as { context?: unknown }).context)
   return {
@@ -305,7 +315,7 @@ function turnsOf({ createdAt, lastTurn }: ListedSession, logged: TurnSummary[]):
   return [...logged.filter((turn) => turn.n < n), latest]
 }
 
-function projectSession(session: ListedSession, env: string, logged: TurnSummary[], canStop: boolean): Session | null {
+function projectSession(session: ListedSession, env: string, logged: TurnSummary[]): Session | null {
   if (!isRecord(session)) return null
   const id = boundString(session.id, 128)
   const agent = boundString(session.agent, 64)
@@ -325,6 +335,8 @@ function projectSession(session: ListedSession, env: string, logged: TurnSummary
   const forkedFrom = boundString(session.forkedFrom, 64)
   const hint = projectLaunchHint(session.hint)
   const nativeEnded = typeof session.nativeEnded === 'boolean' ? session.nativeEnded : undefined
+  const hasSwarm = session.hasSwarm === true ? true : undefined
+  const openTurn = session.openTurn === true ? true : undefined
   const ownerKey = boundString(session.ownerKey, 64)
   const coordinator = boundString(session.coordinator, 64)
   const model = boundString(session.model, 256)
@@ -346,6 +358,8 @@ function projectSession(session: ListedSession, env: string, logged: TurnSummary
     ...(forkedFrom !== undefined && { forkedFrom }),
     ...(hint !== undefined && { hint }),
     ...(nativeEnded !== undefined && { nativeEnded }),
+    ...(hasSwarm !== undefined && { hasSwarm }),
+    ...(openTurn !== undefined && { openTurn }),
     ...(title !== undefined && { title }),
     ...(ownerKey !== undefined && { ownerKey }),
     ...(coordinator !== undefined && { coordinator }),
@@ -354,7 +368,6 @@ function projectSession(session: ListedSession, env: string, logged: TurnSummary
     ...(permission !== undefined && { permission }),
     ...(stalled !== undefined && { stalled }),
     ...(env !== 'local' && { env }),
-    canStop,
     turns: turnsOf(session, logged),
   }
 }
@@ -378,6 +391,8 @@ function projectNativeSession(native: ListedNativeSession): Session | null {
   const parent = projectParentLink(native.parent)
   const forkedFrom = boundString(native.forkedFrom, 64)
   const hint = projectLaunchHint(native.hint)
+  const hasSwarm = native.hasSwarm === true ? true : undefined
+  const openTurn = native.openTurn === true ? true : undefined
   const usage = projectUsage(native.usage)
 
   const summaryTurn: TurnSummary = {
@@ -400,6 +415,8 @@ function projectNativeSession(native: ListedNativeSession): Session | null {
     ...(parent !== undefined && { parent }),
     ...(forkedFrom !== undefined && { forkedFrom }),
     ...(hint !== undefined && { hint }),
+    ...(hasSwarm !== undefined && { hasSwarm }),
+    ...(openTurn !== undefined && { openTurn }),
     nativeEnded: native.nativeEnded === true,
     status,
     createdAt,
@@ -407,7 +424,6 @@ function projectNativeSession(native: ListedNativeSession): Session | null {
     ...(title !== undefined && { title }),
     ...(model !== undefined && { model }),
     ...(effort !== undefined && { effort }),
-    canStop: false,
     turns: [summaryTurn],
   }
 }
@@ -470,7 +486,7 @@ export function createSessionService(getSources: () => SessionSource[], options:
 
   const listTarget = async (
     source: SessionSource,
-  ): Promise<Array<{ session: ListedSession; env: string; canStop: boolean; logged: TurnSummary[] }>> => {
+  ): Promise<Array<{ session: ListedSession; env: string; logged: TurnSummary[] }>> => {
     const result = await source.list(LIST_LIMIT)
     const listed = Array.isArray(result?.sessions)
       ? result.sessions
@@ -482,11 +498,9 @@ export function createSessionService(getSources: () => SessionSource[], options:
     // Cap full event-log reads to the newest 80 uncached sessions while keeping all 500 for selfKey deduplication.
     const staleForRead = listed.slice(0, EVENT_READ_LIMIT).filter((session) => isStale(session, source))
     await forEachConcurrently(staleForRead, (session) => readLog(session, source).catch(() => {}))
-    const canStop = typeof source.stop === 'function'
     return listed.map((session) => ({
       session,
       env: source.env,
-      canStop,
       logged: cache.get(cacheKeyOf(session.id, source))?.turns ?? [],
     }))
   }
@@ -502,8 +516,8 @@ export function createSessionService(getSources: () => SessionSource[], options:
 
       const projected: Session[] = []
       const sidelitByEnvSelfKey = new Map<string, Session>()
-      for (const { session, env, canStop, logged } of batches.flat()) {
-        const entry = projectSession(session, env, logged, canStop)
+      for (const { session, env, logged } of batches.flat()) {
+        const entry = projectSession(session, env, logged)
         if (!entry) continue
         projected.push(entry)
         if (entry.origin === 'sidelit' && entry.selfKey) {
@@ -521,6 +535,8 @@ export function createSessionService(getSources: () => SessionSource[], options:
           const title = boundString(native.title, 512)
           if (!existing.branch && branch) existing.branch = branch
           if (!existing.title && title) existing.title = title
+          if (native.hasSwarm) existing.hasSwarm = true
+          if (native.openTurn) existing.openTurn = true
           continue
         }
         const projectedNative = projectNativeSession(native)

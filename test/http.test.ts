@@ -1,5 +1,6 @@
-// Contract tests for the HTTP control tower server security boundaries, native transcripts, skill API, and DTO projection.
+// Contract tests for the pure read-only HTTP server security boundaries, native transcripts, swarm board, skill API, and DTO projection.
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
@@ -20,9 +21,13 @@ import type {
   SavedSettings,
   Session,
   SkillStatusPayload,
+  SwarmSnapshot,
   UsageApiPayload,
 } from '../shared/contract.ts'
 import { LOCAL_LOGS_PROTOCOL_VERSION } from '../shared/local-logs.ts'
+
+const ownerDigest = (raw: string): string =>
+  crypto.createHash('sha256').update(`sidelit-owner-v1:${raw}`).digest('hex').slice(0, 16)
 
 /** Sends a raw HTTP request without client-side URL normalization or Host restrictions. */
 function rawRequest({
@@ -96,7 +101,6 @@ function createFakeRunner(): SidelitRunner & { cleans: Array<{ days: number; dry
     quota: async () => ({ ok: true, windows: [] }),
     doctor: async () => ({ checks: [] }),
     models: async () => ({ agents: [] }),
-    stop: async () => ({}),
     clean: async (opts) => {
       cleans.push(opts)
       return { removed: [], skipped: [], ...opts }
@@ -121,6 +125,7 @@ async function startTestServer(
     getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
     getNativeSessions: () => [],
     readTranscript: async () => ({ events: [], detail: {} }),
+    readSwarm: async () => null,
     onSettingsChanged: async () => {},
     close: async () => {},
   }
@@ -174,11 +179,12 @@ test('HTTP server blocks static path traversal with 404', async (t) => {
   assert.equal(res2.status, 404)
 })
 
-test('HTTP server enforces Bearer auth on /api/bootstrap and /api/skill and Origin on mutating routes', async (t) => {
+test('HTTP server enforces Bearer auth on /api/bootstrap, /api/skill, and /api/sessions/:id/swarm, and Origin on mutating routes', async (t) => {
   const { port, token, origin } = await startTestServer(t)
 
   assert.equal((await fetch(`${origin}/api/bootstrap`)).status, 401)
   assert.equal((await fetch(`${origin}/api/skill`)).status, 401)
+  assert.equal((await fetch(`${origin}/api/sessions/nat-0123456789abcdef/swarm`)).status, 401)
   assert.equal((await fetch(`${origin}/api/bootstrap`, { headers: { Authorization: 'Bearer wrong' } })).status, 401)
 
   const validAuth = await fetch(`${origin}/api/bootstrap`, { headers: { Authorization: `Bearer ${token}` } })
@@ -189,7 +195,6 @@ test('HTTP server enforces Bearer auth on /api/bootstrap and /api/skill and Orig
 
   const mutatingRoutes = [
     { method: 'POST', path: '/api/doctor', body: '{}' },
-    { method: 'POST', path: '/api/sessions/codex-1/stop', body: JSON.stringify({ confirm: true }) },
     { method: 'POST', path: '/api/clean', body: JSON.stringify({ days: 30, dryRun: true }) },
     { method: 'PUT', path: '/api/settings', body: '{}' },
     { method: 'PUT', path: '/api/core-config', body: JSON.stringify({ raw: '{}', expectedHash: 'abc123' }) },
@@ -226,7 +231,7 @@ test('HTTP server enforces Bearer auth on /api/bootstrap and /api/skill and Orig
   }
 })
 
-test('HTTP server validates destructive confirmation, session IDs, and quota parameters', async (t) => {
+test('pure read-only server removes POST /api/sessions/:id/stop (404) and validates clean, session IDs, and quota parameters', async (t) => {
   const { port, token, origin, runner } = await startTestServer(t)
   const authHeaders = {
     Host: `127.0.0.1:${port}`,
@@ -235,44 +240,19 @@ test('HTTP server validates destructive confirmation, session IDs, and quota par
     'Content-Type': 'application/json',
   }
 
-  assert.equal(
-    (
-      await rawRequest({
-        port,
-        method: 'POST',
-        path: '/api/sessions/codex-1/stop',
-        headers: authHeaders,
-        body: JSON.stringify({}),
-      })
-    ).status,
-    400,
-  )
-  assert.equal(
-    (
-      await rawRequest({
-        port,
-        method: 'POST',
-        path: '/api/sessions/..%2Fbad/stop',
-        headers: authHeaders,
-        body: JSON.stringify({ confirm: true }),
-      })
-    ).status,
-    400,
-  )
-  assert.equal((await rawRequest({ port, path: '/api/sessions/%E0%A4%A', headers: authHeaders })).status, 400)
-  assert.equal(
-    (
-      await rawRequest({
-        port,
-        method: 'POST',
-        path: '/api/sessions/codex-1/stop',
-        headers: authHeaders,
-        body: JSON.stringify({ confirm: true }),
-      })
-    ).status,
-    200,
-  )
+  // Pure read-only: POST /api/sessions/:id/stop MUST return 404 for both sidelit and native sessions.
+  for (const targetId of ['codex-1', 'nat-0123456789abcdef']) {
+    const stopRes = await rawRequest({
+      port,
+      method: 'POST',
+      path: `/api/sessions/${targetId}/stop`,
+      headers: authHeaders,
+      body: JSON.stringify({ confirm: true }),
+    })
+    assert.equal(stopRes.status, 404, `POST /api/sessions/${targetId}/stop must return 404`)
+  }
 
+  assert.equal((await rawRequest({ port, path: '/api/sessions/%E0%A4%A', headers: authHeaders })).status, 400)
   assert.equal(
     (
       await rawRequest({
@@ -338,7 +318,6 @@ test('GET /api/skill and POST /api/skill enforce confirm, fixed target enum, and
   const statusJson = (await statusRes.json()) as { ok: true; result: SkillStatusPayload }
   assert.equal(statusJson.result.bundledVersion, '0.6.4')
 
-  // Missing confirm: true -> 400.
   assert.equal(
     (
       await fetch(`${origin}/api/skill`, {
@@ -350,7 +329,6 @@ test('GET /api/skill and POST /api/skill enforce confirm, fixed target enum, and
     400,
   )
 
-  // Path injection in target -> 400 (only 'claude' | 'agents' accepted).
   for (const badTarget of ['../etc', '/tmp/evil', 'C:\\Windows', '']) {
     assert.equal(
       (
@@ -365,7 +343,6 @@ test('GET /api/skill and POST /api/skill enforce confirm, fixed target enum, and
     )
   }
 
-  // Stamp conflict maps cleanly to 409.
   runner.runSkillAction = async ({ stamp }) => {
     if (stamp === 'stale-stamp') throw new HttpError(409, 'target changed since last status check')
     return DEFAULT_SKILL_STATUS
@@ -389,11 +366,14 @@ test('GET /api/skill and POST /api/skill enforce confirm, fixed target enum, and
   assert.equal(okRes.status, 200)
 })
 
-test('GET /api/sessions projects sessions without nativeId, and nat-* routes honor localLogs and block stop with 403', async (t) => {
+test('GET /api/sessions projects sessions without canStop or nativeId, and nat-* detail/events/swarm honor localLogs and rewrite UUIDs', async (t) => {
   const nativeId = 'nat-0123456789abcdef'
+  const noSwarmId = 'nat-fedcba9876543210'
+  const rawUuid = '88888888-1111-4000-8000-999999999999'
+  const hashedKey = ownerDigest(rawUuid)
   const ts = '2026-10-10T10:00:00.000Z'
   const nativeEvents = [
-    { type: 'input' as const, ts, turn: 1, text: 'Native prompt' },
+    { type: 'input' as const, ts, turn: 1, text: `Native prompt conversation://${rawUuid}` },
     { type: 'text' as const, ts, text: 'Native reply' },
     { type: 'turn_end' as const, ts, outcome: 'done' },
   ]
@@ -403,19 +383,48 @@ test('GET /api/sessions projects sessions without nativeId, and nat-* routes hon
       {
         id: nativeId,
         selfKey: '0123456789abcdef',
-        agent: 'claude',
+        agent: 'agy',
         cwd: '/repo',
-        title: 'Native Session',
+        title: 'Native Swarm Coordinator',
         status: 'idle',
         createdAt: ts,
         updatedAt: ts,
         turnsCount: 1,
+        hasSwarm: true,
+        openTurn: true,
         nativeEnded: true,
       },
     ],
     readTranscript: async (id) => {
       assert.equal(id, nativeId)
-      return { events: nativeEvents, detail: { reply: { turn: 1, text: 'Native reply' } } }
+      return { events: nativeEvents, detail: { reply: { turn: 1, text: `Reply conversation://${rawUuid}` } } }
+    },
+    readSwarm: async (id) => {
+      if (id === noSwarmId) return null
+      return {
+        title: 'Swarm Board Title',
+        plan: {
+          goalTitle: 'Ship v0.2.1',
+          goalLine: 'Read-only board',
+          tasks: { worker: 'Implement tests' },
+          threads: [{ id: 't1', title: 'Wave 2', tasks: ['worker'] }],
+        },
+        members: [
+          { name: 'coordinator', role: 'coordinator', selfKey: '0123456789abcdef', model: 'gemini-4-neon' },
+          // Deliberately pass a raw canonical UUID in selfKey -> HTTP boundary projection MUST strip it!
+          { name: 'leaky-worker', role: 'worker', selfKey: rawUuid, phase: 'working', secretField: 'drop-me' },
+        ],
+        posts: [
+          {
+            seq: 1,
+            agent: 'worker',
+            text: `Check conversation://${rawUuid}`,
+            time: ts,
+            extraSecret: 'drop-me',
+          },
+        ],
+        undeclaredRootField: 'drop-me',
+      } as unknown as SwarmSnapshot
     },
     onSettingsChanged: async () => {},
     close: async () => {},
@@ -425,7 +434,6 @@ test('GET /api/sessions projects sessions without nativeId, and nat-* routes hon
   const auth = { Authorization: `Bearer ${token}` }
   const writeHeaders = { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
 
-  // Sidelit session with undeclared nativeId must strip nativeId cleanly.
   runner.list = async () => ({
     sessions: [
       {
@@ -442,36 +450,49 @@ test('GET /api/sessions projects sessions without nativeId, and nat-* routes hon
   })
   runner.readEvents = async () => ({ events: [], nextSeq: 0 })
 
-  const listRes = await fetch(`${origin}/api/sessions`, { headers: auth })
-  const listText = await listRes.text()
+  const listText = await (await fetch(`${origin}/api/sessions`, { headers: auth })).text()
   assert.equal(listText.includes('private-secret-native-id'), false)
   const { result: listed } = JSON.parse(listText) as { result: Session[] }
+  for (const s of listed) assert.equal('canStop' in s, false)
   assert.equal(
-    listed.some((s) => s.id === nativeId && s.origin === 'native' && s.canStop === false),
+    listed.some((s) => s.id === nativeId && s.hasSwarm === true && s.openTurn === true),
     true,
   )
 
-  // nat-* detail and events (with since slice) work when localLogs is ON.
-  const detailRes = await fetch(`${origin}/api/sessions/${nativeId}`, { headers: auth })
-  assert.equal(detailRes.status, 200)
-  assert.deepEqual(await detailRes.json(), { ok: true, result: { reply: { turn: 1, text: 'Native reply' } } })
+  // nat-* detail & events rewrite conversation://<uuid> -> conversation://<selfKey>.
+  const detailJson = (await (await fetch(`${origin}/api/sessions/${nativeId}`, { headers: auth })).json()) as {
+    ok: true
+    result: { reply?: { text: string } }
+  }
+  assert.equal(detailJson.result.reply?.text, `Reply conversation://${hashedKey}`)
 
-  const eventsRes = await fetch(`${origin}/api/sessions/${nativeId}/events?since=1`, { headers: auth })
-  assert.equal(eventsRes.status, 200)
-  assert.deepEqual(await eventsRes.json(), {
+  const eventsRes = await fetch(`${origin}/api/sessions/${nativeId}/events?since=0`, { headers: auth })
+  const eventsText = await eventsRes.text()
+  assert.equal(eventsText.includes(rawUuid), false)
+  assert.equal(eventsText.includes(`conversation://${hashedKey}`), true)
+
+  // GET /api/sessions/:id/swarm: non-nat-* returns null, native without swarm returns null, native with swarm projects safely.
+  assert.deepEqual(await (await fetch(`${origin}/api/sessions/codex-1/swarm`, { headers: auth })).json(), {
     ok: true,
-    result: { events: nativeEvents.slice(1), nextSeq: 3, more: false },
+    result: null,
+  })
+  assert.deepEqual(await (await fetch(`${origin}/api/sessions/${noSwarmId}/swarm`, { headers: auth })).json(), {
+    ok: true,
+    result: null,
   })
 
-  // Stopping a native session is always 403.
-  const stopNative = await fetch(`${origin}/api/sessions/${nativeId}/stop`, {
-    method: 'POST',
-    headers: writeHeaders,
-    body: JSON.stringify({ confirm: true }),
-  })
-  assert.equal(stopNative.status, 403)
+  const swarmRes = await fetch(`${origin}/api/sessions/${nativeId}/swarm`, { headers: auth })
+  assert.equal(swarmRes.status, 200)
+  const swarmText = await swarmRes.text()
+  assert.equal(swarmText.includes(rawUuid), false, 'raw UUID must never appear in projected SwarmSnapshot')
+  assert.equal(swarmText.includes('drop-me'), false, 'undeclared fields must be stripped from SwarmSnapshot')
+  const { result: swarm } = JSON.parse(swarmText) as { result: SwarmSnapshot }
+  assert.equal(swarm.title, 'Swarm Board Title')
+  assert.equal(swarm.members.find((m) => m.name === 'coordinator')?.selfKey, '0123456789abcdef')
+  assert.equal(swarm.members.find((m) => m.name === 'leaky-worker')?.selfKey, undefined)
+  assert.equal(swarm.posts[0]?.text, `Check conversation://${hashedKey}`)
 
-  // Disabling localLogs via PUT /api/settings immediately blocks nat-* detail & events with 403.
+  // Disabling localLogs via PUT /api/settings blocks nat-* detail, events, AND swarm with 403.
   const optOut = await fetch(`${origin}/api/settings`, {
     method: 'PUT',
     headers: writeHeaders,
@@ -482,9 +503,10 @@ test('GET /api/sessions projects sessions without nativeId, and nat-* routes hon
   assert.equal(saved.capabilities.localLogs, 'off')
   assert.equal((await fetch(`${origin}/api/sessions/${nativeId}`, { headers: auth })).status, 403)
   assert.equal((await fetch(`${origin}/api/sessions/${nativeId}/events`, { headers: auth })).status, 403)
+  assert.equal((await fetch(`${origin}/api/sessions/${nativeId}/swarm`, { headers: auth })).status, 403)
 })
 
-test('GET /api/usage respects localLogs opt-out cache cleanup and --no-local-logs hard lock', async (t) => {
+test('GET /api/usage respects localLogs opt-out cache cleanup and --no-local-logs hard lock blocks usage, transcripts, and swarm', async (t) => {
   let scanCalls = 0
   let clearCalls = 0
   const fakeClient: LocalLogsClient = {
@@ -511,6 +533,7 @@ test('GET /api/usage respects localLogs opt-out cache cleanup and --no-local-log
       }
     },
     readTranscript: async () => ({ events: [], detail: {} }),
+    readSwarm: async () => null,
     abortAll: async () => {},
     clearCache: () => {
       clearCalls += 1
@@ -531,7 +554,6 @@ test('GET /api/usage respects localLogs opt-out cache cleanup and --no-local-log
   assert.equal(enabledBody.snapshot?.buckets.length, 1)
   assert.equal(scanCalls, 1)
 
-  // Opt out -> clears cache and keeps /api/usage dormant.
   await fetch(`${origin}/api/settings`, {
     method: 'PUT',
     headers: writeHeaders,
@@ -544,7 +566,6 @@ test('GET /api/usage respects localLogs opt-out cache cleanup and --no-local-log
   assert.deepEqual(offBody, { enabled: false, scanning: false, snapshot: null })
   assert.equal(scanCalls, 1)
 
-  // --no-local-logs hard lock overrides config localLogs: true.
   let lockedCalls = 0
   const spyLogs: LocalLogsService = {
     getUsage: async () => {
@@ -558,6 +579,10 @@ test('GET /api/usage respects localLogs opt-out cache cleanup and --no-local-log
     readTranscript: async () => {
       lockedCalls += 1
       return { events: [], detail: {} }
+    },
+    readSwarm: async () => {
+      lockedCalls += 1
+      return null
     },
     onSettingsChanged: async () => {},
     close: async () => {},
@@ -580,10 +605,14 @@ test('GET /api/usage respects localLogs opt-out cache cleanup and --no-local-log
     { enabled: false, scanning: false, snapshot: null },
   )
   assert.equal((await fetch(`${locked.origin}/api/sessions/nat-0123456789abcdef`, { headers: lockedAuth })).status, 403)
+  assert.equal(
+    (await fetch(`${locked.origin}/api/sessions/nat-0123456789abcdef/swarm`, { headers: lockedAuth })).status,
+    403,
+  )
   assert.equal(lockedCalls, 0)
 })
 
-test('external read-only --source sets canStop false, blocks stop with 403, and resists settings injection', async (t) => {
+test('external read-only --source projects without canStop and resists settings injection', async (t) => {
   const ts = '2026-10-10T10:00:00.000Z'
   const extSource: SessionSource = {
     env: 'ext:partner',
@@ -617,18 +646,7 @@ test('external read-only --source sets canStop false, blocks stop with 403, and 
     .result
   assert.equal(listed.length, 1)
   assert.equal(listed[0].env, 'ext:partner')
-  assert.equal(listed[0].canStop, false)
-
-  assert.equal(
-    (
-      await fetch(`${origin}/api/sessions/ext-1/stop`, {
-        method: 'POST',
-        headers: writeHeaders,
-        body: JSON.stringify({ confirm: true, env: 'ext:partner' }),
-      })
-    ).status,
-    403,
-  )
+  assert.equal('canStop' in listed[0], false)
 
   await fetch(`${origin}/api/settings`, {
     method: 'PUT',
@@ -727,7 +745,7 @@ test('GET /api/quota and POST /api/doctor explicitly project Q1-Q4 fields while 
   assert.equal(JSON.stringify(doctorJson).includes('drop-me'), false)
 })
 
-test('SessionSource binds list, detail, events and stop to the same CLI environment', async () => {
+test('SessionSource binds list, detail, and events to the same read-only CLI environment', async () => {
   const runner = createFakeRunner()
   const calls: unknown[][] = []
   runner.list = async (...args) => {
@@ -742,22 +760,17 @@ test('SessionSource binds list, detail, events and stop to the same CLI environm
     calls.push(args)
     return { events: [], nextSeq: 0 }
   }
-  runner.stop = async (...args) => {
-    calls.push(args)
-    return {}
-  }
   for (const distro of [undefined, 'Ubuntu']) {
     const source = sidelitEnvironment(runner, distro)
     assert.equal(source.env, distro ? 'wsl:Ubuntu' : 'local')
+    assert.equal('stop' in source, false)
     await source.list(20)
     await source.read('x')
     await source.readEvents('x', 12)
-    await source.stop?.('x')
     assert.deepEqual(calls.splice(0), [
       [20, distro],
       ['x', distro],
       ['x', 12, distro],
-      ['x', distro],
     ])
   }
 })

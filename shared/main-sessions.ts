@@ -1,4 +1,4 @@
-// Groups native and orchestrated sessions by proven parent/owner lineage, and turns into rounds launched together.
+// Groups native and orchestrated sessions by proven multi-depth lineage, and turns into rounds launched together.
 import type { Session, TurnSummary, Usage } from './contract.ts'
 import { estimateCost, sumUsage } from './pricing.ts'
 
@@ -37,6 +37,8 @@ export interface MainSession {
   subtitle: string
   /** The coordinator's own native conversation when present in the session list. */
   root?: Session
+  /** Maps a depth-1 worker's `selfKey` to its depth>=2 descendant sessions (empty `{}` when none). */
+  helpers: Record<string, Session[]>
   project: string
   cwd: string
   rounds: Round[]
@@ -59,7 +61,9 @@ export interface Project {
 
 const PARALLEL_WINDOW_MS = 10 * 60 * 1000
 const MAX_TITLE_CHARS = 88
+const MAX_LINEAGE_HOPS = 8
 const URGENCY = ['bad', 'warn', 'live', 'good'] as const
+const WIN_EXTENDED_PREFIX = /^\\\\\?\\/
 
 const latest = (items: Array<{ updatedAt: string }>): string =>
   items.map((item) => item.updatedAt).sort()[items.length - 1]
@@ -74,10 +78,15 @@ export const needsAttention = ({ tone }: { tone: Tone }): boolean => tone === 'b
 /** Namespaces a session across local and WSL environments so cache and continuation lookups never collide. */
 export const sessionKey = ({ id, env }: Pick<Session, 'id' | 'env'>): string => (env ? `${env}:${id}` : id)
 
-/** One spelling per directory, including WSL `/mnt/<drive>/...` paths, so sessions from any shell meet. */
+function stripWinPrefix(cwd: string): string {
+  return cwd.replace(WIN_EXTENDED_PREFIX, '')
+}
+
+/** One spelling per directory, including WSL `/mnt/<drive>/...` and Windows `\\?\` paths, so sessions meet. */
 function normalizeCwd(cwd: string): string {
-  const wsl = cwd.match(/^\/mnt\/([a-z])(?:\/(.*))?$/i)
-  const raw = wsl ? `${wsl[1]}:/${wsl[2] ?? ''}` : cwd
+  const clean = stripWinPrefix(cwd)
+  const wsl = clean.match(/^\/mnt\/([a-z])(?:\/(.*))?$/i)
+  const raw = wsl ? `${wsl[1]}:/${wsl[2] ?? ''}` : clean
   const normalized = raw.replaceAll('\\', '/').replace(/\/+$/, '')
   return /^[a-z]:/i.test(normalized) ? normalized.toLowerCase() : normalized
 }
@@ -89,9 +98,10 @@ export function briefHeadline(brief = ''): string {
   return withoutMarkup(brief.split('\n').find((line) => /[\p{L}\p{N}]/u.test(line)) ?? '').trim()
 }
 
-/** Splits "[Aurora] Upload Audit (Codex)" into tag and subject. */
-function titleOf({ id, title, turns }: Session): { tag: string; subject: string } {
-  const raw = withoutMarkup(title || briefHeadline(turns[0]?.brief).slice(0, MAX_TITLE_CHARS) || id)
+/** Splits "[Aurora] Upload Audit (Codex)" into tag and subject. Never falls back to opaque `nat-*` IDs. */
+function titleOf({ id, agent, title, turns }: Session): { tag: string; subject: string } {
+  const fallback = id.startsWith('nat-') ? agent : id
+  const raw = withoutMarkup(title || briefHeadline(turns[0]?.brief).slice(0, MAX_TITLE_CHARS) || fallback)
   const [prefix = '', tag = ''] = raw.match(/^\s*\[([^\]]{1,60})\]\s*/) ?? []
   const subject = raw.slice(prefix.length).replace(/\s*\([^()]{1,40}\)\s*$/, '')
   return { tag: tag.trim(), subject: subject.trim() || raw.trim() }
@@ -198,7 +208,7 @@ function buildRounds(sessions: Session[]): Round[] {
 }
 
 function projectNameOf(cwd: string): string {
-  return cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? ''
+  return stripWinPrefix(cwd).split(/[\\/]/).filter(Boolean).at(-1) ?? ''
 }
 
 function parentSelfKeyOf(session: Session): string | null {
@@ -206,8 +216,9 @@ function parentSelfKeyOf(session: Session): string | null {
 }
 
 /**
- * Groups sessions by proven parent/owner lineage (`parent.selfKey` or `ownerKey`):
- * - Native roots with children hold `root` + `rounds` (child sessions).
+ * Groups sessions by proven multi-depth parent/owner lineage (`parent.selfKey` or `ownerKey`):
+ * - Depth-1 children build `rounds`; depth>=2 descendants roll up into `helpers[depth1SelfKey]`.
+ * - Any session with a parent stays strictly inside its top ancestor's `MainSession` (never spawns a separate sidebar row).
  * - Standalone native sessions form a `MainSession` with `root` and `rounds: []`.
  * - Unowned `sidelit`/`ext:*` sessions stand alone as `session:<id>` (never merged by `cwd`).
  */
@@ -223,24 +234,63 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
     else bySelfKeyAll.set(session.selfKey, [session])
   }
 
-  const resolveRoot = (parentKey: string, env?: string): Session | undefined => {
-    const exact = byEnvSelfKey.get(`${env ?? ''}\0${parentKey}`)
+  const resolveBySelfKey = (key: string, env?: string): Session | undefined => {
+    const exact = byEnvSelfKey.get(`${env ?? ''}\0${key}`)
     if (exact) return exact
-    const globalMatches = bySelfKeyAll.get(parentKey)
+    const globalMatches = bySelfKeyAll.get(key)
     return globalMatches?.length === 1 ? globalMatches[0] : undefined
   }
 
-  const childrenByOwner = new Map<string, Session[]>()
+  /** Walks parentSelfKeyOf up to MAX_LINEAGE_HOPS to locate topOwnerKey and depth-1 ancestor key. */
+  const resolveLineage = (session: Session): { topOwnerKey: string; depth1AncestorKey: string | null } | null => {
+    const directParent = parentSelfKeyOf(session)
+    if (!directParent || directParent === session.selfKey) return null
+
+    const visited = new Set<string>()
+    if (session.selfKey) visited.add(session.selfKey)
+
+    let curKey = directParent
+    let depth1AncestorKey: string | null = null
+    let env = session.env
+
+    for (let hop = 0; hop < MAX_LINEAGE_HOPS; hop += 1) {
+      if (visited.has(curKey)) break
+      visited.add(curKey)
+      const parentSession = resolveBySelfKey(curKey, env)
+      if (!parentSession) break
+      const nextParent = parentSelfKeyOf(parentSession)
+      if (!nextParent || nextParent === curKey || visited.has(nextParent)) break
+      depth1AncestorKey = curKey
+      curKey = nextParent
+      env = parentSession.env
+    }
+
+    return { topOwnerKey: curKey, depth1AncestorKey }
+  }
+
+  interface OwnedGroup {
+    depth1: Session[]
+    deeper: Array<{ session: Session; depth1Key: string }>
+  }
+
+  const groupsByOwner = new Map<string, OwnedGroup>()
   const unownedSessions: Session[] = []
   const attachedRoots = new Set<Session>()
 
   for (const session of sessions) {
-    const parentKey = parentSelfKeyOf(session)
-    if (parentKey && parentKey !== session.selfKey) {
-      const list = childrenByOwner.get(parentKey)
-      if (list) list.push(session)
-      else childrenByOwner.set(parentKey, [session])
-      const root = resolveRoot(parentKey, session.env)
+    const lineage = resolveLineage(session)
+    if (lineage) {
+      let group = groupsByOwner.get(lineage.topOwnerKey)
+      if (!group) {
+        group = { depth1: [], deeper: [] }
+        groupsByOwner.set(lineage.topOwnerKey, group)
+      }
+      if (lineage.depth1AncestorKey) {
+        group.deeper.push({ session, depth1Key: lineage.depth1AncestorKey })
+      } else {
+        group.depth1.push(session)
+      }
+      const root = resolveBySelfKey(lineage.topOwnerKey, session.env)
       if (root) attachedRoots.add(root)
     } else {
       unownedSessions.push(session)
@@ -249,15 +299,33 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
 
   const results: MainSession[] = []
 
-  // 1. Owned/parented groups (with optional native coordinator `root`).
-  for (const [ownerKey, children] of childrenByOwner) {
-    const preferredEnv = children.find((c) => !c.env)?.env ?? children[0]?.env
-    const root = resolveRoot(ownerKey, preferredEnv)
+  // 1. Owned/parented groups (with optional native coordinator `root`, depth-1 `rounds`, and depth>=2 `helpers`).
+  for (const [ownerKey, group] of groupsByOwner) {
+    const allChildren = [...group.depth1, ...group.deeper.map((d) => d.session)]
+    const preferredEnv = allChildren.find((c) => !c.env)?.env ?? allChildren[0]?.env
+    const root = resolveBySelfKey(ownerKey, preferredEnv)
     if (root) attachedRoots.add(root)
-    const rounds = buildRounds(children).reverse()
-    const allMembers = root ? [root, ...children] : children
+
+    const depth1SelfKeys = new Set(group.depth1.map((s) => s.selfKey).filter((k): k is string => Boolean(k)))
+    const helpers: Record<string, Session[]> = {}
+    const promotedOrphans: Session[] = []
+
+    for (const { session, depth1Key } of group.deeper) {
+      if (depth1SelfKeys.has(depth1Key)) {
+        const list = helpers[depth1Key]
+        if (list) list.push(session)
+        else helpers[depth1Key] = [session]
+      } else {
+        promotedOrphans.push(session)
+      }
+    }
+    for (const list of Object.values(helpers)) list.sort(newestFirst)
+
+    const roundMembers = [...group.depth1, ...promotedOrphans]
+    const rounds = buildRounds(roundMembers).reverse()
+    const allMembers = root ? [root, ...allChildren] : allChildren
     const localCwds = allMembers.filter((s) => !s.env && s.cwd).map((s) => s.cwd)
-    const cwd = root?.cwd || mostCommon(localCwds.length > 0 ? localCwds : allMembers.map((s) => s.cwd))
+    const cwd = stripWinPrefix(root?.cwd || mostCommon(localCwds.length > 0 ? localCwds : allMembers.map((s) => s.cwd)))
     const project = projectNameOf(cwd)
     const tag = mostCommon(rounds.map((round) => round.tag))
     const single = rounds.length === 1
@@ -275,15 +343,13 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
         ? ''
         : latestRoundTitle
 
-    // Avoid double-counting same-vendor subagent children when root already carries whole-tree CLI `costUsd`.
+    // Avoid double-counting same-vendor subagent descendants when root already carries whole-tree CLI `costUsd`.
     const rootHasNativeCost = root?.turns.some((t) => t.usage?.costUsd !== undefined) ?? false
     const rootRuns = root ? sessionRuns(root) : []
-    const billableChildRuns = rounds.flatMap((round) =>
-      round.runs.filter(
-        (run) => !(rootHasNativeCost && run.session.parent?.via === 'subagent' && run.session.agent === root?.agent),
-      ),
-    )
-    const billableRuns = [...rootRuns, ...billableChildRuns]
+    const childRuns = allChildren
+      .filter((child) => !(rootHasNativeCost && child.parent?.via === 'subagent' && child.agent === root?.agent))
+      .flatMap(sessionRuns)
+    const billableRuns = [...rootRuns, ...childRuns]
 
     const latestRuns = allMembers.flatMap((s) => sessionRuns(s).slice(-1))
     results.push({
@@ -291,13 +357,14 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       title,
       subtitle,
       ...(root && { root }),
+      helpers,
       project,
       cwd,
       rounds,
       agents: [...new Set(allMembers.map((s) => s.agent))].sort(),
-      running: root?.status === 'running' || rounds.some((round) => round.running),
+      running: allMembers.some((s) => s.status !== 'idle') || rounds.some((round) => round.running),
       tone: mostUrgent(latestRuns),
-      updatedAt: latest(root ? [{ updatedAt: root.updatedAt }, ...rounds] : rounds),
+      updatedAt: latest(allMembers),
       usage: sumUsage(billableRuns.map((run) => run.usage)),
       estimatedUsd: billableRuns.reduce((sum, run) => sum + (run.cost?.usd ?? 0), 0),
     })
@@ -307,7 +374,8 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
   for (const session of unownedSessions) {
     if (attachedRoots.has(session)) continue
     const key = `session:${sessionKey(session)}`
-    const project = projectNameOf(session.cwd)
+    const cleanCwd = stripWinPrefix(session.cwd)
+    const project = projectNameOf(cleanCwd)
 
     if (session.origin === 'native') {
       const runs = sessionRuns(session)
@@ -316,8 +384,9 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
         title: session.title?.trim() || project || session.agent,
         subtitle: '',
         root: session,
+        helpers: {},
         project,
-        cwd: session.cwd,
+        cwd: cleanCwd,
         rounds: [],
         agents: [session.agent],
         running: session.status === 'running',
@@ -338,8 +407,9 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       key,
       title: single ? [tag, latestTitle].filter(Boolean).join(' · ') : tag || project || latestTitle,
       subtitle: single ? '' : latestTitle,
+      helpers: {},
       project,
-      cwd: session.cwd,
+      cwd: cleanCwd,
       rounds,
       agents: [session.agent],
       running: rounds.some((round) => round.running),

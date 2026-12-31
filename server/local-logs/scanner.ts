@@ -42,6 +42,13 @@ const LIVE_WINDOW_MS = 5 * 60_000
 const SHELL_LINK_WINDOW_MS = 5_000
 const CANONICAL_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const SHELL_CLI_PATTERN = /\b(codex|claude|agy)\b/i
+const WIN_EXTENDED_PREFIX = /^\\\\\?\\/
+const PBTXT_ARCHIVED = /\barchived\s*:\s*true\b/i
+const PBTXT_TITLE = /\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/
+
+function stripWinPrefix(cwd: string): string {
+  return cwd.replace(WIN_EXTENDED_PREFIX, '')
+}
 
 export interface ScanOptions {
   wslTargets?: WslTarget[]
@@ -498,6 +505,8 @@ function parseClaudeFile(
           parentSelfKey: parentUuid ? ownerKey(parentUuid) : null,
           parentVia: parentUuid ? 'subagent' : null,
           forkedFromSelfKey: null,
+          archived: false,
+          hasSwarm: false,
         }
       : null
 
@@ -526,17 +535,48 @@ function sameCodexCounters(a: CodexCounters, b: CodexCounters): boolean {
   return a.input === b.input && a.cached === b.cached && a.cacheWrite === b.cacheWrite && a.output === b.output
 }
 
-function extractCodexParentId(payload: Record<string, unknown>): string {
-  if (typeof payload.parent_thread_id === 'string' && payload.parent_thread_id.trim()) {
-    return payload.parent_thread_id.trim()
-  }
-  if (isRecord(payload.source) && isRecord(payload.source.subagent)) {
-    const sub = payload.source.subagent
-    if (typeof sub.parent_thread_id === 'string' && sub.parent_thread_id.trim()) {
-      return sub.parent_thread_id.trim()
+function extractCodexSubagentInfo(source: unknown): {
+  parentId: string
+  title: string | null
+  isGuardian: boolean
+} {
+  let obj: unknown = source
+  if (typeof source === 'string' && source.trim().startsWith('{')) {
+    try {
+      obj = JSON.parse(source)
+    } catch {
+      return { parentId: '', title: null, isGuardian: false }
     }
   }
-  return ''
+  if (!isRecord(obj) || !isRecord(obj.subagent)) return { parentId: '', title: null, isGuardian: false }
+  const sub = obj.subagent
+  const isGuardian = sub.other === 'guardian'
+  if (isRecord(sub.thread_spawn)) {
+    const ts = sub.thread_spawn
+    const parentId = typeof ts.parent_thread_id === 'string' ? ts.parent_thread_id.trim() : ''
+    const nickname = typeof ts.agent_nickname === 'string' ? ts.agent_nickname.trim() : ''
+    const role = typeof ts.agent_role === 'string' ? ts.agent_role.trim() : ''
+    const title = sanitizeTitle([nickname, role].filter(Boolean).join(' · ')) || null
+    return { parentId, title, isGuardian }
+  }
+  const parentId = typeof sub.parent_thread_id === 'string' ? sub.parent_thread_id.trim() : ''
+  return { parentId, title: null, isGuardian }
+}
+
+function extractCodexParentId(payload: Record<string, unknown>): {
+  parentId: string
+  title: string | null
+  isGuardian: boolean
+} {
+  const fromSource = extractCodexSubagentInfo(payload.source)
+  if (typeof payload.parent_thread_id === 'string' && payload.parent_thread_id.trim()) {
+    return { parentId: payload.parent_thread_id.trim(), title: fromSource.title, isGuardian: fromSource.isGuardian }
+  }
+  return fromSource
+}
+
+function isArchivedCodexPath(filePath: string): boolean {
+  return filePath.split(/[\\/]/).includes('archived_sessions')
 }
 
 function parseCodexFile(
@@ -564,6 +604,8 @@ function parseCodexFile(
   let rawSessionId = ''
   let rawParentId = ''
   let rawForkedFromId = ''
+  let subagentTitle: string | null = null
+  let isGuardian = false
   let cwd = ''
   let branch: string | null = null
   let currentModel = ''
@@ -596,11 +638,13 @@ function parseCodexFile(
         (typeof payload.session_id === 'string' && payload.session_id.trim()) ||
         ''
       if (sid && !rawSessionId) rawSessionId = sid
-      const parentId = extractCodexParentId(payload)
+      const { parentId, title: subTitle, isGuardian: guardian } = extractCodexParentId(payload)
       if (parentId && !rawParentId) rawParentId = parentId
+      if (subTitle && !subagentTitle) subagentTitle = subTitle
+      if (guardian) isGuardian = true
       const forkId = typeof payload.forked_from_id === 'string' ? payload.forked_from_id.trim() : ''
       if (forkId && !rawForkedFromId) rawForkedFromId = forkId
-      if (!cwd && typeof payload.cwd === 'string' && payload.cwd.trim()) cwd = payload.cwd.trim()
+      if (!cwd && typeof payload.cwd === 'string' && payload.cwd.trim()) cwd = stripWinPrefix(payload.cwd.trim())
       if (!branch && isRecord(payload.git) && typeof payload.git.branch === 'string' && payload.git.branch.trim()) {
         branch = payload.git.branch.trim()
       }
@@ -618,7 +662,7 @@ function parseCodexFile(
             : ''
       if (model) currentModel = model
       if (typeof payload?.effort === 'string' && payload.effort.trim()) effort = payload.effort.trim()
-      if (!cwd && typeof payload?.cwd === 'string' && payload.cwd.trim()) cwd = payload.cwd.trim()
+      if (!cwd && typeof payload?.cwd === 'string' && payload.cwd.trim()) cwd = stripWinPrefix(payload.cwd.trim())
       continue
     }
 
@@ -759,7 +803,7 @@ function parseCodexFile(
           filePath,
           cwd,
           branch,
-          vendorTitle: null,
+          vendorTitle: subagentTitle,
           model: currentModel || null,
           effort,
           createdAtMs,
@@ -770,6 +814,8 @@ function parseCodexFile(
           parentSelfKey,
           parentVia: parentSelfKey ? 'subagent' : null,
           forkedFromSelfKey: rawForkedFromId ? ownerKey(rawForkedFromId) : null,
+          archived: isArchivedCodexPath(filePath) || isGuardian,
+          hasSwarm: false,
         }
       : null
 
@@ -801,7 +847,7 @@ function parseAgyTranscriptFile(
   if (content === null) return null
 
   const convId = path.basename(path.dirname(path.dirname(path.dirname(filePath))))
-  const selfKey = ownerKey(convId)
+  const selfKey = ownerKey(convId.toLowerCase())
   const buckets = new Map<string, UsageBucket>()
   const shellLinks: StoredShellLink[] = []
   const seenShell = new Set<string>()
@@ -883,6 +929,12 @@ function parseAgyTranscriptFile(
     mergeBucket(buckets, Math.floor(tsMs / SLOT_MS), 'agy', model, undefined, env || undefined, usage)
   }
 
+  const swarmDir = path.resolve(path.dirname(filePath), '..', 'swarm')
+  const hasSwarm =
+    statFile(path.join(swarmDir, 'swarm.json')) !== null ||
+    statFile(path.join(swarmDir, 'members.json')) !== null ||
+    statFile(path.join(swarmDir, 'board.jsonl')) !== null
+
   const conversation: StoredConversation | null =
     createdAtMs !== null &&
     updatedAtMs !== null &&
@@ -907,6 +959,8 @@ function parseAgyTranscriptFile(
           parentSelfKey: null,
           parentVia: null,
           forkedFromSelfKey: null,
+          archived: false,
+          hasSwarm,
         }
       : null
 
@@ -940,7 +994,250 @@ function parseCodexIndexMeta(filePath: string, env: string): StoredMetaTitle[] |
   }))
 }
 
-/** Copies vendor SQLite DB (+ optional -wal) to private temp dir and reads only title, workspace_uris, and parent IDs (zero preview). */
+const CODEX_STATE_ALLOWLIST = [
+  'id',
+  'title',
+  'name',
+  'cwd',
+  'archived',
+  'source',
+  'thread_source',
+  'agent_nickname',
+  'agent_role',
+] as const
+
+/** Copies Codex state*.sqlite (+ optional -wal) read-only to harvest non-prompt thread titles, cwd, lineage, and archive flags. */
+function parseCodexStateDb(
+  dbPath: string,
+  env: string,
+  rootLabel: string,
+  warnings: string[],
+): StoredMetaTitle[] | null {
+  let tmpDir: string | null = null
+  let db: DatabaseSync | null = null
+  try {
+    const dbStat = statFile(dbPath)
+    const walStat = statFile(`${dbPath}-wal`)
+    if (!dbStat || dbStat.size + (walStat?.size ?? 0) > MAX_SQLITE_COPY_BYTES) {
+      warnings.push(`Skipped oversized Codex state DB (${rootLabel}).`)
+      return null
+    }
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sidelit-logs-codex-db-'))
+    const copyDb = path.join(tmpDir, 'state.sqlite')
+    fs.copyFileSync(dbPath, copyDb)
+    if (walStat) fs.copyFileSync(`${dbPath}-wal`, `${copyDb}-wal`)
+
+    db = new DatabaseSync(copyDb, { readOnly: true })
+    const tableInfo = db.prepare('PRAGMA table_info(threads)').all() as Array<Record<string, unknown>>
+    const available = new Set(tableInfo.map((col) => (typeof col.name === 'string' ? col.name : '')).filter(Boolean))
+    if (!available.has('id')) return null
+    const selectCols = CODEX_STATE_ALLOWLIST.filter((col) => available.has(col))
+    const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM threads`).all() as Array<Record<string, unknown>>
+    const out: StoredMetaTitle[] = []
+    for (const row of rows) {
+      const rawId = typeof row.id === 'string' ? row.id.trim() : ''
+      if (!rawId) continue
+      const name = typeof row.name === 'string' ? sanitizeTitle(row.name) : ''
+      const rowTitle = typeof row.title === 'string' ? sanitizeTitle(row.title) : ''
+      const nick = typeof row.agent_nickname === 'string' ? row.agent_nickname.trim() : ''
+      const role = typeof row.agent_role === 'string' ? row.agent_role.trim() : ''
+      const roleTitle = sanitizeTitle([nick, role].filter(Boolean).join(' · '))
+      const title = name || rowTitle || roleTitle || null
+      const cwd = typeof row.cwd === 'string' && row.cwd.trim() ? stripWinPrefix(row.cwd.trim()) : null
+      const subInfo = extractCodexSubagentInfo(row.source)
+      const archived = row.archived === 1 || row.archived === true
+      const isInternal = row.thread_source === 'guardian_review' || subInfo.isGuardian
+      out.push({
+        selfKey: ownerKey(rawId),
+        agent: 'codex',
+        env,
+        title: title ?? subInfo.title,
+        cwd,
+        parentSelfKey: subInfo.parentId ? ownerKey(subInfo.parentId) : null,
+        archived,
+        isInternal,
+      })
+    }
+    return out
+  } catch (err) {
+    warnings.push(`Skipped Codex state DB (${rootLabel}): ${err instanceof Error ? err.message : String(err)}`)
+    return null
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // Ignore close error.
+    }
+    if (tmpDir) {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3 })
+      } catch {
+        // Ignore transient Windows EBUSY on temp-dir cleanup.
+      }
+    }
+  }
+}
+
+function findNewestCodexStateDb(rootDir: string): string | null {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(rootDir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  let bestPath: string | null = null
+  let bestMtime = -1
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^state.*\.sqlite$/i.test(entry.name)) continue
+    const full = path.join(rootDir, entry.name)
+    const fp = statSqliteDb(full)
+    if (fp && fp.mtimeMs > bestMtime) {
+      bestMtime = fp.mtimeMs
+      bestPath = full
+    }
+  }
+  return bestPath
+}
+
+function parseAgyAnnotations(annDir: string, env: string): { fp: FileFingerprint; items: StoredMetaTitle[] } | null {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(annDir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  const files: Array<{ name: string; full: string; fp: FileFingerprint }> = []
+  let maxMtime = 0
+  let aggSize = 0
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.pbtxt')) continue
+    const full = path.join(annDir, entry.name)
+    const fp = statFile(full)
+    if (!fp) continue
+    files.push({ name: entry.name, full, fp })
+    if (fp.mtimeMs > maxMtime) maxMtime = fp.mtimeMs
+    aggSize += fp.size + 1
+  }
+  if (files.length === 0) return null
+  return {
+    fp: { mtimeMs: maxMtime, size: aggSize },
+    items: files.flatMap(({ name, full }) => {
+      const text = readTextOrZst(full)
+      if (!text) return []
+      const convId = name.slice(0, -'.pbtxt'.length).trim()
+      if (!convId) return []
+      const archived = PBTXT_ARCHIVED.test(text)
+      const titleMatch = text.match(PBTXT_TITLE)
+      const unescaped = titleMatch ? titleMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\') : ''
+      const title = unescaped ? sanitizeTitle(unescaped) : null
+      if (!archived && !title) return []
+      return [
+        {
+          selfKey: ownerKey(convId.toLowerCase()),
+          agent: 'agy' as const,
+          env,
+          title,
+          cwd: null,
+          parentSelfKey: null,
+          archived,
+        },
+      ]
+    }),
+  }
+}
+
+function scanAgyChildrenMeta(
+  brainDir: string,
+): { fp: FileFingerprint; files: Array<{ parentId: string; kind: 'swarm' | 'subagent'; filePath: string }> } | null {
+  let convDirs: fs.Dirent[]
+  try {
+    convDirs = fs.readdirSync(brainDir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  const files: Array<{ parentId: string; kind: 'swarm' | 'subagent'; filePath: string }> = []
+  let maxMtime = 0
+  let aggSize = 0
+  for (const dir of convDirs) {
+    if (!dir.isDirectory()) continue
+    const sysDir = path.join(brainDir, dir.name, '.system_generated')
+    const membersPath = path.join(sysDir, 'swarm', 'members.json')
+    const membersFp = statFile(membersPath)
+    if (membersFp) {
+      files.push({ parentId: dir.name, kind: 'swarm', filePath: membersPath })
+      if (membersFp.mtimeMs > maxMtime) maxMtime = membersFp.mtimeMs
+      aggSize += membersFp.size + 1
+    }
+    const subDir = path.join(sysDir, 'subagents')
+    try {
+      for (const entry of fs.readdirSync(subDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+        const full = path.join(subDir, entry.name)
+        const fp = statFile(full)
+        if (!fp) continue
+        files.push({ parentId: dir.name, kind: 'subagent', filePath: full })
+        if (fp.mtimeMs > maxMtime) maxMtime = fp.mtimeMs
+        aggSize += fp.size + 1
+      }
+    } catch {
+      // No subagents directory for this conversation.
+    }
+  }
+  if (files.length === 0) return null
+  return { fp: { mtimeMs: maxMtime, size: aggSize }, files }
+}
+
+function parseAgyChildrenFiles(
+  files: Array<{ parentId: string; kind: 'swarm' | 'subagent'; filePath: string }>,
+  env: string,
+): StoredMetaTitle[] {
+  const byKey = new Map<string, StoredMetaTitle>()
+  for (const item of files) {
+    const text = readTextOrZst(item.filePath)
+    if (!text) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) continue
+    const parentSelfKey = ownerKey(item.parentId.toLowerCase())
+
+    if (item.kind === 'swarm') {
+      const membersRaw = isRecord(parsed.members) ? parsed.members : null
+      if (!membersRaw) continue
+      for (const [memberName, info] of Object.entries(membersRaw)) {
+        if (!isRecord(info)) continue
+        const convId = typeof info.conversation_id === 'string' ? info.conversation_id.trim() : ''
+        if (!convId || convId.toLowerCase() === item.parentId.toLowerCase()) continue
+        const selfKey = ownerKey(convId.toLowerCase())
+        const title = sanitizeTitle(memberName) || null
+        byKey.set(selfKey, { selfKey, agent: 'agy', env, title, cwd: null, parentSelfKey })
+      }
+    } else {
+      const convId = typeof parsed.conversationId === 'string' ? parsed.conversationId.trim() : ''
+      if (!convId || convId.toLowerCase() === item.parentId.toLowerCase()) continue
+      const selfKey = ownerKey(convId.toLowerCase())
+      const role =
+        isRecord(parsed.subagentDescriptor) && typeof parsed.subagentDescriptor.role === 'string'
+          ? sanitizeTitle(parsed.subagentDescriptor.role)
+          : ''
+      const prev = byKey.get(selfKey)
+      byKey.set(selfKey, {
+        selfKey,
+        agent: 'agy',
+        env,
+        title: prev?.title ?? (role || null),
+        cwd: null,
+        parentSelfKey,
+      })
+    }
+  }
+  return [...byKey.values()]
+}
+
+/** Copies vendor SQLite DB (+ optional -wal) to private temp dir and reads only title, agent_name, workspace_uris, parent IDs, and archive flags (zero preview). */
 function parseAgyMetaDb(dbPath: string, env: string, rootLabel: string, warnings: string[]): StoredMetaTitle[] | null {
   let tmpDir: string | null = null
   let db: DatabaseSync | null = null
@@ -958,14 +1255,25 @@ function parseAgyMetaDb(dbPath: string, env: string, rootLabel: string, warnings
 
     db = new DatabaseSync(copyDb, { readOnly: true })
     const byKey = new Map<string, StoredMetaTitle>()
-    const rows = db
-      .prepare('SELECT conversation_id, title, workspace_uris, parent_conversation_id FROM conversation_summaries')
-      .all() as Array<Record<string, unknown>>
+    let rows: Array<Record<string, unknown>>
+    try {
+      rows = db
+        .prepare(
+          'SELECT conversation_id, title, agent_name, workspace_uris, parent_conversation_id FROM conversation_summaries',
+        )
+        .all() as Array<Record<string, unknown>>
+    } catch {
+      rows = db
+        .prepare('SELECT conversation_id, title, workspace_uris, parent_conversation_id FROM conversation_summaries')
+        .all() as Array<Record<string, unknown>>
+    }
     for (const row of rows) {
       const rawId = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : ''
       if (!rawId) continue
-      const selfKey = ownerKey(rawId)
-      const title = typeof row.title === 'string' ? sanitizeTitle(row.title) : ''
+      const selfKey = ownerKey(rawId.toLowerCase())
+      const title =
+        (typeof row.title === 'string' ? sanitizeTitle(row.title) : '') ||
+        (typeof row.agent_name === 'string' ? sanitizeTitle(row.agent_name) : '')
       const cwd = decodeWorkspaceUri(row.workspace_uris)
       const parentRaw = typeof row.parent_conversation_id === 'string' ? row.parent_conversation_id.trim() : ''
       byKey.set(selfKey, {
@@ -974,7 +1282,7 @@ function parseAgyMetaDb(dbPath: string, env: string, rootLabel: string, warnings
         env,
         title: title || null,
         cwd: cwd || null,
-        parentSelfKey: parentRaw ? ownerKey(parentRaw) : null,
+        parentSelfKey: parentRaw ? ownerKey(parentRaw.toLowerCase()) : null,
       })
     }
 
@@ -987,8 +1295,8 @@ function parseAgyMetaDb(dbPath: string, env: string, rootLabel: string, warnings
         const rawId = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : ''
         const parentRaw = typeof row.parent_id === 'string' ? row.parent_id.trim() : ''
         if (!rawId || !parentRaw) continue
-        const selfKey = ownerKey(rawId)
-        const parentSelfKey = ownerKey(parentRaw)
+        const selfKey = ownerKey(rawId.toLowerCase())
+        const parentSelfKey = ownerKey(parentRaw.toLowerCase())
         const existing = byKey.get(selfKey)
         if (existing) {
           if (!existing.parentSelfKey) existing.parentSelfKey = parentSelfKey
@@ -998,6 +1306,32 @@ function parseAgyMetaDb(dbPath: string, env: string, rootLabel: string, warnings
       }
     } catch {
       // Older Antigravity DBs may not have a conversation_parents table.
+    }
+
+    // Also inspect conversations_fts archived flag when present.
+    try {
+      const archRows = db
+        .prepare('SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived = 1')
+        .all() as Array<Record<string, unknown>>
+      for (const row of archRows) {
+        const rawId = typeof row.conversation_id === 'string' ? row.conversation_id.trim() : ''
+        if (!rawId) continue
+        const selfKey = ownerKey(rawId.toLowerCase())
+        const existing = byKey.get(selfKey)
+        if (existing) existing.archived = true
+        else
+          byKey.set(selfKey, {
+            selfKey,
+            agent: 'agy',
+            env,
+            title: null,
+            cwd: null,
+            parentSelfKey: null,
+            archived: true,
+          })
+      }
+    } catch {
+      // FTS table may be absent in lightweight fixtures or older builds.
     }
 
     return [...byKey.values()]
@@ -1262,12 +1596,43 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       if (newlyParsed % CHECKPOINT_EVERY === 0) flushTx()
     }
 
-    // 2. Refresh lightweight vendor metadata stores (Codex session_index.jsonl & Antigravity conversation_summaries.db).
+    // 2. Refresh lightweight vendor metadata stores (Codex state*.sqlite & session_index.jsonl; Antigravity summaries DB, annotations, swarm/subagents).
     for (const root of roots.codex) {
+      const env = root.env ?? ''
+      const stateDbPath = findNewestCodexStateDb(root.dir)
+      if (stateDbPath) {
+        const fp = statSqliteDb(stateDbPath)
+        if (fp) {
+          const fileKey = hash24(`codex-state\0${env}\0${stateDbPath}`)
+          seenKeys.add(fileKey)
+          if (!sameFile(existingFiles.get(fileKey), fp)) {
+            const label = env ? `${env}/${path.basename(root.dir)}` : path.basename(root.dir)
+            const items = parseCodexStateDb(stateDbPath, env, label, warnings)
+            if (items) {
+              ensureTx()
+              const fileRow: FileRow = {
+                fileKey,
+                agent: 'codex',
+                env,
+                filePath: stateDbPath,
+                mtimeMs: fp.mtimeMs,
+                size: fp.size,
+                parserVer: CATALOG_PARSER_VERSION,
+                rowsWithoutTokens: 0,
+                earliestMs: null,
+                sessionHash: null,
+                forkedFromHash: null,
+              }
+              db.saveMetaTitlesFile(fileRow, items)
+              existingFiles.set(fileKey, fileRow)
+            }
+          }
+        }
+      }
+
       const indexFile = path.join(root.dir, 'session_index.jsonl')
       const fp = statFile(indexFile)
       if (!fp) continue
-      const env = root.env ?? ''
       const fileKey = hash24(`codex-meta\0${env}\0${indexFile}`)
       seenKeys.add(fileKey)
       if (sameFile(existingFiles.get(fileKey), fp)) continue
@@ -1295,32 +1660,86 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
     }
 
     for (const root of roots.agy) {
+      const env = root.env ?? ''
       const dbPath = path.join(root.dir, 'conversation_summaries.db')
       const fp = statSqliteDb(dbPath)
-      if (!fp) continue
-      const env = root.env ?? ''
-      const fileKey = hash24(`agy-meta\0${env}\0${dbPath}`)
-      seenKeys.add(fileKey)
-      if (sameFile(existingFiles.get(fileKey), fp)) continue
-      const label = env ? `${env}/${path.basename(root.dir)}` : path.basename(root.dir)
-      const items = parseAgyMetaDb(dbPath, env, label, warnings)
-      if (!items) continue
-      ensureTx()
-      const fileRow: FileRow = {
-        fileKey,
-        agent: 'agy',
-        env,
-        filePath: dbPath,
-        mtimeMs: fp.mtimeMs,
-        size: fp.size,
-        parserVer: CATALOG_PARSER_VERSION,
-        rowsWithoutTokens: 0,
-        earliestMs: null,
-        sessionHash: null,
-        forkedFromHash: null,
+      if (fp) {
+        const fileKey = hash24(`agy-meta\0${env}\0${dbPath}`)
+        seenKeys.add(fileKey)
+        if (!sameFile(existingFiles.get(fileKey), fp)) {
+          const label = env ? `${env}/${path.basename(root.dir)}` : path.basename(root.dir)
+          const items = parseAgyMetaDb(dbPath, env, label, warnings)
+          if (items) {
+            ensureTx()
+            const fileRow: FileRow = {
+              fileKey,
+              agent: 'agy',
+              env,
+              filePath: dbPath,
+              mtimeMs: fp.mtimeMs,
+              size: fp.size,
+              parserVer: CATALOG_PARSER_VERSION,
+              rowsWithoutTokens: 0,
+              earliestMs: null,
+              sessionHash: null,
+              forkedFromHash: null,
+            }
+            db.saveMetaTitlesFile(fileRow, items)
+            existingFiles.set(fileKey, fileRow)
+          }
+        }
       }
-      db.saveMetaTitlesFile(fileRow, items)
-      existingFiles.set(fileKey, fileRow)
+
+      const annDir = path.join(root.dir, 'annotations')
+      const annScan = parseAgyAnnotations(annDir, env)
+      if (annScan) {
+        const fileKey = hash24(`agy-annotations\0${env}\0${annDir}`)
+        seenKeys.add(fileKey)
+        if (!sameFile(existingFiles.get(fileKey), annScan.fp)) {
+          ensureTx()
+          const fileRow: FileRow = {
+            fileKey,
+            agent: 'agy',
+            env,
+            filePath: annDir,
+            mtimeMs: annScan.fp.mtimeMs,
+            size: annScan.fp.size,
+            parserVer: CATALOG_PARSER_VERSION,
+            rowsWithoutTokens: 0,
+            earliestMs: null,
+            sessionHash: null,
+            forkedFromHash: null,
+          }
+          db.saveMetaTitlesFile(fileRow, annScan.items)
+          existingFiles.set(fileKey, fileRow)
+        }
+      }
+
+      const brainDir = path.join(root.dir, 'brain')
+      const childScan = scanAgyChildrenMeta(brainDir)
+      if (childScan) {
+        const fileKey = hash24(`agy-children\0${env}\0${brainDir}`)
+        seenKeys.add(fileKey)
+        if (!sameFile(existingFiles.get(fileKey), childScan.fp)) {
+          const items = parseAgyChildrenFiles(childScan.files, env)
+          ensureTx()
+          const fileRow: FileRow = {
+            fileKey,
+            agent: 'agy',
+            env,
+            filePath: brainDir,
+            mtimeMs: childScan.fp.mtimeMs,
+            size: childScan.fp.size,
+            parserVer: CATALOG_PARSER_VERSION,
+            rowsWithoutTokens: 0,
+            earliestMs: null,
+            sessionHash: null,
+            forkedFromHash: null,
+          }
+          db.saveMetaTitlesFile(fileRow, items)
+          existingFiles.set(fileKey, fileRow)
+        }
+      }
     }
 
     if (!partial) {
@@ -1425,6 +1844,8 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         title: m.title ?? prev?.title ?? null,
         cwd: m.cwd ?? prev?.cwd ?? null,
         parentSelfKey: m.parentSelfKey ?? prev?.parentSelfKey ?? null,
+        archived: Boolean(m.archived || prev?.archived),
+        isInternal: Boolean(m.isInternal || prev?.isInternal),
       })
     }
 
@@ -1437,10 +1858,14 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
     }
 
     const allConvs = db.readConversations(seenKeys)
-    const enriched: ListedNativeSession[] = allConvs.map((conv) => {
+    const enriched: ListedNativeSession[] = []
+    for (const conv of allConvs) {
       const meta = metaOverlay.get(`${conv.agent}\0${conv.env}\0${conv.selfKey}`)
+      // Exclude archived and internal guardian sessions from ListedNativeSession (Usage buckets remain untouched).
+      if (conv.archived || meta?.archived || meta?.isInternal) continue
+
       const title = conv.vendorTitle || meta?.title || undefined
-      const cwd = conv.cwd || meta?.cwd || ''
+      const cwd = stripWinPrefix(conv.cwd || meta?.cwd || '')
       let parentSelfKey = conv.parentSelfKey ?? meta?.parentSelfKey ?? null
       let parentVia: 'subagent' | 'shell' | null = parentSelfKey ? (conv.parentVia ?? 'subagent') : null
 
@@ -1461,7 +1886,7 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
 
       const isLive = conv.lastTurnOpen && nowMs - conv.updatedAtMs < LIVE_WINDOW_MS
       const hasUsage = conv.usage.inputTokens > 0 || conv.usage.outputTokens > 0
-      return {
+      enriched.push({
         id: conv.publicId,
         selfKey: conv.selfKey,
         agent: conv.agent,
@@ -1478,9 +1903,11 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
         ...(hasUsage ? { usage: conv.usage } : {}),
         ...(parentSelfKey && parentVia ? { parent: { selfKey: parentSelfKey, via: parentVia } } : {}),
         ...(conv.forkedFromSelfKey ? { forkedFrom: conv.forkedFromSelfKey } : {}),
+        ...(conv.hasSwarm ? { hasSwarm: true } : {}),
+        ...(conv.lastTurnOpen ? { openTurn: true } : {}),
         nativeEnded: !isLive,
-      }
-    })
+      })
+    }
 
     // Cap to newest MAX_RETURNED_SESSIONS plus parent/child closure so IPC stays small and sub-100ms.
     const selected = selectCappedWithClosure(enriched, MAX_RETURNED_SESSIONS)

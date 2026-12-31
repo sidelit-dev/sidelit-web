@@ -66,6 +66,7 @@ test('writeCoreConfig validates via sidelit help --json, enforces expectedHash, 
   process.env.SIDELIT_HOME = sidelitHome
 
   const runner = createSidelitRunner({ sidelitPath: fakeBin })
+  assert.equal('stop' in runner, false, 'pure read-only SidelitRunner must not expose stop')
   const current = await readCoreConfig(runner)
   assert.ok(current.hash, 'expected readCoreConfig to return an initial content hash')
 

@@ -1,12 +1,12 @@
 // What the session was worth and what caching saved, opening a statement of what each agent used.
-import { type MainSession, type Round, roundHeadline } from '@shared/main-sessions.ts'
+import { type MainSession, type Round, roundHeadline, sessionRuns } from '@shared/main-sessions.ts'
 import { cacheHitPercent, costStatement, type StatementLine } from '@shared/pricing.ts'
 import { ChevronDown } from 'lucide-react'
 import { type ReactNode, useId, useMemo, useRef } from 'react'
 import { t } from '../i18n'
 import { compactNumber, formatUsd, shortAgentName } from '../store/format'
 import { AgentMark } from './icons'
-import { Usd } from './kit'
+import { Dot, Usd } from './kit'
 
 const TOP_ROUNDS = 3
 
@@ -47,11 +47,24 @@ function CacheRing({ percent }: { percent: number }) {
   )
 }
 
-export function TelemetryPopover({ session, onOpen }: { session: MainSession; onOpen: (round: Round) => void }) {
+export function TelemetryPopover({
+  session,
+  onOpen,
+  compact = false,
+}: {
+  session: MainSession
+  onOpen: (round: Round) => void
+  compact?: boolean
+}) {
   const id = useId()
   const popover = useRef<HTMLDivElement>(null)
-  const { rounds, usage, estimatedUsd } = session
-  const { agents, total } = useMemo(() => costStatement(rounds.flatMap((round) => round.runs)), [rounds])
+  const { rounds, root, usage, estimatedUsd } = session
+  const statementRuns = useMemo(() => {
+    const childRuns = rounds.flatMap((round) => round.runs)
+    if (childRuns.length > 0) return childRuns
+    return root ? sessionRuns(root) : []
+  }, [rounds, root])
+  const { agents, total } = useMemo(() => costStatement(statementRuns), [statementRuns])
   const cached = cacheHitPercent(usage)
   // Whole-tree CLI costs can include subagents outside the token counts.
   const saved = total.native || total.unpriced ? 0 : total.uncachedUsd - total.usd
@@ -60,7 +73,26 @@ export function TelemetryPopover({ session, onOpen }: { session: MainSession; on
     .sort((a, b) => b.estimatedUsd - a.estimatedUsd)
     .slice(0, TOP_ROUNDS)
 
-  return (
+  const trigger = compact ? (
+    <div className="flex shrink-0 items-center gap-2 text-[12px] whitespace-nowrap text-[var(--ink-3)]">
+      {(estimatedUsd > 0 || total.reported > 0) && (
+        <button
+          type="button"
+          popoverTarget={id}
+          className="group inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 font-mono font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--hover)]"
+        >
+          <span>{estimatedUsd > 0 || total.reported > total.unpriced ? <Usd value={estimatedUsd} /> : '–'}</span>
+          <ChevronDown size={12} className="text-[var(--ink-3)] transition-transform group-aria-expanded:rotate-180" />
+        </button>
+      )}
+      {cached !== null && (
+        <>
+          {(estimatedUsd > 0 || total.reported > 0) && <Dot />}
+          <span>{t('metrics.cached', { pct: cached })}</span>
+        </>
+      )}
+    </div>
+  ) : (
     <>
       {total.reported > 0 && (
         <button type="button" popoverTarget={id} className="group cursor-pointer text-left hover:text-[var(--ink)]">
@@ -82,7 +114,12 @@ export function TelemetryPopover({ session, onOpen }: { session: MainSession; on
           </div>
         </div>
       )}
+    </>
+  )
 
+  return (
+    <>
+      {trigger}
       <div
         ref={popover}
         id={id}

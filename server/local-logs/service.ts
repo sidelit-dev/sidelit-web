@@ -1,5 +1,5 @@
 // Single-toggle server coordinator for local-log usage snapshots, native sessions, and lazy transcript reads.
-import type { UsageApiPayload, WebSettings, WslTarget } from '../../shared/contract.ts'
+import type { SwarmSnapshot, UsageApiPayload, WebSettings, WslTarget } from '../../shared/contract.ts'
 import type { ListedNativeSession, LocalLogsSnapshot, NativeTranscript } from '../../shared/local-logs.ts'
 import { createLocalLogsClient, type LocalLogsClient } from './client.ts'
 
@@ -12,6 +12,7 @@ export interface LocalLogsService {
   getUsage(refresh: boolean, wslTargets: WslTarget[]): Promise<UsageApiPayload>
   getNativeSessions(wslTargets: WslTarget[]): ListedNativeSession[]
   readTranscript(publicId: string, wslTargets: WslTarget[]): Promise<NativeTranscript>
+  readSwarm(publicId: string, wslTargets: WslTarget[]): Promise<SwarmSnapshot | null>
   onSettingsChanged(settings: Pick<WebSettings, 'localLogs'> & { wslDistros?: WslTarget[] }): Promise<void>
   close(): Promise<void>
 }
@@ -25,7 +26,7 @@ export interface LocalLogsServiceOptions {
 }
 
 type LocalLogsClientLike = Pick<LocalLogsClient, 'scan' | 'readTranscript' | 'clearCache'> &
-  Partial<Pick<LocalLogsClient, 'abortAll'>>
+  Partial<Pick<LocalLogsClient, 'readSwarm' | 'abortAll'>>
 
 function wslSignature(targets: WslTarget[]): string {
   return targets
@@ -149,6 +150,10 @@ export function createLocalLogsService(
 
     readTranscript(publicId: string, wslTargets: WslTarget[]): Promise<NativeTranscript> {
       return client.readTranscript(publicId, wslTargets, { env: options.env })
+    },
+
+    readSwarm(publicId: string, wslTargets: WslTarget[]): Promise<SwarmSnapshot | null> {
+      return client.readSwarm ? client.readSwarm(publicId, wslTargets, { env: options.env }) : Promise.resolve(null)
     },
 
     async onSettingsChanged(settings: Pick<WebSettings, 'localLogs'> & { wslDistros?: WslTarget[] }): Promise<void> {

@@ -404,6 +404,38 @@ body,
     animation: rise 220ms var(--ease);
   }
 
+  .chat[data-modal][data-wide] > .chat-frame {
+    @apply w-[min(860px,94vw)];
+  }
+
+  .follow-pill {
+    @apply absolute bottom-3 left-1/2 z-10 inline-flex h-[30px] -translate-x-1/2 cursor-pointer items-center gap-[7px] rounded-full border border-[var(--line-strong)] bg-[var(--raised)] px-[13px] text-[12px] font-medium whitespace-nowrap text-[var(--ink)] shadow-[var(--float)] transition-colors hover:border-[var(--select)];
+  }
+
+  .swarm-open-chip {
+    @apply mt-0.5 inline-flex h-[29px] cursor-pointer items-center gap-[7px] rounded-[7px] border border-[var(--line-strong)] bg-[var(--surface)] px-[11px] text-[12.5px] font-medium text-[var(--ink)] transition-colors hover:border-[var(--select)] hover:bg-[var(--raised)];
+  }
+
+  .wakeup-strip {
+    @apply inline-flex max-w-full items-center gap-[7px] rounded-[6px] border border-[var(--line)] bg-[var(--inset)] px-[10px] py-[4px] text-[11.5px] text-[var(--ink-3)];
+  }
+
+  .mention {
+    @apply font-medium text-[var(--ink)] underline decoration-[var(--line-strong)] underline-offset-[2px] hover:decoration-current;
+  }
+
+  .seq-ref {
+    @apply rounded-[4px] border border-dotted border-[var(--line-strong)] bg-[var(--inset)] px-[4px] py-[0.5px] font-mono text-[11px] text-[var(--ink)] hover:border-[var(--select)];
+  }
+
+  .done-badge {
+    @apply mr-1 inline-flex h-[17px] items-center gap-[3px] rounded-[4px] border border-[var(--line-strong)] px-[5px] align-baseline text-[11px] text-[var(--ink-2)];
+  }
+
+  .stall-badge {
+    @apply mr-1 inline-flex h-[17px] items-center rounded-[4px] border border-[color-mix(in_oklab,var(--warn)_45%,transparent)] bg-[var(--warn-fill)] px-[5px] align-baseline text-[11px] font-medium text-[var(--warn)];
+  }
+
   .scrim {
     @apply fixed inset-0 bg-[light-dark(rgb(15_16_20_/_0.32),rgb(0_0_0_/_0.58))] backdrop-blur-[3px];
     animation: reveal 200ms;
@@ -554,6 +586,8 @@ body:has(.resize-handle[data-dragging]) {
 }
 
 .round[data-focused] { animation: arrive 1400ms var(--ease) 200ms backwards; }
+
+.post-row[data-focused] { animation: arrive 1400ms var(--ease) backwards; }
 
 /* Heights glide between a cut and the full content, in browsers that can interpolate `auto`. */
 .collapsible,

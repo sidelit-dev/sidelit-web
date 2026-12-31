@@ -3,7 +3,7 @@ import { type ChildProcess, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { WslTarget } from '../../shared/contract.ts'
+import type { SwarmSnapshot, WslTarget } from '../../shared/contract.ts'
 import {
   LOCAL_LOGS_PROTOCOL_VERSION,
   type LocalLogsRequest,
@@ -101,8 +101,8 @@ function wslKey(targets?: WslTarget[]): string {
 }
 
 function flightKeyOf(request: LocalLogsRequest): string {
-  if (request.op === 'transcript') {
-    return `transcript|${request.publicId}|${wslKey(request.wslTargets)}`
+  if (request.op === 'transcript' || request.op === 'swarm') {
+    return `${request.op}|${request.publicId}|${wslKey(request.wslTargets)}`
   }
   return `scan|${wslKey(request.wslTargets)}|${request.budgetMs ?? ''}`
 }
@@ -278,6 +278,24 @@ export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
         callOptions,
       )
       if (response.ok && response.op === 'transcript') return response.data
+      throw new Error(response.ok ? `Unexpected response op "${response.op}".` : response.error)
+    },
+
+    async readSwarm(
+      publicId: string,
+      wslTargets?: WslTarget[],
+      callOptions: ExecLocalLogsOptions = {},
+    ): Promise<SwarmSnapshot | null> {
+      const response = await request(
+        {
+          version: LOCAL_LOGS_PROTOCOL_VERSION,
+          op: 'swarm',
+          publicId,
+          ...(wslTargets ? { wslTargets } : {}),
+        },
+        callOptions,
+      )
+      if (response.ok && response.op === 'swarm') return response.data
       throw new Error(response.ok ? `Unexpected response op "${response.op}".` : response.error)
     },
 

@@ -1,5 +1,5 @@
-// Safe Markdown rendering; wide tables scroll inside their own container, and code blocks can be copied.
-import { Copy } from 'lucide-react'
+// Safe Markdown rendering; wide tables scroll inside their own container, code blocks copy, and internal links route cleanly.
+import { ArrowUpRight, Copy, LayoutGrid } from 'lucide-react'
 import { isValidElement, memo, type ReactNode, useMemo } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -7,8 +7,22 @@ import { t } from '../i18n'
 import { IconButton } from './kit'
 
 export type OnCopy = (text: string, done: string) => void
+export type OnOpenLink = (href: string) => boolean
 
 const PLUGINS = [remarkGfm]
+const ALLOWED_PROTOCOLS = new Set(['http:', 'https:', 'mailto:', 'sidecar:', 'conversation:'])
+
+function safeUrlTransform(url: string): string {
+  const trimmed = url.trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('#')) return trimmed
+  try {
+    const parsed = new URL(trimmed)
+    return ALLOWED_PROTOCOLS.has(parsed.protocol.toLowerCase()) ? trimmed : ''
+  } catch {
+    return ''
+  }
+}
 
 function DiffLine({ line }: { line: string }) {
   if (line.startsWith('+')) return <ins>{line}</ins>
@@ -53,15 +67,47 @@ function CodeBlock({ children, onCopy }: { children: ReactNode; onCopy: OnCopy }
 export const Markdown = memo(function Markdown({
   text,
   onCopy,
+  onOpenLink,
   className = '',
 }: {
   text: string
   onCopy: OnCopy
+  onOpenLink?: OnOpenLink
   className?: string
 }) {
   const components = useMemo<Components>(
     () => ({
-      a: ({ node: _, ...props }) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+      a: ({ node: _, href, children, ...props }) => {
+        if (!href) return <span>{children}</span>
+        if (href.startsWith('sidecar://swarm') && onOpenLink) {
+          return (
+            <button type="button" onClick={() => onOpenLink(href)} className="swarm-open-chip">
+              <LayoutGrid size={13} className="shrink-0 text-[var(--ink-3)]" aria-hidden="true" />
+              <span>{children}</span>
+              <ArrowUpRight size={12} className="shrink-0 text-[var(--ink-4)]" aria-hidden="true" />
+            </button>
+          )
+        }
+        if (href.startsWith('conversation://') && onOpenLink) {
+          return (
+            <a
+              {...props}
+              href={href}
+              onClick={(event) => {
+                event.preventDefault()
+                onOpenLink(href)
+              }}
+            >
+              {children}
+            </a>
+          )
+        }
+        return (
+          <a {...props} href={href} target="_blank" rel="noopener noreferrer">
+            {children}
+          </a>
+        )
+      },
       table: ({ node: _, ...props }) => (
         <div className="table-scroll quiet-scroll">
           <table {...props} />
@@ -69,11 +115,11 @@ export const Markdown = memo(function Markdown({
       ),
       pre: ({ children }) => <CodeBlock onCopy={onCopy}>{children}</CodeBlock>,
     }),
-    [onCopy],
+    [onCopy, onOpenLink],
   )
   return (
     <div className={`md-prose min-w-0 ${className}`}>
-      <ReactMarkdown remarkPlugins={PLUGINS} components={components}>
+      <ReactMarkdown remarkPlugins={PLUGINS} urlTransform={safeUrlTransform} components={components}>
         {text}
       </ReactMarkdown>
     </div>

@@ -13,6 +13,7 @@ import type {
   SessionDetail,
   SkillStatusPayload,
   SkillTargetId,
+  SwarmSnapshot,
   UsageApiPayload,
   WebSettings,
 } from '@shared/contract.ts'
@@ -56,14 +57,16 @@ const envQuery = (env?: string, extra: Record<string, string> = {}) => {
   return qs ? `?${qs}` : ''
 }
 
+export const fetchSwarm = (id: string, env?: string) =>
+  request<SwarmSnapshot | null>(`${sessionUrl(id)}/swarm${envQuery(env)}`)
+
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
   sessions: () => request<Session[]>('/api/sessions'),
   session: (id: string, env?: string) => request<SessionDetail>(`${sessionUrl(id)}${envQuery(env)}`),
   events: (id: string, since: number, env?: string) =>
     request<EventPage>(`${sessionUrl(id)}/events${envQuery(env, { since: String(since) })}`),
-  stopSession: (id: string, env?: string) =>
-    request<unknown>(`${sessionUrl(id)}/stop`, 'POST', { confirm: true, ...(env && { env }) }),
+  swarm: fetchSwarm,
   quota: (agent: string, env: string) => request<QuotaReport>(`/api/quota?${new URLSearchParams({ agent, env })}`),
   doctor: (env: string) => request<DoctorReport>('/api/doctor', 'POST', { env }),
   clean: (days: number, dryRun: boolean) =>

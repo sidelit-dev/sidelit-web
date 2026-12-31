@@ -7,7 +7,7 @@ import { type MessageKey, t } from '../i18n'
 import { formatDuration } from '../store/format'
 import type { ReadEntry } from '../store/useTranscripts'
 import { Disclosure } from './Collapsible'
-import { Markdown, type OnCopy } from './Markdown'
+import { Markdown, type OnCopy, type OnOpenLink } from './Markdown'
 
 type ToolStep = Extract<Step, { kind: 'tool' }>
 
@@ -123,8 +123,17 @@ function blocksOf(steps: Step[]): Step[][] {
 const isTool = (step: Step): step is ToolStep => step.kind === 'tool'
 
 /** What the agent is writing or thinking, before any of it reaches the log. */
-function Now({ live = {}, onCopy }: { live?: NonNullable<ReadEntry['data']>['live']; onCopy: OnCopy }) {
-  if (live.preview) return <Markdown text={live.preview} onCopy={onCopy} className="my-[10px] text-[13.5px]!" />
+function Now({
+  live = {},
+  onCopy,
+  onOpenLink,
+}: {
+  live?: NonNullable<ReadEntry['data']>['live']
+  onCopy: OnCopy
+  onOpenLink?: OnOpenLink
+}) {
+  if (live.preview)
+    return <Markdown text={live.preview} onCopy={onCopy} onOpenLink={onOpenLink} className="my-[10px] text-[13.5px]!" />
   return (
     <div className="my-[10px] text-[13px]">
       <span className="shimmer">{t('chat.thinking')}</span>
@@ -138,24 +147,35 @@ interface StepListProps {
   running: boolean
   live?: NonNullable<ReadEntry['data']>['live']
   onCopy: OnCopy
+  onOpenLink?: OnOpenLink
 }
 
 // Memoized because the live clock re-renders its parents every second.
-export const StepList = memo(function StepList({ turn, running, live, onCopy }: StepListProps) {
-  const last = turn.steps.at(-1)
+export const StepList = memo(function StepList({ turn, running, live, onCopy, onOpenLink }: StepListProps) {
+  const visibleSteps = turn.steps.filter((step) => !(step.kind === 'notice' && step.label === 'wakeup'))
+  const last = visibleSteps.at(-1)
   const active = running && last && isTool(last) && last.state === 'running' ? last : undefined
   // The preview of a text that has been logged since would only repeat it.
   const logged = last?.kind === 'note' && last.text === live?.preview
 
   return (
     <div className="pt-[8px]">
-      {blocksOf(active ? turn.steps.slice(0, -1) : turn.steps).map((block) => {
+      {blocksOf(active ? visibleSteps.slice(0, -1) : visibleSteps).map((block) => {
         const [first] = block
         // Steps are only appended while a turn runs, so position identifies them.
-        const key = turn.steps.indexOf(first)
+        const key = visibleSteps.indexOf(first)
         if (first.kind === 'tool') return <ActivityGroup key={key} steps={block.filter(isTool)} />
-        if (first.kind === 'note')
-          return <Markdown key={key} text={first.text} onCopy={onCopy} className="my-[10px] text-[13.5px]!" />
+        if (first.kind === 'note') {
+          return (
+            <Markdown
+              key={key}
+              text={first.text}
+              onCopy={onCopy}
+              onOpenLink={onOpenLink}
+              className="my-[10px] text-[13.5px]!"
+            />
+          )
+        }
         if (first.label === 'compacted') {
           return (
             <div
@@ -185,7 +205,7 @@ export const StepList = memo(function StepList({ turn, running, live, onCopy }: 
         )
       })}
       {active && <ActivityGroup key="active" steps={[active]} active />}
-      {running && !active && <Now live={logged ? undefined : live} onCopy={onCopy} />}
+      {running && !active && <Now live={logged ? undefined : live} onCopy={onCopy} onOpenLink={onOpenLink} />}
     </div>
   )
 })

@@ -13,7 +13,7 @@ import { handleLocalLogsRequest } from '../server/local-logs/index.ts'
 import { discoverRoots } from '../server/local-logs/paths.ts'
 import { ownerKey, scanLocalLogs } from '../server/local-logs/scanner.ts'
 import { createLocalLogsService } from '../server/local-logs/service.ts'
-import { readNativeTranscript } from '../server/local-logs/transcripts.ts'
+import { cleanAgyUserInput, readNativeSwarm, readNativeTranscript } from '../server/local-logs/transcripts.ts'
 import { LOCAL_LOGS_PROTOCOL_VERSION, type LocalLogsSnapshot } from '../shared/local-logs.ts'
 import { buildTurns } from '../shared/turns.ts'
 
@@ -1064,6 +1064,7 @@ test('LocalLogsService auto-continues partial scans, revokes WSL targets, and ab
       return passes < 3 ? makeSnap(true, wsl) : makeSnap(false, wsl)
     },
     readTranscript: async () => ({ events: [], detail: {} }),
+    readSwarm: async () => null,
     abortAll: async () => {},
     clearCache: () => {},
   }
@@ -1099,7 +1100,7 @@ test('LocalLogsService auto-continues partial scans, revokes WSL targets, and ab
       '  const dir = path.join(process.env.SIDELIT_WEB_HOME, "cache")',
       '  fs.mkdirSync(dir, { recursive: true })',
       '  fs.writeFileSync(path.join(dir, "catalog-v1.sqlite"), "recreated")',
-      '  process.stdout.write(JSON.stringify({ version: 1, ok: true, op: "scan", data: { version: 1, scannedAt: new Date().toISOString(), partial: false, buckets: [], sessions: [], coverage: {} } }))',
+      `  process.stdout.write(JSON.stringify({ version: ${LOCAL_LOGS_PROTOCOL_VERSION}, ok: true, op: "scan", data: { version: ${LOCAL_LOGS_PROTOCOL_VERSION}, scannedAt: new Date().toISOString(), partial: false, buckets: [], sessions: [], coverage: {} } }))`,
       '}, 150)',
     ].join('\n'),
     'utf8',
@@ -1116,4 +1117,404 @@ test('LocalLogsService auto-continues partial scans, revokes WSL targets, and ab
   await new Promise((resolve) => setTimeout(resolve, 250))
   assert.equal(fs.existsSync(cacheFile), false)
   await slowService.close()
+})
+
+test('Codex Catalog v2 excludes archived and guardian threads from sessions while retaining usage buckets, strips \\\\?\\ cwd, and never caches prompt/preview', (t) => {
+  const tmp = makeTempDir(t)
+  const codexRoot = path.join(tmp, 'codex')
+  const catalogPath = path.join(tmp, 'cache', 'codex-v2.sqlite')
+  const ts = '2026-10-15T10:00:00.000Z'
+
+  const activeParentUuid = '10101010-1111-4000-8000-000000000001'
+  const spawnedChildUuid = '10101010-1111-4000-8000-000000000002'
+  const archivedDirUuid = '10101010-1111-4000-8000-000000000003'
+  const archivedDbUuid = '10101010-1111-4000-8000-000000000004'
+  const guardianUuid = '10101010-1111-4000-8000-000000000005'
+
+  const tokenRow = (tokens: number) => ({
+    timestamp: ts,
+    type: 'event_msg',
+    payload: {
+      type: 'token_count',
+      info: {
+        last_usage_includes_reasoning: true,
+        last_token_usage: { input_tokens: tokens, output_tokens: 10 },
+        total_token_usage: { input_tokens: tokens, output_tokens: 10 },
+      },
+    },
+  })
+
+  writeJsonl(path.join(codexRoot, 'sessions', '2026', '10', '15', 'parent.jsonl'), [
+    {
+      timestamp: ts,
+      type: 'session_meta',
+      payload: { id: activeParentUuid, cwd: '\\\\?\\C:\\Users\\dev\\new-chat' },
+    },
+    { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    tokenRow(100),
+  ])
+  writeJsonl(path.join(codexRoot, 'sessions', '2026', '10', '15', 'child.jsonl'), [
+    {
+      timestamp: ts,
+      type: 'session_meta',
+      payload: {
+        id: spawnedChildUuid,
+        cwd: '\\\\?\\C:\\Users\\dev\\new-chat',
+        source: { subagent: { thread_spawn: { parent_thread_id: activeParentUuid } } },
+      },
+    },
+    { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    tokenRow(200),
+  ])
+  writeJsonl(path.join(codexRoot, 'archived_sessions', 'archived-file.jsonl'), [
+    { timestamp: ts, type: 'session_meta', payload: { id: archivedDirUuid, cwd: '/repo' } },
+    { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    tokenRow(300),
+  ])
+  writeJsonl(path.join(codexRoot, 'sessions', '2026', '10', '15', 'archived-in-db.jsonl'), [
+    { timestamp: ts, type: 'session_meta', payload: { id: archivedDbUuid, cwd: '/repo' } },
+    { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    tokenRow(400),
+  ])
+  writeJsonl(path.join(codexRoot, 'sessions', '2026', '10', '15', 'guardian.jsonl'), [
+    {
+      timestamp: ts,
+      type: 'session_meta',
+      payload: { id: guardianUuid, cwd: '/repo', source: { subagent: { other: 'guardian' } } },
+    },
+    { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    tokenRow(500),
+  ])
+
+  const stateDb = new DatabaseSync(path.join(codexRoot, 'state_5.sqlite'))
+  try {
+    stateDb.exec('PRAGMA journal_mode = WAL')
+    stateDb.exec(
+      'CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER, title TEXT, name TEXT, agent_nickname TEXT, agent_role TEXT, source TEXT, cwd TEXT, git_branch TEXT, first_user_message TEXT, preview TEXT)',
+    )
+    const ins = stateDb.prepare(
+      'INSERT INTO threads (id, archived, title, name, agent_nickname, agent_role, source, cwd, git_branch, first_user_message, preview) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    ins.run(
+      activeParentUuid,
+      0,
+      'Parent DB Title',
+      null,
+      null,
+      null,
+      null,
+      '\\\\?\\C:\\Users\\dev\\new-chat',
+      'main',
+      'CANARY_CODEX_FIRST_MSG_999',
+      'CANARY_CODEX_PREVIEW_888',
+    )
+    ins.run(
+      spawnedChildUuid,
+      0,
+      null,
+      null,
+      'Planner Bot',
+      null,
+      null,
+      '\\\\?\\C:\\Users\\dev\\new-chat',
+      'main',
+      'CANARY_CODEX_FIRST_MSG_999',
+      'CANARY_CODEX_PREVIEW_888',
+    )
+    ins.run(archivedDbUuid, 1, 'Archived DB Thread', null, null, null, null, '/repo', null, null, null)
+    ins.run(guardianUuid, 0, 'Guardian Internal', null, null, null, 'guardian_review', '/repo', null, null, null)
+  } finally {
+    stateDb.close()
+  }
+
+  const snapshot = scanLocalLogs({ roots: { codex: [{ dir: codexRoot }] }, catalogPath })
+  // All 5 files' tokens (100+200+300+400+500 = 1500) MUST remain in Usage buckets.
+  assert.equal(
+    snapshot.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
+    1500,
+  )
+
+  // Archived (both folder and DB) and guardian threads MUST be excluded from ListedNativeSession[].
+  const keys = new Set(snapshot.sessions.map((s) => s.selfKey))
+  assert.equal(keys.has(expectedOwnerKey(activeParentUuid)), true)
+  assert.equal(keys.has(expectedOwnerKey(spawnedChildUuid)), true)
+  assert.equal(keys.has(expectedOwnerKey(archivedDirUuid)), false)
+  assert.equal(keys.has(expectedOwnerKey(archivedDbUuid)), false)
+  assert.equal(keys.has(expectedOwnerKey(guardianUuid)), false)
+
+  const parent = snapshot.sessions.find((s) => s.selfKey === expectedOwnerKey(activeParentUuid))
+  assert.equal(parent?.cwd, 'C:\\Users\\dev\\new-chat')
+  assert.equal(parent?.title, 'Parent DB Title')
+
+  const child = snapshot.sessions.find((s) => s.selfKey === expectedOwnerKey(spawnedChildUuid))
+  assert.deepEqual(child?.parent, { selfKey: expectedOwnerKey(activeParentUuid), via: 'subagent' })
+  assert.equal(child?.title, 'Planner Bot')
+
+  const catalogRaw =
+    fs.readFileSync(catalogPath).toString('latin1') +
+    (fs.existsSync(`${catalogPath}-wal`) ? fs.readFileSync(`${catalogPath}-wal`).toString('latin1') : '')
+  assert.equal(catalogRaw.includes('CANARY_CODEX_FIRST_MSG_999'), false)
+  assert.equal(catalogRaw.includes('CANARY_CODEX_PREVIEW_888'), false)
+})
+
+test('Antigravity Catalog v2 handles pbtxt annotations, FTS archives, agent_name fallback, subagent/swarm metadata, live open turns, XML cleaning, and readNativeSwarm', async (t) => {
+  const tmp = makeTempDir(t)
+  const fakeHome = path.join(tmp, 'home')
+  const webHome = path.join(tmp, 'web-home')
+  const claudeDir = path.join(tmp, 'claude')
+  const codexDir = path.join(tmp, 'codex')
+  const agyRoot = path.join(tmp, 'agy')
+  for (const dir of [fakeHome, webHome, claudeDir, codexDir, agyRoot]) fs.mkdirSync(dir, { recursive: true })
+  const catalogPath = path.join(tmp, 'cache', 'agy-v2.sqlite')
+
+  const coordUuid = '20202020-1111-4000-8000-000000000001'
+  const workerUuid = '20202020-1111-4000-8000-000000000002'
+  const subagentUuid = '20202020-1111-4000-8000-000000000003'
+  const pbArchivedUuid = '20202020-1111-4000-8000-000000000004'
+  const ftsArchivedUuid = '20202020-1111-4000-8000-000000000005'
+  const staleUuid = '20202020-1111-4000-8000-000000000006'
+  const recentIso = new Date(Date.now() - 10_000).toISOString()
+  const staleIso = '2025-01-01T10:00:00.000Z'
+
+  // Seed annotations/*.pbtxt (custom title override + archived: true exclusion).
+  const annDir = path.join(agyRoot, 'annotations')
+  fs.mkdirSync(annDir, { recursive: true })
+  fs.writeFileSync(path.join(annDir, `${coordUuid}.pbtxt`), 'title: "Annotated Coordinator Title"\n', 'utf8')
+  fs.writeFileSync(path.join(annDir, `${pbArchivedUuid}.pbtxt`), 'archived: true\ntitle: "PB Archived"\n', 'utf8')
+
+  // Seed conversation_summaries.db with agent_name fallback, preview canary, and conversations_fts archived = 1.
+  const db = new DatabaseSync(path.join(agyRoot, 'conversation_summaries.db'))
+  try {
+    db.exec('PRAGMA journal_mode = WAL')
+    db.exec(
+      'CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, agent_name TEXT, preview TEXT, workspace_uris TEXT, parent_conversation_id TEXT)',
+    )
+    db.exec('CREATE TABLE conversations_fts (conversation_id TEXT, archived INTEGER)')
+    const ins = db.prepare(
+      'INSERT INTO conversation_summaries (conversation_id, title, agent_name, preview, workspace_uris, parent_conversation_id) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    ins.run(coordUuid, '', 'Coord Fallback', 'CANARY_AGY_FTS_PREVIEW_777', JSON.stringify(['file:///tmp/ws']), null)
+    ins.run(
+      staleUuid,
+      '',
+      'Agent Name Fallback',
+      'CANARY_AGY_FTS_PREVIEW_777',
+      JSON.stringify(['file:///tmp/ws']),
+      null,
+    )
+    ins.run(
+      ftsArchivedUuid,
+      'FTS Archived',
+      null,
+      'CANARY_AGY_FTS_PREVIEW_777',
+      JSON.stringify(['file:///tmp/ws']),
+      null,
+    )
+    db.prepare('INSERT INTO conversations_fts (conversation_id, archived) VALUES (?, ?)').run(ftsArchivedUuid, 1)
+  } finally {
+    db.close()
+  }
+
+  // Seed coordinator transcript with live open turn (< 5m) and XML-wrapped USER_INPUT + pure SYSTEM_MESSAGE wakeup.
+  const coordDir = path.join(agyRoot, 'brain', coordUuid, '.system_generated')
+  writeJsonl(path.join(coordDir, 'logs', 'transcript.jsonl'), [
+    {
+      type: 'USER_INPUT',
+      created_at: recentIso,
+      content:
+        '<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA><USER_SETTINGS_CHANGE>pref</USER_SETTINGS_CHANGE><USER_REQUEST>Build Swarm Board</USER_REQUEST>',
+    },
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: recentIso,
+      model: 'gemini-4-neon',
+      content: 'Spawning workers',
+      tool_calls: [{ id: 'tc-s1', name: 'swarm', args: { action: 'add' } }],
+      input_tokens: 100,
+      cache_read_tokens: 0,
+      output_tokens: 20,
+    },
+    {
+      type: 'USER_INPUT',
+      created_at: recentIso,
+      content:
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user. Please pay attention to.\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-31T00:00:00Z sender=sys priority=HIGH content=Worker finished task\n</SYSTEM_MESSAGE>',
+    },
+  ])
+
+  // Seed .system_generated/subagents/*.json and .system_generated/swarm/{plan.json,members.json,board.jsonl}.
+  fs.mkdirSync(path.join(coordDir, 'subagents'), { recursive: true })
+  fs.writeFileSync(
+    path.join(coordDir, 'subagents', 'sub-1.json'),
+    JSON.stringify({ conversationId: subagentUuid, subagentDescriptor: { role: 'Code Reviewer' } }),
+    'utf8',
+  )
+  const swarmDir = path.join(coordDir, 'swarm')
+  fs.mkdirSync(swarmDir, { recursive: true })
+  fs.writeFileSync(
+    path.join(swarmDir, 'plan.json'),
+    JSON.stringify({
+      goalTitle: 'Ship v0.2.1',
+      goalLine: 'Read-only swarm workbench',
+      tasks: { 'worker-alpha': 'Build catalog v2' },
+      threads: [{ id: 't1', title: 'Wave 1', tasks: ['worker-alpha'] }],
+    }),
+    'utf8',
+  )
+  fs.writeFileSync(
+    path.join(swarmDir, 'members.json'),
+    JSON.stringify({
+      title: 'v0.2.1 Swarm',
+      members: {
+        coordinator: {
+          role: 'coordinator',
+          conversation_id: coordUuid,
+          applied_model: 'gemini-4-neon',
+          phase: 'RUNNING',
+        },
+        'worker-alpha': {
+          role: 'worker',
+          conversation_id: workerUuid,
+          applied_model: 'gemini-4-neon',
+          phase: 'RUNNING',
+          wake_mode: 'working',
+        },
+      },
+    }),
+    'utf8',
+  )
+  // Include a valid board post with conversation://<uuid> AND a partial truncated trailing JSON line.
+  fs.writeFileSync(
+    path.join(swarmDir, 'board.jsonl'),
+    `${JSON.stringify({
+      seq: 1,
+      agent: 'worker-alpha',
+      text: `See conversation://${workerUuid} [done]`,
+      time: recentIso,
+    })}\n{"seq":2,"agent":"broken-trailing-line`,
+    'utf8',
+  )
+
+  for (const [id, createdAt, tokens] of [
+    [workerUuid, recentIso, 120],
+    [subagentUuid, recentIso, 130],
+    [pbArchivedUuid, staleIso, 140],
+    [ftsArchivedUuid, staleIso, 150],
+  ] as const) {
+    writeJsonl(path.join(agyRoot, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), [
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: createdAt,
+        model: 'gemini-4-neon',
+        content: 'Done.',
+        tool_calls: [],
+        input_tokens: tokens,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+      },
+    ])
+  }
+  // Stale session whose final turn was left open > 5m ago -> must close with synthetic turn_end.
+  writeJsonl(path.join(agyRoot, 'brain', staleUuid, '.system_generated', 'logs', 'transcript.jsonl'), [
+    { type: 'USER_INPUT', created_at: staleIso, content: '<USER_REQUEST>Old unfinished turn</USER_REQUEST>' },
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: staleIso,
+      model: 'gemini-4-neon',
+      content: 'Mid-tool...',
+      tool_calls: [{ id: 'tc-old', name: 'read_file', args: {} }],
+      input_tokens: 160,
+      cache_read_tokens: 0,
+      output_tokens: 10,
+    },
+  ])
+
+  const roots = { agy: [{ dir: agyRoot }] }
+  const snapshot = scanLocalLogs({ roots, catalogPath })
+
+  // All 6 files' tokens (100+120+130+140+150+160 = 800) preserved in buckets.
+  assert.equal(
+    snapshot.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
+    800,
+  )
+
+  const bySelfKey = new Map(snapshot.sessions.map((s) => [s.selfKey, s]))
+  assert.equal(bySelfKey.has(expectedOwnerKey(pbArchivedUuid)), false)
+  assert.equal(bySelfKey.has(expectedOwnerKey(ftsArchivedUuid)), false)
+
+  const coord = bySelfKey.get(expectedOwnerKey(coordUuid))
+  assert.ok(coord)
+  assert.equal(coord.title, 'Annotated Coordinator Title')
+  assert.equal(coord.hasSwarm, true)
+  assert.equal(coord.openTurn, true)
+
+  const worker = bySelfKey.get(expectedOwnerKey(workerUuid))
+  assert.equal(worker?.title, 'worker-alpha')
+  assert.deepEqual(worker?.parent, { selfKey: expectedOwnerKey(coordUuid), via: 'subagent' })
+
+  const subagent = bySelfKey.get(expectedOwnerKey(subagentUuid))
+  assert.equal(subagent?.title, 'Code Reviewer')
+  assert.deepEqual(subagent?.parent, { selfKey: expectedOwnerKey(coordUuid), via: 'subagent' })
+
+  const stale = bySelfKey.get(expectedOwnerKey(staleUuid))
+  assert.equal(stale?.title, 'Agent Name Fallback')
+
+  // Zero preview canary persisted in catalog-v1.sqlite.
+  const catalogRaw =
+    fs.readFileSync(catalogPath).toString('latin1') +
+    (fs.existsSync(`${catalogPath}-wal`) ? fs.readFileSync(`${catalogPath}-wal`).toString('latin1') : '')
+  assert.equal(catalogRaw.includes('CANARY_AGY_FTS_PREVIEW_777'), false)
+
+  // cleanAgyUserInput contract checks.
+  const cleaned = cleanAgyUserInput(
+    '<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA><USER_REQUEST>Hello</USER_REQUEST><USER_SETTINGS_CHANGE>y</USER_SETTINGS_CHANGE>',
+  )
+  assert.equal(cleaned.userText, 'Hello')
+  const pureWakeup = cleanAgyUserInput(
+    'The following is a <SYSTEM_MESSAGE> not actually sent by the user. Please pay attention to.\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-31T00:00:00Z sender=sys priority=HIGH content=Pinged\n</SYSTEM_MESSAGE>',
+  )
+  assert.equal(pureWakeup.userText, '')
+  assert.equal(pureWakeup.wakeups.length, 1)
+  assert.equal(pureWakeup.wakeups[0].includes('Pinged'), true)
+
+  // Live open turn (< 5m) omits synthetic turn_end and turns pure SYSTEM_MESSAGE into wakeup notice.
+  const coordTurns = buildTurns(readNativeTranscript(coord.id, { roots, catalogPath }).events)
+  assert.equal(coordTurns.length, 1)
+  assert.equal(coordTurns[0].brief, 'Build Swarm Board')
+  assert.equal(coordTurns[0].endedAt, null)
+  assert.equal(
+    coordTurns[0].steps.some((step) => step.kind === 'notice' && step.label === 'wakeup'),
+    true,
+  )
+
+  // Stale open turn (> 5m) closes with synthetic turn_end.
+  assert.ok(stale)
+  const staleTurns = buildTurns(readNativeTranscript(stale.id, { roots, catalogPath }).events)
+  assert.equal(staleTurns.length, 1)
+  assert.notEqual(staleTurns[0].endedAt, null)
+
+  // Direct readNativeSwarm: hashes conversation_id & conversation://<uuid>, tolerates partial line, rejects out-of-root.
+  const swarm = readNativeSwarm(coord.id, { roots, catalogPath })
+  assert.ok(swarm)
+  assert.equal(swarm.title, 'v0.2.1 Swarm')
+  assert.equal(swarm.plan?.goalTitle, 'Ship v0.2.1')
+  assert.equal(swarm.members.find((m) => m.name === 'worker-alpha')?.selfKey, expectedOwnerKey(workerUuid))
+  assert.equal(swarm.posts.length, 1)
+  assert.equal(swarm.posts[0].text.includes(`conversation://${expectedOwnerKey(workerUuid)}`), true)
+  assert.equal(JSON.stringify(swarm).includes(workerUuid), false)
+  assert.equal(JSON.stringify(swarm).includes(coordUuid), false)
+
+  // Session without swarm/ dir returns null; out-of-root throws.
+  assert.equal(readNativeSwarm(stale.id, { roots, catalogPath }), null)
+  assert.throws(() => readNativeSwarm(coord.id, { roots: { claude: [], codex: [], agy: [] }, catalogPath }))
+
+  // Child IPC op: 'swarm' round-trip.
+  const env = isolatedChildEnv({ home: fakeHome, webHome, claude: claudeDir, codex: codexDir, agy: agyRoot })
+  const client = createLocalLogsClient()
+  const ipcScan = await client.scan({}, { env })
+  const ipcCoord = ipcScan.sessions.find((s) => s.selfKey === expectedOwnerKey(coordUuid))
+  assert.ok(ipcCoord)
+  const ipcSwarm = await client.readSwarm(ipcCoord.id, undefined, { env })
+  assert.equal(ipcSwarm?.title, 'v0.2.1 Swarm')
+  assert.equal(JSON.stringify(ipcSwarm).includes(workerUuid), false)
 })

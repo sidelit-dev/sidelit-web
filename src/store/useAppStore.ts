@@ -1,10 +1,10 @@
 // Composes the app's state: startup, settings, skill management, filtering, and selection.
-import type { Agent, Bootstrap, Session, SkillStatusPayload, SkillTargetId, WebSettings } from '@shared/contract.ts'
+import type { Agent, Bootstrap, SkillStatusPayload, SkillTargetId, WebSettings } from '@shared/contract.ts'
 import { buildMainSessions, buildProjects } from '@shared/main-sessions.ts'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { setLocale, t } from '../i18n'
 import { ApiError, api, initAuthToken } from './api'
-import { agentDisplayName, errorText } from './format'
+import { errorText } from './format'
 import { useEnvironments } from './useEnvironments'
 import { useNavigation } from './useNavigation'
 import { useSessions } from './useSessions'
@@ -64,7 +64,7 @@ export function useAppStore() {
   const ready = bootState === 'ready'
   const { tab, selectedKey, switchTab, selectKey } = useNavigation()
   const { sessions, now, reload } = useSessions(ready, notify)
-  const { reads, logs, load } = useTranscripts()
+  const { reads, logs, swarms, load, loadSwarm } = useTranscripts()
   const usage = useUsage({
     localLogsEnabled: ready && capabilities.localLogs === 'on',
     sessions: sessions ?? [],
@@ -189,6 +189,12 @@ export function useAppStore() {
     shownKey.current = activeSession?.key ?? ''
   }, [activeSession])
 
+  // Lazily load the active session's read-only Swarm board, refreshing on polls while the session tree runs.
+  useEffect(() => {
+    if (!ready || tab !== 'sessions' || !sessions || !activeSession?.root?.hasSwarm) return
+    loadSwarm(activeSession.root, activeSession.running)
+  }, [ready, tab, sessions, activeSession?.root, activeSession?.running, loadSwarm])
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: the title follows the language too
   useEffect(() => {
     const working = sessions?.filter((session) => session.status !== 'idle') ?? []
@@ -240,21 +246,6 @@ export function useAppStore() {
     }
   }
 
-  const stopSession = useCallback(
-    async ({ id, agent, env }: Session) => {
-      const who = `${id} (${agentDisplayName(agent)})`
-      if (!window.confirm(t('round.confirmStop', { who }))) return
-      try {
-        await api.stopSession(id, env)
-        notify(t('round.stopped', { who }))
-        void reload()
-      } catch (err) {
-        notify(t('round.stopFailed', { error: errorText(err) }))
-      }
-    },
-    [notify, reload],
-  )
-
   const copyText = useCallback(
     async (text: string, done: string) => {
       try {
@@ -304,8 +295,9 @@ export function useAppStore() {
       now,
       reads,
       logs,
+      swarms,
       onLoad: load,
-      onStop: stopSession,
+      onLoadSwarm: loadSwarm,
       onCopy: copyText,
       onSelectKey: selectKey,
       onSwitchTab: switchTab,

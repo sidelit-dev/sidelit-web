@@ -1,27 +1,32 @@
-// Adaptive workspace: standalone native conversations read directly in Stage; orchestrated sessions stream rounds with Dock.
+// Pure read-only 3-column workbench: centered native conversation, compact Collaboration/Swarm Rail, and no-root fallback.
+import type { Session } from '@shared/contract.ts'
 import { type MainSession, needsAttention, type Round, type Run, sessionKey } from '@shared/main-sessions.ts'
-import { ArrowDownWideNarrow, ArrowUpNarrowWide, ChevronLeft, CircleAlert, Columns3 } from 'lucide-react'
+import { ArrowDownWideNarrow, ArrowUpNarrowWide, CircleAlert, Columns3, LayoutGrid, PanelRightOpen } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { currentLocale, t } from '../i18n'
 import { coordinatorName } from '../store/format'
 import type { AppStore } from '../store/useAppStore'
+import type { RailView, TrailEntry } from './CollaborationRail'
 import { CoordinatorMark } from './icons'
 import { Button, Dot, Segmented, useMedia } from './kit'
 import { cardTitle, LedgerRound, laneId, threadRounds } from './LedgerRound'
 import { Resizable } from './Resizable'
 import { TelemetryPopover } from './TelemetryPopover'
 
-// Loads right after the stream is painted, so the first click does not wait for it.
+// Lazy chunks keep react-markdown and rail views cleanly split from the main bundle.
 const Inspector = lazy(() => import('./Inspector').then((module) => ({ default: module.Inspector })))
 const RootConversationPane = lazy(() =>
   import('./Inspector').then((module) => ({ default: module.RootConversationPane })),
 )
+const CollaborationRail = lazy(() =>
+  import('./CollaborationRail').then((module) => ({ default: module.CollaborationRail })),
+)
 
-/** What the stream keeps for itself beside the docked conversation. */
+/** What the center stage keeps for itself beside the docked right rail or inspector. */
 const STAGE_MIN_PX = 380
+const DOCK_QUERY = '(width >= 1280px)'
 
 type CollaborationViewProps = AppStore['collaboration']
-type StageView = 'activity' | 'conversation'
 
 function EmptyState({
   localLogs,
@@ -52,72 +57,274 @@ function EmptyState({
   )
 }
 
-function Breadcrumb({
-  parent,
-  currentTitle,
-  onBack,
-}: {
-  parent: MainSession
-  currentTitle: string
-  onBack: () => void
-}) {
+function collectSessionMap(session: MainSession): Map<string, Session> {
+  const map = new Map<string, Session>()
+  const add = (item?: Session) => {
+    if (!item) return
+    if (item.selfKey) map.set(item.selfKey, item)
+    map.set(item.id, item)
+  }
+  add(session.root)
+  for (const round of session.rounds) {
+    for (const run of round.runs) add(run.session)
+  }
+  for (const list of Object.values(session.helpers)) {
+    for (const helper of list) add(helper)
+  }
+  return map
+}
+
+/** Three-column workbench: Coordinator conversation in Center Stage + Collaboration Stream / Swarm Board in Right Rail. */
+function CoordinatorWorkbench(
+  props: CollaborationViewProps & {
+    session: MainSession & { root: Session }
+    railCollapsed: boolean
+    onRailCollapsed: (collapsed: boolean) => void
+  },
+) {
+  const { session, allSessions, focusedKey, now, reads, logs, swarms, onLoad, onLoadSwarm, onCopy, onSelectKey } = props
+  const { railCollapsed, onRailCollapsed } = props
+  const { root, rounds } = session
+  const wide = useMedia(DOCK_QUERY)
+
+  const [railView, setRailView] = useState<RailView>(() => (rounds.length > 0 ? 'stream' : 'board'))
+  const [trail, setTrail] = useState<TrailEntry[]>(() => {
+    const focused = rounds.find((round) => round.key === focusedKey)
+    if (focused?.runs[0]) return [{ session: focused.runs[0].session, turn: focused.runs[0].n }]
+    return []
+  })
+  const [modal, setModal] = useState(false)
+
+  const rootKey = sessionKey(root)
+  const swarmEntry = swarms[rootKey]
+  const localMap = useMemo(() => collectSessionMap(session), [session])
+
+  const findSession = useCallback(
+    (selfKey?: string): Session | undefined => {
+      if (!selfKey) return undefined
+      const direct = localMap.get(selfKey)
+      if (direct) return direct
+      for (const main of allSessions) {
+        if (main.root?.selfKey === selfKey || main.root?.id === selfKey) return main.root
+        for (const round of main.rounds) {
+          for (const run of round.runs) {
+            if (run.session.selfKey === selfKey || run.session.id === selfKey) return run.session
+          }
+        }
+        for (const list of Object.values(main.helpers)) {
+          const hit = list.find((h) => h.selfKey === selfKey || h.id === selfKey)
+          if (hit) return hit
+        }
+      }
+      return undefined
+    },
+    [localMap, allSessions],
+  )
+
+  const openRail = useCallback(
+    (targetView?: RailView) => {
+      if (targetView) setRailView(targetView)
+      if (wide) {
+        onRailCollapsed(false)
+      } else {
+        setModal(true)
+      }
+    },
+    [wide, onRailCollapsed],
+  )
+
+  const pushTrail = useCallback(
+    (entry: TrailEntry) => {
+      setTrail((prev) => {
+        const top = prev.at(-1)
+        if (top && sessionKey(top.session) === sessionKey(entry.session) && top.turn === entry.turn) return prev
+        return [...prev, entry]
+      })
+      if (wide) onRailCollapsed(false)
+      else setModal(true)
+    },
+    [wide, onRailCollapsed],
+  )
+
+  const popTrail = useCallback(() => setTrail((prev) => prev.slice(0, -1)), [])
+
+  const replaceTopTrail = useCallback(
+    (entry: TrailEntry) => setTrail((prev) => (prev.length > 0 ? [...prev.slice(0, -1), entry] : [entry])),
+    [],
+  )
+
+  const onOpenLink = useCallback(
+    (href: string): boolean => {
+      if (href.startsWith('sidecar://swarm')) {
+        setTrail([])
+        openRail('board')
+        return true
+      }
+      if (href.startsWith('conversation://')) {
+        const key = href.slice('conversation://'.length).split(/[/?#]/)[0]?.trim()
+        if (!key) return false
+        const local = localMap.get(key)
+        if (local && sessionKey(local) !== rootKey) {
+          pushTrail({ session: local })
+          return true
+        }
+        const otherMain = allSessions.find(
+          (main) => main.key !== session.key && (main.root?.selfKey === key || main.key === `owner:${key}`),
+        )
+        if (otherMain) {
+          onSelectKey(otherMain.key)
+          return true
+        }
+        const remote = findSession(key)
+        if (remote && sessionKey(remote) !== rootKey) {
+          pushTrail({ session: remote })
+          return true
+        }
+      }
+      return false
+    },
+    [localMap, rootKey, pushTrail, openRail, allSessions, session.key, onSelectKey, findSession],
+  )
+
+  const openRoundFromTelemetry = useCallback(
+    (round: Round) => {
+      const first = round.runs[0]
+      if (!first) return
+      setRailView('stream')
+      pushTrail({ session: first.session, turn: first.n })
+    },
+    [pushTrail],
+  )
+
+  const liveCount = useMemo(() => {
+    let count = 0
+    for (const round of rounds) {
+      for (const run of round.runs) if (run.running) count += 1
+    }
+    return count
+  }, [rounds])
+
+  const showRail = modal || (wide && !railCollapsed)
+  const postCount = swarmEntry?.data?.posts.length ?? 0
+
+  const railTrigger = !showRail && (
+    <button
+      type="button"
+      onClick={() => openRail(rounds.length > 0 ? 'stream' : 'board')}
+      className="inline-flex h-[28px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] border border-[var(--line-strong)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--ink)] transition-colors hover:bg-[var(--hover)]"
+    >
+      {rounds.length > 0 ? (
+        <>
+          <PanelRightOpen size={13} className="text-[var(--ink-3)]" aria-hidden="true" />
+          <span>
+            {t('rail.stream')} {rounds.length}
+          </span>
+          {liveCount > 0 && (
+            <>
+              <Dot />
+              <i className="led size-[5px]!" />
+              <span>{liveCount}</span>
+            </>
+          )}
+        </>
+      ) : (
+        <>
+          <LayoutGrid size={13} className="text-[var(--ink-3)]" aria-hidden="true" />
+          <span>
+            {t('rail.board')}
+            {postCount > 0 ? ` ${postCount}` : ''}
+          </span>
+        </>
+      )}
+    </button>
+  )
+
   return (
-    <div className="flex items-center gap-1.5 px-[calc(var(--gutter)+3px)] pt-3 text-[12px] text-[var(--ink-3)]">
-      <button
-        type="button"
-        onClick={onBack}
-        title={t('stage.backTo', { title: parent.title })}
-        className="inline-flex min-w-0 cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 font-medium text-[var(--ink-2)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--ink)]"
-      >
-        <ChevronLeft size={13} className="shrink-0" aria-hidden="true" />
-        <span className="max-w-[240px] truncate">{parent.title}</span>
-      </button>
-      <span aria-hidden="true" className="text-[var(--ink-4)]">
-        /
-      </span>
-      <span className="min-w-0 truncate text-[var(--ink-3)]">{currentTitle}</span>
+    <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--canvas)]">
+      <Suspense fallback={<div className="flex-1 bg-[var(--canvas)]" />}>
+        <RootConversationPane
+          root={root}
+          title={session.title}
+          project={session.project}
+          compactHeader
+          topbarRight={
+            <>
+              <TelemetryPopover session={session} onOpen={openRoundFromTelemetry} compact />
+              {railTrigger}
+            </>
+          }
+          now={now}
+          reads={reads}
+          logs={logs}
+          onLoad={onLoad}
+          onCopy={onCopy}
+          onOpenLink={onOpenLink}
+        />
+      </Suspense>
+
+      {showRail && (
+        <Resizable
+          edge="left"
+          label={t('rail.resize')}
+          storageKey="sidelit-web:rail-width"
+          initial={412}
+          min={340}
+          max={720}
+          reserve={STAGE_MIN_PX}
+          fixed={wide ? undefined : 0}
+          className="bg-[var(--panel)]"
+        >
+          <Suspense fallback={null}>
+            <CollaborationRail
+              session={session}
+              view={railView}
+              onView={setRailView}
+              trail={trail}
+              onPushTrail={pushTrail}
+              onPopTrail={popTrail}
+              onReplaceTopTrail={replaceTopTrail}
+              modal={modal}
+              dockable={wide}
+              onModal={setModal}
+              onCollapse={() => {
+                setModal(false)
+                if (wide) onRailCollapsed(true)
+              }}
+              now={now}
+              reads={reads}
+              logs={logs}
+              swarmEntry={swarmEntry}
+              onLoad={onLoad}
+              onRetrySwarm={() => onLoadSwarm(root, true)}
+              onCopy={onCopy}
+              onOpenLink={onOpenLink}
+              findSession={findSession}
+            />
+          </Suspense>
+        </Resizable>
+      )}
     </div>
   )
 }
 
-interface StageHeaderProps {
-  session: MainSession
-  stageView: StageView
-  onStageView: (view: StageView) => void
-  onOpen: (round: Round) => void
-}
-
-function StageHeader({ session, stageView, onStageView, onOpen }: StageHeaderProps) {
-  const { rounds, cwd, root } = session
-  const coordinator = root?.agent ?? rounds.find((round) => round.coordinator)?.coordinator
+function StageHeader({ session, onOpen }: { session: MainSession; onOpen: (round: Round) => void }) {
+  const { rounds, cwd } = session
+  const coordinator = rounds.find((round) => round.coordinator)?.coordinator
   const host = coordinatorName(coordinator)
   return (
     <header className="stage-head">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
-        <div
-          title={cwd}
-          className="flex min-w-0 items-center gap-[8px] text-[13.5px] whitespace-nowrap text-[var(--ink-3)]"
-        >
-          <CoordinatorMark coordinator={coordinator} />
-          {host && (
-            <>
-              <span className="font-medium text-[var(--ink)]">{host}</span>
-              <Dot />
-            </>
-          )}
-          <span>{t('topology.coordinator')}</span>
-        </div>
-        {root && (
-          <Segmented
-            label={t('stage.viewMode')}
-            value={stageView}
-            onChange={onStageView}
-            options={{
-              activity: t('stage.activity'),
-              conversation: t('stage.conversation'),
-            }}
-          />
+      <div
+        title={cwd}
+        className="flex min-w-0 items-center gap-[8px] text-[13.5px] whitespace-nowrap text-[var(--ink-3)]"
+      >
+        <CoordinatorMark coordinator={coordinator} />
+        {host && (
+          <>
+            <span className="font-medium text-[var(--ink)]">{host}</span>
+            <Dot />
+          </>
         )}
+        <span>{t('topology.coordinator')}</span>
       </div>
       <div className="kpis">
         <div>
@@ -134,31 +341,25 @@ type Filter = 'all' | 'parallel' | 'attention'
 
 const Count = ({ n }: { n: number }) => <span className="text-[12px] font-normal text-[var(--ink-3)]">{n}</span>
 
-/** A stable ref, so it runs once per mounted list: a new order or filter is read from its beginning. */
 const startAtTop = (list: HTMLElement | null) => list?.closest('.quiet-scroll')?.scrollTo(0, 0)
 
-/** Controls inside the conversation vanish with it, so focus waits at the lane they belong to. */
 const focusSelectedLane = () =>
   document.querySelector<HTMLElement>('.lane[data-selected] .row-button')?.focus({ preventScroll: true })
 
-interface WorkspaceProps extends CollaborationViewProps {
-  session: MainSession
-  parentMain?: MainSession
-  childMainBySelfKey: ReadonlyMap<string, MainSession>
-  newestFirst: boolean
-  onSort: () => void
-  /** Whether the conversation is docked on screens wide enough for it. */
-  docked: boolean
-  onDock: (docked: boolean) => void
-}
-
-function Workspace(props: WorkspaceProps) {
-  const { session, parentMain, childMainBySelfKey, newestFirst, onSort, docked, onDock, focusedKey, now, onStop } =
-    props
-  const { rounds, root } = session
-  const wide = useMedia('(width >= 1360px)')
+/** No-root fallback stream (e.g. unowned sidelit/ext:* sessions without a native coordinator root). */
+function FallbackWorkspace(
+  props: CollaborationViewProps & {
+    session: MainSession
+    newestFirst: boolean
+    onSort: () => void
+    docked: boolean
+    onDock: (docked: boolean) => void
+  },
+) {
+  const { session, newestFirst, onSort, docked, onDock, focusedKey, now } = props
+  const { rounds } = session
+  const wide = useMedia(DOCK_QUERY)
   const focused = rounds.find((round) => round.key === focusedKey)
-  const [stageView, setStageView] = useState<StageView>('activity')
   const [picked, setPicked] = useState<Filter>('all')
   const [modal, setModal] = useState(false)
   const [selection, setSelection] = useState(() => {
@@ -168,22 +369,6 @@ function Workspace(props: WorkspaceProps) {
       session: first?.runs[0] ? sessionKey(first.runs[0].session) : '',
     }
   })
-
-  const childCounts = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const [selfKey, child] of childMainBySelfKey) {
-      if (child.rounds.length > 0) counts.set(selfKey, child.rounds.length)
-    }
-    return counts
-  }, [childMainBySelfKey])
-
-  const drillDown = useCallback(
-    (selfKey: string) => {
-      const target = childMainBySelfKey.get(selfKey)
-      if (target) props.onSelectKey(target.key)
-    },
-    [childMainBySelfKey, props.onSelectKey],
-  )
 
   const groups = useMemo(
     () => ({
@@ -199,7 +384,6 @@ function Workspace(props: WorkspaceProps) {
     return newestFirst ? newest : newest.toReversed().map((card) => card.toReversed())
   }, [groups, filter, newestFirst])
 
-  // Fall back by session key if an earlier peer joined the round and shifted round.key.
   const opened =
     modal || (wide && docked)
       ? (rounds.find((round) => round.key === selection.round) ??
@@ -220,15 +404,12 @@ function Workspace(props: WorkspaceProps) {
   const goTo = (round: Round, run = round.runs[0]) => {
     setSelection({ round: round.key, session: sessionKey(run.session) })
     const lane = document.getElementById(laneId(run))
-    // Someone stepping with the buttons of the conversation stays on them.
     if (!document.activeElement?.closest('.chat')) lane?.focus({ preventScroll: true })
     lane?.closest('.lane')?.scrollIntoView({ block: 'nearest' })
   }
   const openRound = (round: Round) => {
-    setStageView('activity')
     if (!shown.includes(round)) setPicked('all')
     inspect(round, round.runs[0])
-    // Its card may only appear with the filter gone.
     requestAnimationFrame(() => document.getElementById(laneId(round.runs[0]))?.scrollIntoView({ block: 'center' }))
   }
   const close = () => {
@@ -249,10 +430,8 @@ function Workspace(props: WorkspaceProps) {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
     if (target.closest('input, textarea, select, [contenteditable]')) return
     if (document.querySelector('[popover="auto"]:popover-open')) return
-    // The modal closes itself.
     if (event.key === 'Escape' && !modal) return close()
 
-    // While reading, the same keys scroll the text.
     const step = { ArrowUp: -1, ArrowDown: 1 }[event.key]
     if (step && !target.closest('.chat-scroll')) {
       event.preventDefault()
@@ -298,71 +477,42 @@ function Workspace(props: WorkspaceProps) {
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-[var(--canvas)]">
       <div className="stage min-h-0 min-w-0 flex-1">
         <div className="stage-body">
-          {parentMain && (
-            <Breadcrumb
-              parent={parentMain}
-              currentTitle={session.title}
-              onBack={() => props.onSelectKey(parentMain.key)}
-            />
-          )}
-          <StageHeader session={session} stageView={stageView} onStageView={setStageView} onOpen={openRound} />
+          <StageHeader session={session} onOpen={openRound} />
 
-          {stageView === 'conversation' && root ? (
-            <Suspense fallback={<div className="flex-1 bg-[var(--canvas)]" />}>
-              <RootConversationPane
-                root={root}
-                title={session.title}
-                project={session.project}
-                showHeader={false}
-                now={now}
-                reads={props.reads}
-                logs={props.logs}
-                onLoad={props.onLoad}
-                onCopy={props.onCopy}
-              />
-            </Suspense>
-          ) : (
-            <>
-              {rounds.length > 1 && (
-                <div className="flex shrink-0 items-center justify-between gap-3 px-[var(--gutter)] pb-[14px]">
-                  <Segmented label={t('flow.filter')} value={filter} options={options} onChange={setPicked} />
-                  <button
-                    type="button"
-                    title={t('flow.sort')}
-                    onClick={onSort}
-                    className="flex h-[30px] cursor-pointer items-center gap-[7px] rounded-[7px] px-[7px] text-[13px] font-medium whitespace-nowrap text-[var(--ink-2)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--ink)]"
-                  >
-                    <SortIcon size={15} />
-                    {t(newestFirst ? 'flow.newest' : 'flow.oldest')}
-                  </button>
-                </div>
-              )}
-              <div className="quiet-scroll min-h-0 flex-1 scroll-py-3 overflow-x-hidden overflow-y-auto px-[var(--gutter)] pt-px pb-8">
-                <ol
-                  // The language is part of it because finished cards are memoized.
-                  key={`${filter}:${newestFirst}:${currentLocale()}`}
-                  ref={startAtTop}
-                  data-ascending={!newestFirst || undefined}
-                  className="animate-[reveal_160ms]"
-                >
-                  {cards.map((card, i) => (
-                    <LedgerRound
-                      key={card.at(newestFirst ? -1 : 0)?.key}
-                      rounds={card}
-                      now={card.some((round) => round.running) ? now : 0}
-                      echo={titles.indexOf(titles[i]) < i}
-                      focused={landing !== '' && focused !== undefined && card.includes(focused)}
-                      selected={opened && openedRun && card.includes(opened) ? laneId(openedRun) : undefined}
-                      childCounts={childCounts}
-                      onInspect={inspect}
-                      onDrillDown={drillDown}
-                      onStop={onStop}
-                    />
-                  ))}
-                </ol>
-              </div>
-            </>
+          {rounds.length > 1 && (
+            <div className="flex shrink-0 items-center justify-between gap-3 px-[var(--gutter)] pb-[14px]">
+              <Segmented label={t('flow.filter')} value={filter} options={options} onChange={setPicked} />
+              <button
+                type="button"
+                title={t('flow.sort')}
+                onClick={onSort}
+                className="flex h-[30px] cursor-pointer items-center gap-[7px] rounded-[7px] px-[7px] text-[13px] font-medium whitespace-nowrap text-[var(--ink-2)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--ink)]"
+              >
+                <SortIcon size={15} />
+                {t(newestFirst ? 'flow.newest' : 'flow.oldest')}
+              </button>
+            </div>
           )}
+          <div className="quiet-scroll min-h-0 flex-1 scroll-py-3 overflow-x-hidden overflow-y-auto px-[var(--gutter)] pt-px pb-8">
+            <ol
+              key={`${filter}:${newestFirst}:${currentLocale()}`}
+              ref={startAtTop}
+              data-ascending={!newestFirst || undefined}
+              className="animate-[reveal_160ms]"
+            >
+              {cards.map((card, i) => (
+                <LedgerRound
+                  key={card.at(newestFirst ? -1 : 0)?.key}
+                  rounds={card}
+                  now={card.some((round) => round.running) ? now : 0}
+                  echo={titles.indexOf(titles[i]) < i}
+                  focused={landing !== '' && focused !== undefined && card.includes(focused)}
+                  selected={opened && openedRun && card.includes(opened) ? laneId(openedRun) : undefined}
+                  onInspect={inspect}
+                />
+              ))}
+            </ol>
+          </div>
         </div>
       </div>
       {opened && openedRun && (
@@ -385,7 +535,6 @@ function Workspace(props: WorkspaceProps) {
               reads={props.reads}
               logs={props.logs}
               onLoad={props.onLoad}
-              onStop={onStop}
               onCopy={props.onCopy}
               modal={modal}
               dockable={wide}
@@ -393,7 +542,6 @@ function Workspace(props: WorkspaceProps) {
               next={shown[at + 1]}
               onGoTo={goTo}
               onModal={(raised) => {
-                // The button that raised it was hidden with the modal, so the browser cannot hand focus back to it.
                 if (!raised) focusSelectedLane()
                 setModal(raised)
               }}
@@ -407,32 +555,10 @@ function Workspace(props: WorkspaceProps) {
 }
 
 export function CollaborationView(props: CollaborationViewProps) {
-  // Kept above the workspace so that both choices survive switching sessions.
   const [newestFirst, setNewestFirst] = useState(true)
   const [docked, setDocked] = useState(true)
-  const { loaded, session, allSessions, focusedKey } = props
-
-  const childMainBySelfKey = useMemo(() => {
-    const map = new Map<string, MainSession>()
-    for (const main of allSessions) {
-      if (main.rounds.length === 0) continue
-      if (main.root?.selfKey) map.set(main.root.selfKey, main)
-      if (main.key.startsWith('owner:')) map.set(main.key.slice(6), main)
-    }
-    return map
-  }, [allSessions])
-
-  const parentMain = useMemo(() => {
-    if (!session) return undefined
-    const parentKey = session.root?.parent?.selfKey ?? session.root?.ownerKey
-    if (!parentKey) return undefined
-    const found = allSessions.find(
-      (candidate) =>
-        candidate.key !== session.key &&
-        (candidate.key === `owner:${parentKey}` || candidate.root?.selfKey === parentKey),
-    )
-    return found
-  }, [allSessions, session])
+  const [railCollapsed, setRailCollapsed] = useState(false)
+  const { loaded, session, focusedKey } = props
 
   if (!loaded) return <div className="flex-1 bg-[var(--canvas)]" />
   if (!session) {
@@ -445,8 +571,8 @@ export function CollaborationView(props: CollaborationViewProps) {
     )
   }
 
-  // Golden Rule: standalone native conversation reads directly in center Stage with zero Dock and zero Stop.
-  if (session.root && session.rounds.length === 0) {
+  // 1. Standalone native conversation (no rounds, no Swarm): centered Stage, zero Right Rail.
+  if (session.root && session.rounds.length === 0 && !session.root.hasSwarm) {
     return (
       <Suspense fallback={<div className="flex-1 bg-[var(--canvas)]" />}>
         <RootConversationPane
@@ -454,27 +580,36 @@ export function CollaborationView(props: CollaborationViewProps) {
           root={session.root}
           title={session.title}
           project={session.project}
-          showHeader
-          parentMain={parentMain}
           now={props.now}
           reads={props.reads}
           logs={props.logs}
           onLoad={props.onLoad}
           onCopy={props.onCopy}
-          onBackToParent={parentMain ? () => props.onSelectKey(parentMain.key) : undefined}
         />
       </Suspense>
     )
   }
 
+  // 2. Coordinator with collaboration rounds or Swarm board: 3-column read-only workbench.
+  if (session.root) {
+    const withRoot = session as MainSession & { root: Session }
+    return (
+      <CoordinatorWorkbench
+        key={`${session.key}:${focusedKey}`}
+        {...props}
+        session={withRoot}
+        railCollapsed={railCollapsed}
+        onRailCollapsed={setRailCollapsed}
+      />
+    )
+  }
+
+  // 3. No-root fallback (unowned sidelit / ext:* sessions): wide timeline stream + Inspector.
   return (
-    // Keyed by destination: filter, selection, and scroll position start fresh for each session or search hit.
-    <Workspace
+    <FallbackWorkspace
       key={`${session.key}:${focusedKey}`}
       {...props}
       session={session}
-      parentMain={parentMain}
-      childMainBySelfKey={childMainBySelfKey}
       newestFirst={newestFirst}
       onSort={() => setNewestFirst(!newestFirst)}
       docked={docked}

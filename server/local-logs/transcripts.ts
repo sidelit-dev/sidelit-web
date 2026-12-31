@@ -1,21 +1,38 @@
-// Child-only lazy single-file native transcript reader for Claude, Codex, and Antigravity logs.
+// Child-only lazy single-file native transcript reader and read-only Antigravity swarm board reader.
 import fs from 'node:fs'
+import path from 'node:path'
 import zlib from 'node:zlib'
-import type { Agent, SessionDetail, SessionEvent, Usage, WslTarget } from '../../shared/contract.ts'
+import type {
+  Agent,
+  SessionDetail,
+  SessionEvent,
+  SwarmMember,
+  SwarmPlan,
+  SwarmPlanThread,
+  SwarmPost,
+  SwarmSnapshot,
+  Usage,
+  WslTarget,
+} from '../../shared/contract.ts'
 import type { NativeTranscript } from '../../shared/local-logs.ts'
 import { openCatalogDb } from './catalog-db.ts'
-import { type AgentRoots, discoverRoots, isPathInsideRoots, resolveCatalogPath } from './paths.ts'
+import { type AgentRoots, type DiscoveredRoot, discoverRoots, isPathInsideRoots, resolveCatalogPath } from './paths.ts'
+import { ownerKey } from './scanner.ts'
 
 const MAX_EVENTS = 20_000
+const MAX_SWARM_POSTS = 2000
 const MAX_LOG_FILE_BYTES = 128 * 1024 * 1024
 const MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024
 const MAX_TEXT_CHARS = 256 * 1024
 const MAX_DETAIL_CHARS = 4 * 1024
+const LIVE_WINDOW_MS = 5 * 60_000
+const CONV_URI_UUID = /conversation:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi
 
 export interface ReadTranscriptOptions {
   wslTargets?: WslTarget[]
   roots?: Partial<AgentRoots>
   catalogPath?: string
+  nowMs?: number
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -30,13 +47,21 @@ function boundText(text: string, maxChars = MAX_TEXT_CHARS): string {
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text
 }
 
+function timestampMsOf(ts: unknown): number | null {
+  if (typeof ts === 'string') {
+    const ms = Date.parse(ts)
+    return Number.isFinite(ms) ? ms : null
+  }
+  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+    return ts > 1e12 ? ts : ts * 1000
+  }
+  return null
+}
+
 function isoOf(ts: unknown, fallback: string): string {
   if (typeof ts === 'string' && Number.isFinite(Date.parse(ts))) return ts
-  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
-    const ms = ts > 1e12 ? ts : ts * 1000
-    if (Number.isFinite(ms)) return new Date(ms).toISOString()
-  }
-  return fallback
+  const ms = timestampMsOf(ts)
+  return ms !== null ? new Date(ms).toISOString() : fallback
 }
 
 function readLogText(filePath: string): string {
@@ -48,6 +73,29 @@ function readLogText(filePath: string): string {
     ? zlib.zstdDecompressSync(fs.readFileSync(filePath), { maxOutputLength: MAX_DECOMPRESSED_BYTES }).toString('utf8')
     : fs.readFileSync(filePath, 'utf8')
   return text.startsWith('\uFEFF') ? text.slice(1) : text
+}
+
+function isDirInsideRoots(dirPath: string, roots: DiscoveredRoot[]): boolean {
+  let resolvedDir: string
+  try {
+    resolvedDir = fs.realpathSync(dirPath)
+    if (!fs.statSync(resolvedDir).isDirectory()) return false
+  } catch {
+    return false
+  }
+  const normDir = process.platform === 'win32' ? resolvedDir.toLowerCase() : resolvedDir
+  for (const root of roots) {
+    try {
+      const resolvedRoot = fs.realpathSync(root.dir)
+      if (!fs.statSync(resolvedRoot).isDirectory()) continue
+      const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`
+      const normPrefix = process.platform === 'win32' ? prefix.toLowerCase() : prefix
+      if (normDir.startsWith(normPrefix)) return true
+    } catch {
+      // Ignore unreachable root.
+    }
+  }
+  return false
 }
 
 function summarizeArgs(args: unknown): string | undefined {
@@ -111,7 +159,51 @@ function buildDetailFromEvents(events: SessionEvent[]): SessionDetail {
   return lastTurn > 0 && lastReply ? { reply: { turn: lastTurn, text: lastReply } } : {}
 }
 
-function parseClaudeTranscript(content: string): NativeTranscript {
+function summarizeSystemMessage(raw: string): string {
+  const contentMatch = raw.match(/\bcontent=([\s\S]+)$/)
+  const body = (contentMatch ? contentMatch[1] : raw).trim()
+  const firstLine =
+    body
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean) ?? ''
+  return firstLine.replace(/\s+/g, ' ').slice(0, 160)
+}
+
+/** Extracts clean `<USER_REQUEST>` text and single-line `<SYSTEM_MESSAGE>` wakeups from Antigravity `USER_INPUT`. */
+export function cleanAgyUserInput(raw: string): { userText: string; wakeups: string[] } {
+  const userRequests: string[] = []
+  for (const match of raw.matchAll(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/g)) {
+    const trimmed = match[1].trim()
+    if (trimmed) userRequests.push(trimmed)
+  }
+
+  // Strip the literal wrapper prose first because it contains an unclosed `<SYSTEM_MESSAGE>` mention.
+  const withoutWrapper = raw.replace(
+    /The following is a <SYSTEM_MESSAGE> not actually sent by the user[\s\S]*?attention to\./g,
+    '',
+  )
+
+  const wakeups: string[] = []
+  for (const match of withoutWrapper.matchAll(/<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/g)) {
+    const summary = summarizeSystemMessage(match[1])
+    if (summary) wakeups.push(summary)
+  }
+
+  if (userRequests.length > 0) {
+    return { userText: userRequests.join('\n\n'), wakeups }
+  }
+
+  const stripped = withoutWrapper
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, '')
+    .trim()
+
+  return { userText: stripped, wakeups }
+}
+
+function parseClaudeTranscript(content: string, nowMs: number, liveHint: boolean): NativeTranscript {
   const events: SessionEvent[] = []
   const push = (ev: SessionEvent): void => {
     if (events.length < MAX_EVENTS) events.push(ev)
@@ -119,7 +211,9 @@ function parseClaudeTranscript(content: string): NativeTranscript {
 
   let turnNo = 0
   let turnOpen = false
+  let awaitingReply = false
   let lastTs = new Date(0).toISOString()
+  let lastEventMs: number | null = null
   let turnModel: string | undefined
   const turnUsageByKey = new Map<string, Usage>()
   const turnUnkeyedUsage: Usage[] = []
@@ -141,6 +235,7 @@ function parseClaudeTranscript(content: string): NativeTranscript {
       ...(usage ? { usage } : {}),
     })
     turnOpen = false
+    awaitingReply = false
     turnModel = undefined
     turnUsageByKey.clear()
     turnUnkeyedUsage.length = 0
@@ -155,6 +250,8 @@ function parseClaudeTranscript(content: string): NativeTranscript {
       continue
     }
     if (!isRecord(obj)) continue
+    const tsMs = timestampMsOf(obj.timestamp)
+    if (tsMs !== null) lastEventMs = tsMs
     const ts = isoOf(obj.timestamp, lastTs)
     lastTs = ts
 
@@ -194,7 +291,10 @@ function parseClaudeTranscript(content: string): NativeTranscript {
         closeTurn(ts)
         turnNo += 1
         turnOpen = true
+        awaitingReply = true
         push({ type: 'input', ts, turn: turnNo, text: boundText(userTexts.join('\n\n')) })
+      } else if (toolResults.length > 0) {
+        awaitingReply = true
       }
       continue
     }
@@ -243,6 +343,7 @@ function parseClaudeTranscript(content: string): NativeTranscript {
 
       const blocks = Array.isArray(msg.content) ? msg.content : []
       const hasTools = blocks.some((b) => isRecord(b) && b.type === 'tool_use')
+      awaitingReply = hasTools
       const msgId = typeof msg.id === 'string' ? msg.id : ''
       for (let i = 0; i < blocks.length; i += 1) {
         const block = blocks[i]
@@ -275,7 +376,8 @@ function parseClaudeTranscript(content: string): NativeTranscript {
     }
   }
 
-  closeTurn(lastTs)
+  const isLive = (awaitingReply && lastEventMs !== null && nowMs - lastEventMs < LIVE_WINDOW_MS) || liveHint
+  if (!isLive) closeTurn(lastTs)
   return { events, detail: buildDetailFromEvents(events) }
 }
 
@@ -290,7 +392,7 @@ function extractCodexMessageText(content: unknown): string {
   return parts.join('\n\n').trim()
 }
 
-function parseCodexTranscript(content: string): NativeTranscript {
+function parseCodexTranscript(content: string, nowMs: number, liveHint: boolean): NativeTranscript {
   const events: SessionEvent[] = []
   const push = (ev: SessionEvent): void => {
     if (events.length < MAX_EVENTS) events.push(ev)
@@ -298,7 +400,9 @@ function parseCodexTranscript(content: string): NativeTranscript {
 
   let turnNo = 0
   let turnOpen = false
+  let awaitingReply = false
   let lastTs = new Date(0).toISOString()
+  let lastEventMs: number | null = null
   let currentModel: string | undefined
   let turnUsage: Usage | undefined
   let baseline: { input: number; cached: number; cacheWrite: number; output: number } | null = null
@@ -314,6 +418,7 @@ function parseCodexTranscript(content: string): NativeTranscript {
       ...(turnUsage ? { usage: turnUsage } : {}),
     })
     turnOpen = false
+    awaitingReply = false
     turnUsage = undefined
   }
 
@@ -326,6 +431,8 @@ function parseCodexTranscript(content: string): NativeTranscript {
       continue
     }
     if (!isRecord(obj)) continue
+    const tsMs = timestampMsOf(obj.timestamp)
+    if (tsMs !== null) lastEventMs = tsMs
     const ts = isoOf(obj.timestamp, lastTs)
     lastTs = ts
     const payload = isRecord(obj.payload) ? obj.payload : null
@@ -407,6 +514,7 @@ function parseCodexTranscript(content: string): NativeTranscript {
         closeTurn(ts)
         turnNo += 1
         turnOpen = true
+        awaitingReply = true
         push({ type: 'input', ts, turn: turnNo, text: boundText(text) })
       } else if (role === 'assistant') {
         if (!turnOpen) {
@@ -414,6 +522,7 @@ function parseCodexTranscript(content: string): NativeTranscript {
           turnOpen = true
           push({ type: 'input', ts, turn: turnNo, text: '' })
         }
+        awaitingReply = false
         push({ type: 'text', ts, text: boundText(text) })
       }
       continue
@@ -425,6 +534,7 @@ function parseCodexTranscript(content: string): NativeTranscript {
         turnOpen = true
         push({ type: 'input', ts, turn: turnNo, text: '' })
       }
+      awaitingReply = true
       const key =
         (typeof payload.call_id === 'string' && payload.call_id) ||
         (typeof payload.id === 'string' && payload.id) ||
@@ -448,6 +558,7 @@ function parseCodexTranscript(content: string): NativeTranscript {
     if (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') {
       const key = typeof payload.call_id === 'string' ? payload.call_id : ''
       if (!key) continue
+      awaitingReply = true
       const out = typeof payload.output === 'string' ? payload.output : ''
       const failed = /"exit_code"\s*:\s*[1-9]|Process exited with code [1-9]/i.test(out)
       push({
@@ -460,11 +571,12 @@ function parseCodexTranscript(content: string): NativeTranscript {
     }
   }
 
-  closeTurn(lastTs)
+  const isLive = (awaitingReply && lastEventMs !== null && nowMs - lastEventMs < LIVE_WINDOW_MS) || liveHint
+  if (!isLive) closeTurn(lastTs)
   return { events, detail: buildDetailFromEvents(events) }
 }
 
-function parseAgyTranscript(content: string): NativeTranscript {
+function parseAgyTranscript(content: string, nowMs: number, liveHint: boolean): NativeTranscript {
   const events: SessionEvent[] = []
   const push = (ev: SessionEvent): void => {
     if (events.length < MAX_EVENTS) events.push(ev)
@@ -472,7 +584,9 @@ function parseAgyTranscript(content: string): NativeTranscript {
 
   let turnNo = 0
   let turnOpen = false
+  let awaitingReply = false
   let lastTs = new Date(0).toISOString()
+  let lastEventMs: number | null = null
   let turnModel: string | undefined
   let turnUsage: Usage | undefined
   let initialSystemMsg: { ts: string; text: string } | null = null
@@ -488,6 +602,7 @@ function parseAgyTranscript(content: string): NativeTranscript {
       ...(turnUsage ? { usage: turnUsage } : {}),
     })
     turnOpen = false
+    awaitingReply = false
     turnModel = undefined
     turnUsage = undefined
   }
@@ -501,6 +616,8 @@ function parseAgyTranscript(content: string): NativeTranscript {
       continue
     }
     if (!isRecord(obj) || typeof obj.type !== 'string') continue
+    const tsMs = timestampMsOf(obj.created_at ?? obj.timestamp)
+    if (tsMs !== null) lastEventMs = tsMs
     const ts = isoOf(obj.created_at ?? obj.timestamp, lastTs)
     lastTs = ts
 
@@ -513,12 +630,33 @@ function parseAgyTranscript(content: string): NativeTranscript {
     }
 
     if (obj.type === 'USER_INPUT') {
-      const text = typeof obj.content === 'string' ? obj.content : ''
-      closeTurn(ts)
-      turnNo += 1
-      turnOpen = true
+      const raw = typeof obj.content === 'string' ? obj.content : ''
+      const { userText, wakeups } = cleanAgyUserInput(raw)
       lastTool = null
-      push({ type: 'input', ts, turn: turnNo, text: boundText(text) })
+      if (userText) {
+        closeTurn(ts)
+        turnNo += 1
+        turnOpen = true
+        awaitingReply = true
+        push({ type: 'input', ts, turn: turnNo, text: boundText(userText) })
+        for (const w of wakeups) push({ type: 'notice', ts, kind: 'wakeup', text: w })
+      } else if (wakeups.length > 0) {
+        // Close any already-replied turn before starting a wakeup-driven turn; keep mid-turn wakeups inside the active turn.
+        if (!turnOpen || !awaitingReply) {
+          closeTurn(ts)
+          turnNo += 1
+          turnOpen = true
+          push({ type: 'input', ts, turn: turnNo, text: '' })
+        }
+        awaitingReply = true
+        for (const w of wakeups) push({ type: 'notice', ts, kind: 'wakeup', text: w })
+      } else if (!raw.trim()) {
+        closeTurn(ts)
+        turnNo += 1
+        turnOpen = true
+        awaitingReply = true
+        push({ type: 'input', ts, turn: turnNo, text: '' })
+      }
       continue
     }
 
@@ -562,6 +700,7 @@ function parseAgyTranscript(content: string): NativeTranscript {
       }
 
       const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : []
+      awaitingReply = toolCalls.length > 0
       const text = typeof obj.content === 'string' ? obj.content.trim() : ''
       if (text) {
         push({
@@ -585,16 +724,33 @@ function parseAgyTranscript(content: string): NativeTranscript {
     }
   }
 
-  closeTurn(lastTs)
+  const isLive = (awaitingReply && lastEventMs !== null && nowMs - lastEventMs < LIVE_WINDOW_MS) || liveHint
+  if (!isLive) closeTurn(lastTs)
   return { events, detail: buildDetailFromEvents(events) }
 }
 
 /** Parses one native vendor log file directly into normalized SessionEvents and SessionDetail. */
-export function parseNativeTranscriptFile(filePath: string, agent: Agent): NativeTranscript {
+export function parseNativeTranscriptFile(
+  filePath: string,
+  agent: Agent,
+  options: { nowMs?: number; liveHint?: boolean } = {},
+): NativeTranscript {
+  const nowMs = options.nowMs ?? Date.now()
+  const liveHint = options.liveHint ?? false
   const content = readLogText(filePath)
-  if (agent === 'claude') return parseClaudeTranscript(content)
-  if (agent === 'codex') return parseCodexTranscript(content)
-  return parseAgyTranscript(content)
+  if (agent === 'claude') return parseClaudeTranscript(content, nowMs, liveHint)
+  if (agent === 'codex') return parseCodexTranscript(content, nowMs, liveHint)
+  return parseAgyTranscript(content, nowMs, liveHint)
+}
+
+function resolveRoots(options: ReadTranscriptOptions): AgentRoots {
+  return options.roots
+    ? {
+        claude: options.roots.claude ?? [],
+        codex: options.roots.codex ?? [],
+        agy: options.roots.agy ?? [],
+      }
+    : discoverRoots({ wslTargets: options.wslTargets })
 }
 
 /** Looks up `publicId` in catalog-v1.sqlite, verifies root containment, and lazily parses that single file. */
@@ -610,16 +766,176 @@ export function readNativeTranscript(publicId: string, options: ReadTranscriptOp
   if (!target) {
     throw new Error(`Native session "${publicId}" was not found in the local catalog.`)
   }
-  const roots: AgentRoots = options.roots
-    ? {
-        claude: options.roots.claude ?? [],
-        codex: options.roots.codex ?? [],
-        agy: options.roots.agy ?? [],
-      }
-    : discoverRoots({ wslTargets: options.wslTargets })
-
+  const roots = resolveRoots(options)
   if (!isPathInsideRoots(target.filePath, roots[target.agent])) {
     throw new Error('Refusing to read transcript outside allowed local-log roots.')
   }
-  return parseNativeTranscriptFile(target.filePath, target.agent)
+  const nowMs = options.nowMs ?? Date.now()
+  const liveHint = target.lastTurnOpen && nowMs - target.updatedAtMs < LIVE_WINDOW_MS
+  return parseNativeTranscriptFile(target.filePath, target.agent, { nowMs, liveHint })
+}
+
+function parseSwarmPlan(filePath: string): SwarmPlan | undefined {
+  if (!fs.existsSync(filePath)) return undefined
+  let raw: unknown
+  try {
+    raw = JSON.parse(readLogText(filePath))
+  } catch {
+    return undefined
+  }
+  if (!isRecord(raw)) return undefined
+  const goalTitle = isRecord(raw.goal)
+    ? typeof raw.goal.title === 'string'
+      ? raw.goal.title.trim()
+      : ''
+    : typeof raw.goal === 'string'
+      ? raw.goal.trim()
+      : typeof raw.goalTitle === 'string'
+        ? raw.goalTitle.trim()
+        : ''
+  const goalLine = isRecord(raw.goal) && typeof raw.goal.line === 'string' ? raw.goal.line.trim() : undefined
+  const tasks: Record<string, string> = {}
+  if (isRecord(raw.tasks)) {
+    for (const [k, v] of Object.entries(raw.tasks)) {
+      if (typeof v === 'string') tasks[k] = v
+    }
+  }
+  const threads: SwarmPlanThread[] = []
+  if (Array.isArray(raw.threads)) {
+    for (const item of raw.threads) {
+      if (!isRecord(item) || typeof item.id !== 'string' || typeof item.title !== 'string') continue
+      threads.push({
+        id: item.id,
+        title: item.title,
+        ...(typeof item.goal === 'string' && item.goal.trim() ? { goal: item.goal.trim() } : {}),
+        tasks: Array.isArray(item.tasks) ? item.tasks.filter((t): t is string => typeof t === 'string') : [],
+      })
+    }
+  }
+  if (!goalTitle && threads.length === 0 && Object.keys(tasks).length === 0) return undefined
+  return { goalTitle, ...(goalLine ? { goalLine } : {}), tasks, threads }
+}
+
+function parseSwarmMembers(filePath: string): { title?: string; members: SwarmMember[] } {
+  if (!fs.existsSync(filePath)) return { members: [] }
+  let raw: unknown
+  try {
+    raw = JSON.parse(readLogText(filePath))
+  } catch {
+    return { members: [] }
+  }
+  if (!isRecord(raw)) return { members: [] }
+  const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim() : undefined
+  const members: SwarmMember[] = []
+  const mapEntry = (name: string, info: Record<string, unknown>): SwarmMember => {
+    const convId = typeof info.conversation_id === 'string' ? info.conversation_id.trim() : ''
+    const role = info.role === 'coordinator' ? 'coordinator' : 'worker'
+    const model =
+      (typeof info.applied_model === 'string' && info.applied_model.trim()) ||
+      (typeof info.model === 'string' && info.model.trim()) ||
+      (typeof info.desired_model === 'string' && info.desired_model.trim()) ||
+      undefined
+    return {
+      name,
+      role,
+      ...(convId ? { selfKey: ownerKey(convId.toLowerCase()) } : {}),
+      ...(model ? { model } : {}),
+      ...(typeof info.phase === 'string' && info.phase ? { phase: info.phase } : {}),
+      ...(typeof info.wake_mode === 'string' && info.wake_mode ? { wakeMode: info.wake_mode } : {}),
+      ...(typeof info.wait_since === 'number' && Number.isFinite(info.wait_since)
+        ? { waitSince: info.wait_since }
+        : {}),
+      ...(typeof info.last_read_seq === 'number' && Number.isFinite(info.last_read_seq)
+        ? { lastReadSeq: info.last_read_seq }
+        : {}),
+      ...(info.killed === true ? { killed: true } : {}),
+    }
+  }
+
+  if (isRecord(raw.members)) {
+    for (const [name, info] of Object.entries(raw.members)) {
+      if (isRecord(info)) members.push(mapEntry(name, info))
+    }
+  } else if (Array.isArray(raw.members)) {
+    for (const info of raw.members) {
+      if (isRecord(info) && typeof info.name === 'string') members.push(mapEntry(info.name, info))
+    }
+  }
+  return { ...(title ? { title } : {}), members }
+}
+
+function parseSwarmBoard(filePath: string): SwarmPost[] {
+  if (!fs.existsSync(filePath)) return []
+  let content: string
+  try {
+    content = readLogText(filePath)
+  } catch {
+    return []
+  }
+  const posts: SwarmPost[] = []
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    let obj: unknown
+    try {
+      obj = JSON.parse(line)
+    } catch {
+      // Tolerate partial trailing JSONL line during active swarm writes.
+      continue
+    }
+    if (
+      !isRecord(obj) ||
+      typeof obj.seq !== 'number' ||
+      typeof obj.agent !== 'string' ||
+      typeof obj.text !== 'string'
+    ) {
+      continue
+    }
+    const sanitizedText = obj.text.replace(
+      CONV_URI_UUID,
+      (_match, uuid: string) => `conversation://${ownerKey(uuid.toLowerCase())}`,
+    )
+    posts.push({
+      seq: obj.seq,
+      agent: obj.agent,
+      text: boundText(sanitizedText, 32 * 1024),
+      ...(typeof obj.time === 'string' && obj.time ? { time: obj.time } : {}),
+    })
+  }
+  posts.sort((a, b) => a.seq - b.seq)
+  return posts.length > MAX_SWARM_POSTS ? posts.slice(-MAX_SWARM_POSTS) : posts
+}
+
+/** Reads an Antigravity session's read-only `.system_generated/swarm/` board, hashing all conversation UUIDs. */
+export function readNativeSwarm(publicId: string, options: ReadTranscriptOptions = {}): SwarmSnapshot | null {
+  const catalogPath = options.catalogPath ?? resolveCatalogPath()
+  const db = openCatalogDb(catalogPath)
+  let target: ReturnType<typeof db.lookupTranscriptTarget>
+  try {
+    target = db.lookupTranscriptTarget(publicId)
+  } finally {
+    db.close()
+  }
+  if (target?.agent !== 'agy') return null
+
+  const roots = resolveRoots(options)
+  if (!isPathInsideRoots(target.filePath, roots.agy)) {
+    throw new Error('Refusing to read swarm outside allowed Antigravity roots.')
+  }
+  const swarmDir = path.resolve(path.dirname(target.filePath), '..', 'swarm')
+  if (!fs.existsSync(swarmDir)) return null
+  if (!isDirInsideRoots(swarmDir, roots.agy)) {
+    throw new Error('Refusing to read swarm outside allowed Antigravity roots.')
+  }
+
+  const plan = parseSwarmPlan(path.join(swarmDir, 'plan.json'))
+  const { title, members } = parseSwarmMembers(path.join(swarmDir, 'members.json'))
+  const posts = parseSwarmBoard(path.join(swarmDir, 'board.jsonl'))
+  if (!plan && members.length === 0 && posts.length === 0 && !title) return null
+
+  return {
+    ...(title ? { title } : {}),
+    ...(plan ? { plan } : {}),
+    members,
+    posts,
+  }
 }

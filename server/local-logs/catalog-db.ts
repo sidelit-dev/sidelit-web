@@ -5,8 +5,8 @@ import { DatabaseSync } from 'node:sqlite'
 import type { Agent, Usage } from '../../shared/contract.ts'
 import type { PriceTier, UsageBucket } from '../../shared/local-logs.ts'
 
-export const CATALOG_PARSER_VERSION = 1
-const SCHEMA_VERSION = 1
+export const CATALOG_PARSER_VERSION = 2
+const SCHEMA_VERSION = 2
 
 export interface FileRow {
   fileKey: string
@@ -60,6 +60,8 @@ export interface StoredConversation {
   parentSelfKey: string | null
   parentVia: 'subagent' | 'shell' | null
   forkedFromSelfKey: string | null
+  archived: boolean
+  hasSwarm: boolean
 }
 
 export interface StoredShellLink {
@@ -77,6 +79,8 @@ export interface StoredMetaTitle {
   title: string | null
   cwd: string | null
   parentSelfKey: string | null
+  archived?: boolean
+  isInternal?: boolean
 }
 
 export interface TranscriptTarget {
@@ -84,6 +88,8 @@ export interface TranscriptTarget {
   agent: Agent
   env: string
   filePath: string
+  lastTurnOpen: boolean
+  updatedAtMs: number
 }
 
 function assertNotSymlink(target: string): void {
@@ -175,7 +181,9 @@ function createSchema(db: DatabaseSync): void {
       output_tokens INTEGER NOT NULL DEFAULT 0,
       parent_self_key TEXT,
       parent_via TEXT,
-      forked_from_self_key TEXT
+      forked_from_self_key TEXT,
+      archived INTEGER NOT NULL DEFAULT 0,
+      has_swarm INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX idx_conversations_file ON conversations(file_key);
     CREATE INDEX idx_conversations_self ON conversations(self_key);
@@ -199,7 +207,9 @@ function createSchema(db: DatabaseSync): void {
       env TEXT NOT NULL,
       title TEXT,
       cwd TEXT,
-      parent_self_key TEXT
+      parent_self_key TEXT,
+      archived INTEGER NOT NULL DEFAULT 0,
+      is_internal INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX idx_meta_titles_file ON meta_titles(file_key);
     CREATE INDEX idx_meta_titles_self ON meta_titles(self_key);
@@ -283,8 +293,8 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
       public_id, file_key, self_key, agent, env, file_path, cwd, branch, vendor_title, model, effort,
       created_at_ms, updated_at_ms, last_turn_open, turns_count,
       input_tokens, cached_tokens, cache_write_tokens, cache_write_1h_tokens, output_tokens,
-      parent_self_key, parent_via, forked_from_self_key
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      parent_self_key, parent_via, forked_from_self_key, archived, has_swarm
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
   const insertShellStmt = db.prepare(`
     INSERT INTO shell_links (
@@ -292,8 +302,8 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
     ) VALUES (?, ?, ?, ?, ?, ?)
   `)
   const insertMetaStmt = db.prepare(`
-    INSERT INTO meta_titles (file_key, self_key, agent, env, title, cwd, parent_self_key)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO meta_titles (file_key, self_key, agent, env, title, cwd, parent_self_key, archived, is_internal)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `)
 
   const writeConversation = (conv: StoredConversation | null): void => {
@@ -322,6 +332,8 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
       conv.parentSelfKey,
       conv.parentVia,
       conv.forkedFromSelfKey,
+      conv.archived ? 1 : 0,
+      conv.hasSwarm ? 1 : 0,
     )
   }
 
@@ -504,7 +516,17 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
         null,
       )
       for (const item of items) {
-        insertMetaStmt.run(file.fileKey, item.selfKey, item.agent, item.env, item.title, item.cwd, item.parentSelfKey)
+        insertMetaStmt.run(
+          file.fileKey,
+          item.selfKey,
+          item.agent,
+          item.env,
+          item.title,
+          item.cwd,
+          item.parentSelfKey,
+          item.archived ? 1 : 0,
+          item.isInternal ? 1 : 0,
+        )
       }
     },
 
@@ -639,6 +661,8 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
           parentSelfKey: typeof r.parent_self_key === 'string' ? r.parent_self_key : null,
           parentVia: r.parent_via === 'subagent' || r.parent_via === 'shell' ? r.parent_via : null,
           forkedFromSelfKey: typeof r.forked_from_self_key === 'string' ? r.forked_from_self_key : null,
+          archived: Number(r.archived ?? 0) === 1,
+          hasSwarm: Number(r.has_swarm ?? 0) === 1,
         })
       }
       return out
@@ -672,6 +696,8 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
           title: typeof r.title === 'string' ? r.title : null,
           cwd: typeof r.cwd === 'string' ? r.cwd : null,
           parentSelfKey: typeof r.parent_self_key === 'string' ? r.parent_self_key : null,
+          archived: Number(r.archived ?? 0) === 1,
+          isInternal: Number(r.is_internal ?? 0) === 1,
         })
       }
       return out
@@ -679,7 +705,9 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
 
     lookupTranscriptTarget(publicId: string): TranscriptTarget | null {
       const row = db
-        .prepare('SELECT public_id, agent, env, file_path FROM conversations WHERE public_id = ?')
+        .prepare(
+          'SELECT public_id, agent, env, file_path, last_turn_open, updated_at_ms FROM conversations WHERE public_id = ?',
+        )
         .get(publicId) as Record<string, unknown> | undefined
       if (!row) return null
       return {
@@ -687,6 +715,8 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
         agent: row.agent as Agent,
         env: String(row.env ?? ''),
         filePath: String(row.file_path),
+        lastTurnOpen: Number(row.last_turn_open ?? 0) === 1,
+        updatedAtMs: Number(row.updated_at_ms ?? 0),
       }
     },
 

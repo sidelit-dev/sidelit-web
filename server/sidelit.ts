@@ -229,7 +229,7 @@ function normalizeListedSession(raw: ListedSession & { nativeId?: unknown }): Li
   return rest
 }
 
-/** Read-only external CLI source configured via `--source <name>=<path>` (never exposes `stop`). */
+/** Read-only external CLI source configured via `--source <name>=<path>`. */
 export function externalCliSource(name: string, commandPath: string): SessionSource {
   const run = async <T>(args: string[]): Promise<T> => {
     if (!fs.existsSync(commandPath)) {
@@ -275,7 +275,6 @@ export function sidelitEnvironment(runner: SidelitRunner, distro?: string): Side
     list: (limit) => runner.list(limit, distro),
     read: (id) => runner.read(id, distro),
     readEvents: (id, since) => runner.readEvents(id, since, distro),
-    stop: (id) => runner.stop(id, distro),
     quota: (agent) => runner.quota(agent, distro),
     doctor: () => runner.doctor(distro),
   }
@@ -412,8 +411,6 @@ export function createSidelitRunner({
 
     readEvents: (id: string, since: number, distro?: string) =>
       run<EventPage>(['read', id, '--events', '--since', String(since)], { distro }),
-
-    stop: (id: string, distro?: string) => run<Record<string, unknown>>(['stop', id], { distro }),
 
     clean: ({ days, dryRun }: { days: number; dryRun: boolean }) =>
       run<CleanReport>(['clean', '--days', String(days), ...(dryRun ? ['--dry-run'] : [])]),

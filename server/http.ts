@@ -11,6 +11,11 @@ import {
   type QuotaSpendLimit,
   type QuotaWindow,
   type SkillTargetId,
+  type SwarmMember,
+  type SwarmPlan,
+  type SwarmPlanThread,
+  type SwarmPost,
+  type SwarmSnapshot,
 } from '../shared/contract.ts'
 import { readCoreConfig, writeCoreConfig } from './core-config.ts'
 import { HttpError } from './errors.ts'
@@ -24,7 +29,13 @@ import {
   readJsonBody,
   responseHeaders,
 } from './security.ts'
-import { createSessionService, projectDetail, projectPage, type SessionSource } from './sessions.ts'
+import {
+  createSessionService,
+  projectDetail,
+  projectPage,
+  redactConversationLinks,
+  type SessionSource,
+} from './sessions.ts'
 import { loadSettings, saveSettings } from './settings.ts'
 import { type SidelitRunner, type SkillAction, sidelitEnvironment } from './sidelit.ts'
 
@@ -35,11 +46,13 @@ const DIST =
   ) ?? path.resolve(import.meta.dirname, '../dist/client')
 
 const SESSION_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i
+const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const MAX_CLEAN_DAYS = 3650
 const DOCTOR_PROBES = new Set(['auth', 'handshake'])
 const WRITE_BOUNDARIES = new Set(['workspace-sandbox', 'auto-mode', 'unrestricted'])
 const SKILL_TARGETS = new Set<SkillTargetId>(['claude', 'agents'])
 const SKILL_ACTIONS = new Set<SkillAction>(['install', 'update', 'uninstall'])
+const SWARM_ROLES = new Set<SwarmMember['role']>(['coordinator', 'worker'])
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -71,6 +84,103 @@ function num(value: unknown): number | undefined {
 
 function bool(value: unknown): boolean | undefined {
   return typeof value === 'boolean' ? value : undefined
+}
+
+function nonNegInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
+function boundStr(value: unknown, maxChars: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  return value.length > maxChars ? value.slice(0, maxChars) : value
+}
+
+function projectSwarmPlan(raw: unknown): SwarmPlan | undefined {
+  if (!isRecord(raw)) return undefined
+  const goalTitle = boundStr(raw.goalTitle, 512)
+  if (!goalTitle) return undefined
+  const goalLine = boundStr(raw.goalLine, 1024)
+  const tasks: Record<string, string> = {}
+  if (isRecord(raw.tasks)) {
+    for (const [k, v] of Object.entries(raw.tasks)) {
+      const key = boundStr(k, 128)
+      const val = boundStr(v, 1024)
+      if (key && val !== undefined) tasks[key] = val
+    }
+  }
+  const threads: SwarmPlanThread[] = Array.isArray(raw.threads)
+    ? raw.threads.flatMap((entry): SwarmPlanThread[] => {
+        if (!isRecord(entry)) return []
+        const id = boundStr(entry.id, 128)
+        const title = boundStr(entry.title, 512)
+        if (!id || !title) return []
+        const goal = boundStr(entry.goal, 1024)
+        const threadTasks = Array.isArray(entry.tasks)
+          ? entry.tasks.map((t) => boundStr(t, 128)).filter((t): t is string => Boolean(t))
+          : []
+        return [{ id, title, ...(goal !== undefined && { goal }), tasks: threadTasks }]
+      })
+    : []
+  return { goalTitle, ...(goalLine !== undefined && { goalLine }), tasks, threads }
+}
+
+function projectSwarmMember(raw: unknown): SwarmMember | null {
+  if (!isRecord(raw)) return null
+  const name = boundStr(raw.name, 128)
+  const role =
+    typeof raw.role === 'string' && SWARM_ROLES.has(raw.role as SwarmMember['role'])
+      ? (raw.role as SwarmMember['role'])
+      : undefined
+  if (!name || !role) return null
+  const rawSelfKey = boundStr(raw.selfKey, 64)
+  const selfKey = rawSelfKey && !CANONICAL_UUID.test(rawSelfKey) ? rawSelfKey : undefined
+  const model = boundStr(raw.model, 256)
+  const phase = boundStr(raw.phase, 64)
+  const wakeMode = boundStr(raw.wakeMode, 64)
+  const waitSince = nonNegInt(raw.waitSince)
+  const lastReadSeq = nonNegInt(raw.lastReadSeq)
+  const killed = bool(raw.killed)
+  return {
+    name,
+    role,
+    ...(selfKey !== undefined && { selfKey }),
+    ...(model !== undefined && { model }),
+    ...(phase !== undefined && { phase }),
+    ...(wakeMode !== undefined && { wakeMode }),
+    ...(waitSince !== undefined && { waitSince }),
+    ...(lastReadSeq !== undefined && { lastReadSeq }),
+    ...(killed !== undefined && { killed }),
+  }
+}
+
+function projectSwarmPost(raw: unknown): SwarmPost | null {
+  if (!isRecord(raw)) return null
+  const seq = nonNegInt(raw.seq)
+  const agent = boundStr(raw.agent, 128)
+  if (seq === undefined || !agent || typeof raw.text !== 'string') return null
+  const redacted = redactConversationLinks(raw.text)
+  const text = redacted.length > 32768 ? redacted.slice(0, 32768) : redacted
+  const time = boundStr(raw.time, 64)
+  return { seq, agent, text, ...(time !== undefined && { time }) }
+}
+
+function projectSwarmSnapshot(raw: SwarmSnapshot | null): SwarmSnapshot | null {
+  const source: unknown = raw
+  if (!isRecord(source)) return null
+  const title = boundStr(source.title, 512)
+  const plan = projectSwarmPlan(source.plan)
+  const members = Array.isArray(source.members)
+    ? source.members.map(projectSwarmMember).filter((m): m is SwarmMember => m !== null)
+    : []
+  const posts = Array.isArray(source.posts)
+    ? source.posts.map(projectSwarmPost).filter((p): p is SwarmPost => p !== null)
+    : []
+  return {
+    ...(title !== undefined && { title }),
+    ...(plan !== undefined && { plan }),
+    members,
+    posts,
+  }
 }
 
 function projectQuotaWindow(raw: unknown): QuotaWindow | null {
@@ -305,6 +415,16 @@ export function createAppServer({
     }
   }
 
+  const readNativeSwarm = async (id: string) => {
+    if (!localLogsEnabled()) throw new HttpError(403, 'Local log reading is disabled.')
+    if (!id.startsWith('nat-')) return null
+    try {
+      return projectSwarmSnapshot(await localLogs.readSwarm(id, enabledTargets()))
+    } catch (err) {
+      return mapTranscriptError(err)
+    }
+  }
+
   /** `:id` stands for a session. */
   const routes: Record<string, Handler> = {
     'GET /api/bootstrap': () => {
@@ -336,15 +456,7 @@ export function createAppServer({
       }
       return projectPage(await sourceOf(query.get('env') ?? undefined).readEvents(id, since))
     },
-    'POST /api/sessions/:id/stop': async ({ id, body }) => {
-      if (body.confirm !== true) throw new HttpError(400, 'Stopping a session requires { "confirm": true }.')
-      if (id.startsWith('nat-')) throw new HttpError(403, 'Native sessions cannot be stopped from the dashboard.')
-      const source = sourceOf(body.env)
-      if (!source.stop) throw new HttpError(403, 'This environment does not support stopping sessions.')
-      await source.stop(id)
-      // Only the success acknowledgement is part of the browser contract.
-      return {}
-    },
+    'GET /api/sessions/:id/swarm': ({ id }) => readNativeSwarm(id),
     'GET /api/usage': ({ query }) => {
       if (!localLogsEnabled()) {
         return { enabled: false, scanning: false, snapshot: null }

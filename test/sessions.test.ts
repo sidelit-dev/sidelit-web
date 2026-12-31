@@ -1,8 +1,12 @@
 // Contract tests for summarizing every session's turns from its event log, and for reading each log only once.
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import test from 'node:test'
 import { createSessionService, projectDetail, projectPage, type SessionSource } from '../server/sessions.ts'
 import type { ContextFill, ListedSession, SessionEvent, Usage } from '../shared/contract.ts'
+
+const ownerDigest = (raw: string): string =>
+  crypto.createHash('sha256').update(`sidelit-owner-v1:${raw}`).digest('hex').slice(0, 16)
 
 type LogRecord =
   | { type: 'input'; text: string }
@@ -285,10 +289,13 @@ test('concurrent polls deduplicate readEvents and do not clobber newer finished 
   assert.equal(calls, 2)
 })
 
-test('selfKey deduplicates sidelit sessions against native sessions, backfills branch/title, and projects remaining native sessions', async () => {
+test('selfKey deduplicates sidelit sessions against native sessions, propagates hasSwarm/openTurn, omits canStop, and rewrites conversation:// UUIDs', async () => {
   const sharedSelfKey = '0123456789abcdef'
   const nativeOnlyKey = 'fedcba9876543210'
-  const stoppableSource: SessionSource = {
+  const rawLinkUuid = '99999999-aaaa-4000-8000-111111111111'
+  const hashedLinkKey = ownerDigest(rawLinkUuid)
+
+  const localSource: SessionSource = {
     env: 'local',
     read: async () => ({}),
     list: async () => ({
@@ -299,11 +306,14 @@ test('selfKey deduplicates sidelit sessions against native sessions, backfills b
             lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
           }),
           nativeId: 'raw-vendor-secret-uuid-must-not-leak',
+          canStop: true,
         } as ListedSession,
       ],
     }),
-    readEvents: async () => ({ events: [], nextSeq: 0 }),
-    stop: async () => ({}),
+    readEvents: async () => ({
+      events: [{ type: 'input', ts: at(0), turn: 1, text: `Inspect conversation://${rawLinkUuid}` }],
+      nextSeq: 1,
+    }),
   }
   const readOnlySource: SessionSource = {
     env: 'ext:readonly',
@@ -314,9 +324,9 @@ test('selfKey deduplicates sidelit sessions against native sessions, backfills b
     readEvents: async () => ({ events: [], nextSeq: 0 }),
   }
 
-  const service = createSessionService(() => [stoppableSource, readOnlySource], {
+  const service = createSessionService(() => [localSource, readOnlySource], {
     getNativeSessions: () => [
-      // Duplicate of sidelit-1 by (env, selfKey) -> must merge, not appear twice!
+      // Duplicate of sidelit-1 by (env, selfKey) -> must merge, backfill branch/title, and propagate hasSwarm/openTurn!
       {
         id: `nat-${sharedSelfKey}`,
         selfKey: sharedSelfKey,
@@ -328,9 +338,11 @@ test('selfKey deduplicates sidelit sessions against native sessions, backfills b
         createdAt: at(0),
         updatedAt: at(10),
         turnsCount: 1,
+        hasSwarm: true,
+        openTurn: true,
         nativeEnded: true,
       },
-      // Standalone native session -> projected as origin: 'native', canStop: false.
+      // Standalone native session -> projected as origin: 'native' without canStop.
       {
         id: `nat-${nativeOnlyKey}`,
         selfKey: nativeOnlyKey,
@@ -345,6 +357,8 @@ test('selfKey deduplicates sidelit sessions against native sessions, backfills b
         turnsCount: 3,
         usage: { inputTokens: 1000, outputTokens: 100 },
         forkedFrom: sharedSelfKey,
+        hasSwarm: true,
+        openTurn: true,
         nativeEnded: true,
       },
     ],
@@ -353,24 +367,61 @@ test('selfKey deduplicates sidelit sessions against native sessions, backfills b
   const list = await service.list()
   assert.equal(list.length, 3)
   assert.equal(JSON.stringify(list).includes('raw-vendor-secret-uuid-must-not-leak'), false)
+  assert.equal(JSON.stringify(list).includes(rawLinkUuid), false)
+  for (const item of list) {
+    assert.equal('canStop' in item, false, `Session DTO must omit canStop: ${item.id}`)
+  }
 
   const byId = new Map(list.map((item) => [item.id, item]))
-  assert.equal(byId.get('sidelit-1')?.canStop, true)
   assert.equal(byId.get('sidelit-1')?.branch, 'feat/dedup')
   assert.equal(byId.get('sidelit-1')?.title, 'Merged Vendor Title')
+  assert.equal(byId.get('sidelit-1')?.hasSwarm, true)
+  assert.equal(byId.get('sidelit-1')?.openTurn, true)
+  assert.equal(byId.get('sidelit-1')?.turns[0]?.brief, `Inspect conversation://${hashedLinkKey}`)
   assert.equal(byId.has(`nat-${sharedSelfKey}`), false)
-
-  assert.equal(byId.get('ext-1')?.canStop, false)
 
   const native = byId.get(`nat-${nativeOnlyKey}`)
   assert.ok(native)
   assert.equal(native.origin, 'native')
-  assert.equal(native.canStop, false)
   assert.equal(native.nativeEnded, true)
+  assert.equal(native.hasSwarm, true)
+  assert.equal(native.openTurn, true)
   assert.equal(native.forkedFrom, sharedSelfKey)
   assert.equal(native.branch, 'main')
   assert.equal(native.turns.length, 1)
   assert.equal(native.turns[0].usage?.inputTokens, 1000)
+
+  // Verify conversation://<uuid> rewriting across projectDetail and projectPage events.
+  const detail = projectDetail({
+    reply: { turn: 1, text: `Reply conversation://${rawLinkUuid}` },
+    live: { preview: `Preview conversation://${rawLinkUuid}`, thinking: `Think conversation://${rawLinkUuid}` },
+    notices: [{ kind: 'info', text: `Notice conversation://${rawLinkUuid}` }],
+  })
+  assert.equal(detail.reply?.text, `Reply conversation://${hashedLinkKey}`)
+  assert.equal(detail.live?.preview, `Preview conversation://${hashedLinkKey}`)
+  assert.equal(detail.live?.thinking, `Think conversation://${hashedLinkKey}`)
+  assert.equal(detail.notices?.[0]?.text, `Notice conversation://${hashedLinkKey}`)
+
+  const page = projectPage({
+    events: [
+      { type: 'input', ts: at(0), turn: 1, text: `In conversation://${rawLinkUuid}` },
+      { type: 'text', ts: at(1), text: `Out conversation://${rawLinkUuid}` },
+      { type: 'notice', ts: at(2), kind: 'wakeup', text: `Wake conversation://${rawLinkUuid}` },
+      {
+        type: 'tool',
+        ts: at(3),
+        key: 'k1',
+        name: 'Read',
+        status: 'completed',
+        detail: `conversation://${rawLinkUuid}`,
+      },
+      { type: 'handshake_failed', ts: at(4), detail: `Fail conversation://${rawLinkUuid}` },
+      { type: 'turn_end', ts: at(5), outcome: 'error', detail: `End conversation://${rawLinkUuid}` },
+    ],
+    nextSeq: 6,
+  })
+  assert.equal(JSON.stringify(page).includes(rawLinkUuid), false)
+  assert.equal(JSON.stringify(page).includes(`conversation://${hashedLinkKey}`), true)
 })
 
 test('turn_end and lastTurn context fill are projected when valid and stripped when malformed', async () => {

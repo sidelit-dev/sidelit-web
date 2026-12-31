@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { AGENTS, type Agent, type WslTarget } from '../../shared/contract.ts'
 import { LOCAL_LOGS_PROTOCOL_VERSION, type LocalLogsRequest, type LocalLogsResponse } from '../../shared/local-logs.ts'
 import { scanLocalLogs } from './scanner.ts'
-import { readNativeTranscript } from './transcripts.ts'
+import { readNativeSwarm, readNativeTranscript } from './transcripts.ts'
 
 const PUBLIC_ID_PATTERN = /^nat-[0-9a-f]{16}$/
 
@@ -55,7 +55,7 @@ function parseRequest(raw: unknown): { ok: true; request: LocalLogsRequest } | {
     }
   }
 
-  if (raw.op === 'transcript') {
+  if (raw.op === 'transcript' || raw.op === 'swarm') {
     if (typeof raw.publicId !== 'string' || !PUBLIC_ID_PATTERN.test(raw.publicId)) {
       return { ok: false, error: 'publicId must be a valid native session ID.' }
     }
@@ -63,7 +63,7 @@ function parseRequest(raw: unknown): { ok: true; request: LocalLogsRequest } | {
       ok: true,
       request: {
         version: LOCAL_LOGS_PROTOCOL_VERSION,
-        op: 'transcript',
+        op: raw.op,
         publicId: raw.publicId,
         ...(wslTargets ? { wslTargets } : {}),
       },
@@ -87,6 +87,14 @@ export function handleLocalLogsRequest(raw: unknown): LocalLogsResponse {
         ok: true,
         op: 'scan',
         data: scanLocalLogs({ wslTargets: req.wslTargets, budgetMs: req.budgetMs }),
+      }
+    }
+    if (req.op === 'swarm') {
+      return {
+        version: LOCAL_LOGS_PROTOCOL_VERSION,
+        ok: true,
+        op: 'swarm',
+        data: readNativeSwarm(req.publicId, { wslTargets: req.wslTargets }),
       }
     }
     return {

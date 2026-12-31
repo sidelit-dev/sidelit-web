@@ -1,8 +1,7 @@
-// One card of the stream: a round with a lane per agent, or a session's consecutive turns joined into one thread.
-import type { Session } from '@shared/contract.ts'
+// Wide read-only round card for no-root fallback streams: lanes share a proportional timeline track.
 import { type Round, type Run, roundHeadline, sessionKey, sessionRuns } from '@shared/main-sessions.ts'
 import { cacheHitPercent } from '@shared/pricing.ts'
-import { ChevronRight, Columns3, CornerDownRight, GitBranch, Square } from 'lucide-react'
+import { Columns3, CornerDownRight } from 'lucide-react'
 import { type CSSProperties, type MouseEvent, memo } from 'react'
 import { t } from '../i18n'
 import {
@@ -16,7 +15,7 @@ import {
 } from '../store/format'
 import { EffortGauge } from './EffortGauge'
 import { AgentMark } from './icons'
-import { Button, Dot, EnvTag, StatusMark, Usd } from './kit'
+import { Dot, EnvTag, StatusMark, Usd } from './kit'
 
 const MINUTE = 60_000
 /** A running track is drawn on a scale that grows in steps, so that its playhead has somewhere to go. */
@@ -45,24 +44,10 @@ const priorMs = (run: Run, now: number) =>
     .filter(({ n }) => n < run.n)
     .reduce((sum, earlier) => sum + durationMs(earlier, now), 0)
 
-/** Its own button inside a card that is clickable as a whole. */
+/** Its own click inside a card that is clickable as a whole. */
 const alone = (act: () => void) => (event: MouseEvent) => {
   event.stopPropagation()
   act()
-}
-
-export function StopButton({ session, onStop }: { session: Session; onStop: (session: Session) => void }) {
-  if (session.origin === 'native' || session.canStop === false) return null
-  return (
-    <Button
-      aria-label={`${t('stage.stop')} ${agentDisplayName(session.agent)}`}
-      onClick={alone(() => onStop(session))}
-      className="btn-small btn-danger text-[var(--ink-2)]! hover:text-[var(--bad)]!"
-    >
-      <Square size={7} fill="currentColor" />
-      {t('stage.stop')}
-    </Button>
-  )
 }
 
 interface LaneProps {
@@ -78,10 +63,7 @@ interface LaneProps {
   /** The turn this one continues is the neighboring lane. */
   linked: boolean
   selected: boolean
-  childCount?: number
   onInspect: (round: Round, run: Run) => void
-  onDrillDown?: (selfKey: string) => void
-  onStop?: (session: Session) => void
 }
 
 function Track({ run, now, scale }: Pick<LaneProps, 'run' | 'now' | 'scale'>) {
@@ -106,27 +88,13 @@ function Track({ run, now, scale }: Pick<LaneProps, 'run' | 'now' | 'scale'>) {
   )
 }
 
-function Lane({
-  round,
-  run,
-  now,
-  scale,
-  title,
-  numbered,
-  linked,
-  selected,
-  childCount = 0,
-  onInspect,
-  onDrillDown,
-  onStop,
-}: LaneProps) {
-  const { session, running, tools, usage, model, cost, tone, n } = run
+function Lane({ round, run, now, scale, title, numbered, linked, selected, onInspect }: LaneProps) {
+  const { session, tools, usage, model, cost, tone, n } = run
   const { agent, effort } = session
   const name = agentDisplayName(agent)
   const status = runStatus(run)
   const cached = cacheHitPercent(usage)
   const shownName = model ? compactModel(model) : name
-  const canStopRun = session.origin !== 'native' && session.canStop !== false
   return (
     // The model name is the button that keyboards and screen readers use; the lane only enlarges it for the pointer.
     // biome-ignore lint/a11y/noStaticElementInteractions: see above
@@ -182,20 +150,6 @@ function Lane({
               <span className="truncate">{t('metrics.cached', { pct: cached })}</span>
             </>
           )}
-          {childCount > 0 && session.selfKey && onDrillDown && (
-            <>
-              <Dot />
-              <button
-                type="button"
-                onClick={alone(() => session.selfKey && onDrillDown(session.selfKey))}
-                className="inline-flex cursor-pointer items-center gap-0.5 rounded-[5px] border border-[var(--line)] px-1.5 py-px text-[11px] font-medium text-[var(--ink-2)] transition-colors hover:border-[var(--line-strong)] hover:bg-[var(--hover)] hover:text-[var(--ink)]"
-              >
-                <GitBranch size={10} aria-hidden="true" />
-                {t('stage.subSessions', { n: childCount })}
-                <ChevronRight size={10} aria-hidden="true" />
-              </button>
-            </>
-          )}
           {tone !== 'good' && (
             <span className="ml-auto shrink-0">
               <StatusMark status={status} />
@@ -205,13 +159,12 @@ function Lane({
       </div>
       <div className="lane-cost">
         {cost ? <Usd value={cost.usd} /> : usage ? <span title={t('session.unpriced')}>–</span> : null}
-        {running && onStop && canStopRun && <StopButton session={session} onStop={onStop} />}
       </div>
     </div>
   )
 }
 
-export interface LedgerRoundProps extends Pick<LaneProps, 'onInspect' | 'onDrillDown' | 'onStop'> {
+export interface LedgerRoundProps extends Pick<LaneProps, 'onInspect'> {
   /** In the order they are shown. */
   rounds: Round[]
   /** Moves only while the card runs, so that finished ones sit out the live ticks. */
@@ -221,12 +174,10 @@ export interface LedgerRoundProps extends Pick<LaneProps, 'onInspect' | 'onDrill
   focused: boolean
   /** The run in the conversation, when it was opened from this card. */
   selected?: string
-  /** Number of nested child rounds owned by a run's `selfKey`, enabling 1-level drill-down. */
-  childCounts?: ReadonlyMap<string, number>
 }
 
 export const LedgerRound = memo(function LedgerRound(props: LedgerRoundProps) {
-  const { rounds, now, echo, focused, selected, childCounts, onInspect, onDrillDown, onStop } = props
+  const { rounds, now, echo, focused, selected, onInspect } = props
   const lanes = rounds.flatMap((round) => round.runs.map((run) => ({ round, run })))
   const [{ round: first, run: opening }] = lanes
   const thread = rounds.length > 1
@@ -283,10 +234,7 @@ export const LedgerRound = memo(function LedgerRound(props: LedgerRoundProps) {
           numbered={thread || !headed}
           linked={thread && round.number !== oldest}
           selected={selected === laneId(run)}
-          childCount={run.session.selfKey ? (childCounts?.get(run.session.selfKey) ?? 0) : 0}
           onInspect={onInspect}
-          onDrillDown={onDrillDown}
-          onStop={onStop}
         />
       ))}
     </li>

@@ -1,5 +1,5 @@
-// Full replies and event logs, loaded when someone opens a session and kept until it changes.
-import type { Session, SessionDetail, SessionEvent } from '@shared/contract.ts'
+// Full replies, event logs, and Swarm boards, loaded lazily when opened and refreshed while active.
+import type { Session, SessionDetail, SessionEvent, SwarmSnapshot } from '@shared/contract.ts'
 import { sessionKey } from '@shared/main-sessions.ts'
 import { buildTurns, type Turn } from '@shared/turns.ts'
 import { useCallback, useRef, useState } from 'react'
@@ -22,18 +22,28 @@ export interface LogEntry extends Entry {
   since: number
 }
 
+export interface SwarmEntry {
+  data?: SwarmSnapshot | null
+  loading?: boolean
+  error?: string
+  version: string
+}
+
 const MAX_EVENT_PAGES = 100
 const MAX_EVENTS = 20_000
 
-const versionOf = ({ updatedAt, status, turns }: Session) => `${updatedAt}:${status}:${turns.length}`
+const versionOf = ({ updatedAt, status, turns, openTurn }: Session) =>
+  `${updatedAt}:${status}:${turns.length}:${openTurn ? 1 : 0}`
 
 export function useTranscripts() {
   const [reads, setReads] = useState<Record<string, ReadEntry>>({})
   const [logs, setLogs] = useState<Record<string, LogEntry>>({})
-  const loaded = useRef({ reads, logs })
-  loaded.current = { reads, logs }
+  const [swarms, setSwarms] = useState<Record<string, SwarmEntry>>({})
+  const loaded = useRef({ reads, logs, swarms })
+  loaded.current = { reads, logs, swarms }
   const inFlight = useRef(new Set<string>())
   const queued = useRef(new Map<string, Session>())
+  const queuedSwarm = useRef(new Map<string, { session: Session; force: boolean }>())
 
   /** A running session is always read again, a finished one only after it changed or failed to load. */
   const load = useCallback((session: Session, force = false) => {
@@ -74,8 +84,24 @@ export function useTranscripts() {
       setReads((prev) => ({ ...prev, [key]: { data, error, version } }))
     })
 
-    // Logs only grow, so loading resumes where the last page ended.
+    // Native logs re-parse a full file on demand, so always replace from 0 to avoid skipping live open-turn frames.
     refresh('log', log, async () => {
+      if (id.startsWith('nat-')) {
+        let events = log?.events ?? []
+        let since = log?.since ?? 0
+        let error = ''
+        try {
+          const page = await api.events(id, 0, env)
+          events = page.events.slice(0, MAX_EVENTS)
+          since = page.nextSeq
+        } catch (err) {
+          error = errorText(err)
+        }
+        setLogs((prev) => ({ ...prev, [key]: { events, turns: buildTurns(events), since, error, version } }))
+        return
+      }
+
+      // Sidelit logs only append, so loading resumes where the last page ended.
       const events = [...(log?.events ?? [])]
       let since = log?.since ?? 0
       let error = ''
@@ -97,5 +123,43 @@ export function useTranscripts() {
     })
   }, [])
 
-  return { reads, logs, load }
+  /** Lazily loads a session's read-only Swarm snapshot and refreshes silently while active. */
+  const loadSwarm = useCallback((session: Session, force = false) => {
+    if (!session.hasSwarm) return
+    const key = sessionKey(session)
+    const version = versionOf(session)
+    const entry = loaded.current.swarms[key]
+    const current = session.status === 'idle' && entry?.version === version && !entry.error
+    if (current && !force) return
+
+    const job = `swarm:${key}`
+    if (inFlight.current.has(job)) {
+      queuedSwarm.current.set(job, { session, force })
+      return
+    }
+    inFlight.current.add(job)
+    if (entry?.data === undefined) {
+      setSwarms((prev) => ({ ...prev, [key]: { ...prev[key], loading: true, version } }))
+    }
+
+    void (async () => {
+      let data = entry?.data
+      let error = ''
+      try {
+        data = await api.swarm(session.id, session.env)
+      } catch (err) {
+        error = errorText(err)
+      }
+      setSwarms((prev) => ({ ...prev, [key]: { data, loading: false, error: error || undefined, version } }))
+    })().finally(() => {
+      inFlight.current.delete(job)
+      const pending = queuedSwarm.current.get(job)
+      if (pending) {
+        queuedSwarm.current.delete(job)
+        loadSwarm(pending.session, pending.force)
+      }
+    })
+  }, [])
+
+  return { reads, logs, swarms, load, loadSwarm }
 }
