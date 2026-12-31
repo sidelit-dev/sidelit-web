@@ -39,6 +39,8 @@ export interface MainSession {
   root?: Session
   /** Maps a depth-1 worker's `selfKey` to its depth>=2 descendant sessions (empty `{}` when none). */
   helpers: Record<string, Session[]>
+  /** Built-in vendor subagents attached to this main conversation (excluded from Collaboration Stream rounds, included in totals and Swarm lookups). */
+  subagents: Session[]
   project: string
   cwd: string
   rounds: Round[]
@@ -222,14 +224,20 @@ function projectNameOf(cwd: string): string {
   return stripWinPrefix(cwd).split(/[\\/]/).filter(Boolean).at(-1) ?? ''
 }
 
+/** Identifies built-in vendor subagents (e.g. Claude Task / Antigravity subagents) as distinct from cross-agent CLI delegations. */
+export function isInternalSubagent(session: Session): boolean {
+  return session.origin === 'native' && session.parent?.via === 'subagent'
+}
+
 function parentSelfKeyOf(session: Session): string | null {
   return session.parent?.selfKey ?? session.ownerKey ?? null
 }
 
 /**
  * Groups sessions by proven multi-depth parent/owner lineage (`parent.selfKey` or `ownerKey`):
- * - Depth-1 children build `rounds`; depth>=2 descendants roll up into `helpers[depth1SelfKey]`.
- * - Any session with a parent stays strictly inside its top ancestor's `MainSession` (never spawns a separate sidebar row).
+ * - Built-in vendor subagents (`isInternalSubagent`) stay attached to their top ancestor's `subagents` list
+ *   (excluded from `rounds` and never leaking into the sidebar, while remaining counted in totals and Swarm lookups).
+ * - Cross-agent collaboration sessions build `rounds` (or roll into `helpers[topCollabAncestor.selfKey]` when nested under another collab session).
  * - Standalone native sessions form a `MainSession` with `root` and `rounds: []`.
  * - Unowned `sidelit`/`ext:*` sessions stand alone as `session:<id>` (never merged by `cwd`).
  */
@@ -252,8 +260,8 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
     return globalMatches?.length === 1 ? globalMatches[0] : undefined
   }
 
-  /** Walks parentSelfKeyOf up to MAX_LINEAGE_HOPS to locate topOwnerKey and depth-1 ancestor key. */
-  const resolveLineage = (session: Session): { topOwnerKey: string; depth1AncestorKey: string | null } | null => {
+  /** Walks parentSelfKeyOf up to MAX_LINEAGE_HOPS to locate topOwnerKey. */
+  const resolveLineage = (session: Session): { topOwnerKey: string } | null => {
     const directParent = parentSelfKeyOf(session)
     if (!directParent || directParent === session.selfKey) return null
 
@@ -261,7 +269,6 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
     if (session.selfKey) visited.add(session.selfKey)
 
     let curKey = directParent
-    let depth1AncestorKey: string | null = null
     let env = session.env
 
     for (let hop = 0; hop < MAX_LINEAGE_HOPS; hop += 1) {
@@ -271,36 +278,23 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       if (!parentSession) break
       const nextParent = parentSelfKeyOf(parentSession)
       if (!nextParent || nextParent === curKey || visited.has(nextParent)) break
-      depth1AncestorKey = curKey
       curKey = nextParent
       env = parentSession.env
     }
 
-    return { topOwnerKey: curKey, depth1AncestorKey }
+    return { topOwnerKey: curKey }
   }
 
-  interface OwnedGroup {
-    depth1: Session[]
-    deeper: Array<{ session: Session; depth1Key: string }>
-  }
-
-  const groupsByOwner = new Map<string, OwnedGroup>()
+  const groupsByOwner = new Map<string, Session[]>()
   const unownedSessions: Session[] = []
   const attachedRoots = new Set<Session>()
 
   for (const session of sessions) {
     const lineage = resolveLineage(session)
     if (lineage) {
-      let group = groupsByOwner.get(lineage.topOwnerKey)
-      if (!group) {
-        group = { depth1: [], deeper: [] }
-        groupsByOwner.set(lineage.topOwnerKey, group)
-      }
-      if (lineage.depth1AncestorKey) {
-        group.deeper.push({ session, depth1Key: lineage.depth1AncestorKey })
-      } else {
-        group.depth1.push(session)
-      }
+      const list = groupsByOwner.get(lineage.topOwnerKey)
+      if (list) list.push(session)
+      else groupsByOwner.set(lineage.topOwnerKey, [session])
       const root = resolveBySelfKey(lineage.topOwnerKey, session.env)
       if (root) attachedRoots.add(root)
     } else {
@@ -310,29 +304,51 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
 
   const results: MainSession[] = []
 
-  // 1. Owned/parented groups (with optional native coordinator `root`, depth-1 `rounds`, and depth>=2 `helpers`).
-  for (const [ownerKey, group] of groupsByOwner) {
-    const allChildren = [...group.depth1, ...group.deeper.map((d) => d.session)]
+  // 1. Owned/parented groups (with optional native coordinator `root`, cross-agent `rounds`/`helpers`, and built-in `subagents`).
+  for (const [ownerKey, allChildren] of groupsByOwner) {
     const preferredEnv = allChildren.find((c) => !c.env)?.env ?? allChildren[0]?.env
     const root = resolveBySelfKey(ownerKey, preferredEnv)
     if (root) attachedRoots.add(root)
 
-    const depth1SelfKeys = new Set(group.depth1.map((s) => s.selfKey).filter((k): k is string => Boolean(k)))
-    const helpers: Record<string, Session[]> = {}
-    const promotedOrphans: Session[] = []
+    const subagents: Session[] = []
+    const collabChildren: Session[] = []
+    for (const child of allChildren) {
+      if (isInternalSubagent(child)) subagents.push(child)
+      else collabChildren.push(child)
+    }
+    subagents.sort(newestFirst)
 
-    for (const { session, depth1Key } of group.deeper) {
-      if (depth1SelfKeys.has(depth1Key)) {
-        const list = helpers[depth1Key]
-        if (list) list.push(session)
-        else helpers[depth1Key] = [session]
+    const allChildSet = new Set(allChildren)
+    const collabSet = new Set(collabChildren)
+    const roundMembers: Session[] = []
+    const helpers: Record<string, Session[]> = {}
+
+    for (const child of collabChildren) {
+      const visited = new Set<string>()
+      if (child.selfKey) visited.add(child.selfKey)
+      let curKey = parentSelfKeyOf(child)
+      let curEnv = child.env
+      let topCollabAncestor: Session | undefined
+      for (let hop = 0; hop < MAX_LINEAGE_HOPS && curKey; hop += 1) {
+        if (visited.has(curKey)) break
+        visited.add(curKey)
+        const ancestor = resolveBySelfKey(curKey, curEnv)
+        if (!ancestor || !allChildSet.has(ancestor)) break
+        if (collabSet.has(ancestor)) topCollabAncestor = ancestor
+        curKey = parentSelfKeyOf(ancestor)
+        curEnv = ancestor.env
+      }
+
+      if (topCollabAncestor?.selfKey) {
+        const list = helpers[topCollabAncestor.selfKey]
+        if (list) list.push(child)
+        else helpers[topCollabAncestor.selfKey] = [child]
       } else {
-        promotedOrphans.push(session)
+        roundMembers.push(child)
       }
     }
     for (const list of Object.values(helpers)) list.sort(newestFirst)
 
-    const roundMembers = [...group.depth1, ...promotedOrphans]
     const rounds = buildRounds(roundMembers).reverse()
     const allMembers = root ? [root, ...allChildren] : allChildren
     const localCwds = allMembers.filter((s) => !s.env && s.cwd).map((s) => s.cwd)
@@ -345,7 +361,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
     const derivedTitle = single
       ? [tag, latestRoundTitle].filter(Boolean).join(' · ')
       : tag || project || latestRoundTitle
-    const title = rootTitle || derivedTitle
+    const title = rootTitle || derivedTitle || root?.agent || ''
     const subtitle = rootTitle
       ? latestRoundTitle === rootTitle
         ? ''
@@ -384,6 +400,8 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
         const ancestor = resolveMember(curKey, curEnv)
         if (!ancestor) break
         if (ancestor.agent === child.agent && hasNativeCost(ancestor)) return true
+        // Never climb past a separate CLI shell boundary when checking whole-tree subagent cost coverage.
+        if (ancestor.parent?.via !== 'subagent') break
         curKey = parentSelfKeyOf(ancestor)
         curEnv = ancestor.env
       }
@@ -400,6 +418,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       subtitle,
       ...(root && { root }),
       helpers,
+      subagents,
       project,
       cwd,
       rounds,
@@ -428,6 +447,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
         subtitle: '',
         root: session,
         helpers: {},
+        subagents: [],
         project,
         cwd: cleanCwd,
         rounds: [],
@@ -453,6 +473,7 @@ export function buildMainSessions(sessions: Session[]): MainSession[] {
       title: single ? [tag, latestTitle].filter(Boolean).join(' · ') : tag || project || latestTitle,
       subtitle: single ? '' : latestTitle,
       helpers: {},
+      subagents: [],
       project,
       cwd: cleanCwd,
       rounds,

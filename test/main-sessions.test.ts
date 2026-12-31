@@ -40,6 +40,15 @@ const session = (id: string, agent: string, turns: TurnSummary[], extra: Partial
 /** Session IDs per round, oldest round first. */
 const idsOf = (main: MainSession) => main.rounds.toReversed().map((round) => round.runs.map((run) => run.session.id))
 
+type MainSessionWithSubagents = MainSession & { subagents?: Session[] }
+
+/** Sorted built-in vendor subagent IDs attached to a MainSession. */
+const subagentIdsOf = (main: MainSession): string[] => {
+  const { subagents } = main as MainSessionWithSubagents
+  assert.ok(Array.isArray(subagents), 'expected MainSession.subagents to be an array')
+  return subagents.map((s) => s.id).sort()
+}
+
 test('sessions of one coordinator form one Main Session across directories, named by what they share', () => {
   const owned = { ownerKey: 'conv-1' }
   const mains = buildMainSessions([
@@ -96,7 +105,7 @@ test('standalone native session produces a MainSession with root set and empty r
   assert.equal(mains[0].estimatedUsd, 4)
 })
 
-test('coordinator native root attaches proven children and avoids double-counting same-vendor subagent cost when root carries CLI costUsd', () => {
+test('coordinator native root attaches proven children, routes built-in subagents out of rounds, and avoids double-counting same-vendor subagent cost', () => {
   const rootKey = 'aaaa1111bbbb2222'
   const rootNative = session('nat-aaaa1111bbbb2222', 'claude', [turn(1, 0, '', { usage: { ...USAGE, costUsd: 10 } })], {
     origin: 'native',
@@ -104,7 +113,7 @@ test('coordinator native root attaches proven children and avoids double-countin
     title: 'Release v0.2.0 Orchestrator',
     model: 'claude-opus-5-6',
   })
-  // Same-vendor subagent child whose cost is already inside rootNative's whole-tree costUsd.
+  // Same-vendor built-in subagent whose cost is already inside rootNative's whole-tree costUsd.
   const claudeSubagent = session('nat-cccc3333dddd4444', 'claude', [turn(1, 2, 'Explore files.')], {
     origin: 'native',
     selfKey: 'cccc3333dddd4444',
@@ -117,19 +126,32 @@ test('coordinator native root attaches proven children and avoids double-countin
     model: 'gpt-6.3-astra',
     title: '[release] Security Audit',
   })
+  // Cross-agent child spawned via shell (not a built-in vendor subagent) still belongs in rounds.
+  const shellChild = session('nat-eeee5555ffff6666', 'agy', [turn(1, 4, 'Check shell.', { usage: undefined })], {
+    origin: 'native',
+    selfKey: 'eeee5555ffff6666',
+    parent: { selfKey: rootKey, via: 'shell' },
+  })
 
-  const mains = buildMainSessions([rootNative, claudeSubagent, codexChild])
+  const mains = buildMainSessions([rootNative, claudeSubagent, codexChild, shellChild])
   assert.equal(mains.length, 1)
   const [main] = mains
   assert.equal(main.key, `owner:${rootKey}`)
   assert.equal(main.root?.id, 'nat-aaaa1111bbbb2222')
   assert.equal(main.title, 'Release v0.2.0 Orchestrator')
-  assert.deepEqual(idsOf(main), [['nat-cccc3333dddd4444', 'x-1']])
+  assert.deepEqual(idsOf(main), [['x-1', 'nat-eeee5555ffff6666']])
+  assert.deepEqual(main.helpers, {})
+  assert.deepEqual(subagentIdsOf(main), ['nat-cccc3333dddd4444'])
   // Root whole-tree CLI cost ($10) + cross-vendor Codex child ($8) = $18 (same-vendor subagent $2 NOT double-counted).
   assert.equal(main.estimatedUsd, 18)
+  assert.equal(main.usage?.inputTokens, 2_000_000)
+  assert.equal(
+    main.billableRuns.some((run) => run.session.id === 'nat-cccc3333dddd4444'),
+    false,
+  )
 })
 
-test('multi-depth lineage rolls 3-level trees into one MainSession, strips \\\\?\\ cwd, and never falls back to nat-* titles', () => {
+test('multi-depth lineage rolls 3-level trees into one MainSession, keeps native subagents out of rounds/helpers, strips \\\\?\\ cwd, and never falls back to nat-* titles', () => {
   const rootKey = 'aaaa000011112222'
   const workerKey = 'bbbb000011112222'
   const helperKey = 'cccc000011112222'
@@ -169,15 +191,15 @@ test('multi-depth lineage rolls 3-level trees into one MainSession, strips \\\\?
   assert.equal(main.root?.id, `nat-${rootKey}`)
   assert.equal(main.cwd, 'C:\\Users\\dev\\my-app')
   assert.equal(main.project, 'my-app')
-  assert.deepEqual(idsOf(main), [[`nat-${workerKey}`]])
-  assert.deepEqual(
-    main.helpers[workerKey]?.map((s) => s.id),
-    [`nat-${helperKey}`],
-  )
+  assert.deepEqual(idsOf(main), [])
+  assert.deepEqual(main.helpers, {})
+  assert.deepEqual(subagentIdsOf(main), [`nat-${workerKey}`, `nat-${helperKey}`].sort())
   assert.equal(main.running, true)
   assert.deepEqual([...main.agents].sort(), ['claude', 'codex'])
-  // Root ($10) + cross-vendor depth-2 Codex helper ($8) = $18 (same-vendor Claude depth-1 subagent $2 not double-counted).
+  // Root ($10) + cross-vendor depth-2 Codex subagent ($8) = $18 (same-vendor Claude depth-1 subagent $2 not double-counted).
   assert.equal(main.estimatedUsd, 18)
+  assert.equal(main.usage?.inputTokens, 2_000_000)
+  assert.deepEqual(main.billableRuns.map((run) => run.session.id).sort(), [`nat-${rootKey}`, `nat-${helperKey}`].sort())
 
   // Untitled native session never displays opaque nat-* ID as title (uses project or agent instead).
   const untitledWithProject = session('nat-deadbeef00001111', 'codex', [turn(1, 10, '')], {
@@ -431,10 +453,9 @@ test('depth>=2 native subagent cost is deduplicated against a depth-1 worker rep
   assert.equal(mains.length, 1)
   const [main] = mains
   assert.equal(main.root?.id, `nat-${rootKey}`)
-  assert.deepEqual(
-    main.helpers[workerKey]?.map((s) => s.id),
-    ['nat-sub1'],
-  )
+  assert.deepEqual(idsOf(main), [['claude-11112222']])
+  assert.deepEqual(main.helpers, {})
+  assert.deepEqual(subagentIdsOf(main), ['nat-sub1'])
   assert.equal(main.estimatedUsd, 1.25)
 
   const billableRuns = (
@@ -449,5 +470,94 @@ test('depth>=2 native subagent cost is deduplicated against a depth-1 worker rep
   assert.equal(
     billableRuns.reduce((sum, run) => sum + (run.cost?.usd ?? 0), 0),
     main.estimatedUsd,
+  )
+})
+
+test('built-in subagent stays in subagents while its cross-agent sidelit child promotes to rounds, and costUsd dedup does not climb past via: shell', () => {
+  const rootKey = 'root11110000aaaa'
+  const selfSubagentKey = 'self11110000bbbb'
+
+  const root = session(`nat-${rootKey}`, 'claude', [turn(1, 0, 'Coordinate.', { usage: { ...USAGE, costUsd: 10 } })], {
+    origin: 'native',
+    selfKey: rootKey,
+    title: 'Coordinator',
+    model: 'claude-opus-5-6',
+  })
+  const natSelf = session('nat-self', 'claude', [turn(1, 2, 'Delegate to Codex.')], {
+    origin: 'native',
+    selfKey: selfSubagentKey,
+    parent: { selfKey: rootKey, via: 'subagent' },
+    model: 'claude-sonnet-5-6',
+  })
+  const codexChild = session('codex-12345678', 'codex', [turn(1, 3, 'Review patch.')], {
+    ownerKey: selfSubagentKey,
+    model: 'gpt-6.3-astra',
+    title: '[review] Codex Check',
+  })
+
+  const mains = buildMainSessions([root, natSelf, codexChild])
+  assert.equal(mains.length, 1)
+  const [main] = mains
+  assert.equal(main.root?.id, `nat-${rootKey}`)
+  assert.deepEqual(idsOf(main), [['codex-12345678']])
+  assert.deepEqual(main.helpers, {})
+  assert.deepEqual(subagentIdsOf(main), ['nat-self'])
+  assert.equal(main.estimatedUsd, 18)
+  assert.equal(main.usage?.inputTokens, 2_000_000)
+  assert.deepEqual(main.billableRuns.map((run) => run.session.id).sort(), ['codex-12345678', `nat-${rootKey}`].sort())
+
+  // A child launched via `shell` starts a separate CLI process: its own built-in subagent must NOT be deduped against root's costUsd.
+  const shellRootKey = 'root22220000aaaa'
+  const shellChildKey = 'shcl22220000bbbb'
+  const shellSubKey = 'shsb22220000cccc'
+
+  const shellRoot = session(
+    `nat-${shellRootKey}`,
+    'claude',
+    [turn(1, 10, 'Outer Claude.', { usage: { ...USAGE, costUsd: 10 } })],
+    {
+      origin: 'native',
+      selfKey: shellRootKey,
+      title: 'Outer Claude',
+      model: 'claude-opus-5-6',
+    },
+  )
+  const shellChild = session(`nat-${shellChildKey}`, 'claude', [turn(1, 12, 'Inner shell Claude.')], {
+    origin: 'native',
+    selfKey: shellChildKey,
+    parent: { selfKey: shellRootKey, via: 'shell' },
+    model: 'claude-sonnet-5-6',
+  })
+  const shellSubagent = session(
+    `nat-${shellSubKey}`,
+    'claude',
+    [turn(1, 13, 'Inner subagent.', { outcome: undefined, endedAt: undefined })],
+    {
+      origin: 'native',
+      selfKey: shellSubKey,
+      parent: { selfKey: shellChildKey, via: 'subagent' },
+      model: 'claude-sonnet-5-6',
+      status: 'running',
+    },
+  )
+
+  const shellMains = buildMainSessions([shellRoot, shellChild, shellSubagent])
+  assert.equal(shellMains.length, 1)
+  const [shellMain] = shellMains
+  assert.deepEqual(idsOf(shellMain), [[`nat-${shellChildKey}`]])
+  assert.deepEqual(shellMain.helpers, {})
+  assert.deepEqual(subagentIdsOf(shellMain), [`nat-${shellSubKey}`])
+  assert.equal(shellMain.running, true)
+  // Root ($10) + shellChild ($2) + shellSubagent ($2) = $14 (dedup must not climb past `via: 'shell'`).
+  assert.equal(shellMain.estimatedUsd, 14)
+  assert.equal(shellMain.usage?.inputTokens, 3_000_000)
+  assert.equal(
+    shellMain.billableRuns.some((run) => run.session.id === `nat-${shellSubKey}`),
+    true,
+    'subagent under a via: shell boundary must stay billable when its direct shell parent has no costUsd',
+  )
+  assert.equal(
+    shellMain.billableRuns.reduce((sum, run) => sum + (run.cost?.usd ?? 0), 0),
+    shellMain.estimatedUsd,
   )
 })

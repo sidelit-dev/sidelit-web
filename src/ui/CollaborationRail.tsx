@@ -136,11 +136,13 @@ function CompactWorkerRow({
   const showQuiet = !running && !showWarn && session.openTurn === true
   const resumedCount = earlierRounds.length + 1
 
+  const rowEntry: TrailEntry = { session, turn: run.n < run.totalTurns ? run.n : undefined }
+
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: inner button handles keyboard activation
     // biome-ignore lint/a11y/noStaticElementInteractions: enlarges pointer hit area cleanly
     <div
-      onClick={() => onSelectSession({ session })}
+      onClick={() => onSelectSession(rowEntry)}
       className="grid cursor-pointer grid-cols-[16px_minmax(0,1fr)] gap-x-[9px] px-3 py-2.5 transition-colors hover:bg-[var(--hover)] [&+&]:border-t [&+&]:border-[var(--line)]"
     >
       <span className="pt-[2px]">
@@ -150,7 +152,7 @@ function CompactWorkerRow({
         <div className="flex items-baseline gap-1.5">
           <button
             type="button"
-            onClick={stopClick(() => onSelectSession({ session }))}
+            onClick={stopClick(() => onSelectSession(rowEntry))}
             className="min-w-0 cursor-pointer truncate text-left text-[13px] font-semibold text-[var(--ink)]"
           >
             {name}
@@ -229,7 +231,12 @@ function CompactWorkerRow({
                 <button
                   key={prevRound.key}
                   type="button"
-                  onClick={stopClick(() => onSelectSession({ session: prevRun.session, turn: prevRun.n }))}
+                  onClick={stopClick(() =>
+                    onSelectSession({
+                      session: prevRun.session,
+                      turn: prevRun.n < prevRun.totalTurns ? prevRun.n : undefined,
+                    }),
+                  )}
                   className="flex h-[21px] w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[5px] px-1 text-left text-[11.5px] text-[var(--ink-3)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--ink)]"
                 >
                   <span className="min-w-0 truncate">
@@ -288,6 +295,7 @@ export function CollaborationRail(props: CollaborationRailProps) {
   const swarm = swarmEntry?.data
   const hasRounds = session.rounds.length > 0
   const hasSwarm = session.root?.hasSwarm === true
+  const activeView: RailView = view === 'board' ? (hasSwarm ? 'board' : 'stream') : hasRounds ? 'stream' : 'board'
   const postCount = swarm?.posts.length ?? 0
   const topTrail = trail.at(-1)
   const topKey = topTrail ? sessionKey(topTrail.session) : ''
@@ -297,7 +305,7 @@ export function CollaborationRail(props: CollaborationRailProps) {
   const topLive = Boolean(topTrail && topTrail.session.status !== 'idle')
   const topSessionRef = useRef(topTrail?.session)
   topSessionRef.current = topTrail?.session
-  const wideModal = modal && !topTrail && view === 'board'
+  const wideModal = modal && !topTrail && activeView === 'board'
 
   // Lazily load ONLY the drilled-in worker's transcript when opened or when its live state updates.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reload whenever the open worker's identity or state updates
@@ -359,22 +367,27 @@ export function CollaborationRail(props: CollaborationRailProps) {
     : -1
   const prevItem = activeIndex > 0 ? flatSessions[activeIndex - 1] : undefined
   const nextItem = activeIndex >= 0 && activeIndex < flatSessions.length - 1 ? flatSessions[activeIndex + 1] : undefined
-  const activeRound = topTrail
-    ? session.rounds.find((round) => round.runs.some((run) => sessionKey(run.session) === sessionKey(topTrail.session)))
-    : undefined
-
   const topRuns = useMemo(() => (topTrail ? sessionRuns(topTrail.session) : []), [topTrail])
   const topOpenedRun = topTrail
     ? ((topTrail.turn !== undefined ? topRuns.find((r) => r.n === topTrail.turn) : topRuns.at(-1)) ?? topRuns.at(-1))
+    : undefined
+  const activeRound = topTrail
+    ? (session.rounds.find((round) =>
+        round.runs.some(
+          (run) => sessionKey(run.session) === topKey && (topOpenedRun === undefined || run.n === topOpenedRun.n),
+        ),
+      ) ?? session.rounds.find((round) => round.runs.some((run) => sessionKey(run.session) === topKey)))
     : undefined
   const topIdentity = topTrail ? resolveWorkerIdentity(topTrail.session, topOpenedRun?.brief, swarm) : null
 
   const backLabel =
     trail.length > 1
       ? resolveWorkerIdentity(trail[trail.length - 2].session, undefined, swarm).name
-      : view === 'board'
-        ? t('rail.board')
-        : t('rail.stream')
+      : !hasRounds && !hasSwarm
+        ? t('flow.close')
+        : activeView === 'board'
+          ? t('rail.board')
+          : t('rail.stream')
 
   const lowerRef = useRef<() => Promise<void>>(async () => {})
   lowerRef.current = lower
@@ -488,18 +501,18 @@ export function CollaborationRail(props: CollaborationRailProps) {
                   >
                     <button
                       type="button"
-                      aria-pressed={view === 'stream'}
+                      aria-pressed={activeView === 'stream'}
                       onClick={() => onView('stream')}
-                      className={`inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 text-[12px] font-medium transition-colors ${view === 'stream' ? 'bg-[var(--raised)] text-[var(--ink)] shadow-[inset_0_0_0_1px_var(--line)]' : 'text-[var(--ink-3)] hover:text-[var(--ink)]'}`}
+                      className={`inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 text-[12px] font-medium transition-colors ${activeView === 'stream' ? 'bg-[var(--raised)] text-[var(--ink)] shadow-[inset_0_0_0_1px_var(--line)]' : 'text-[var(--ink-3)] hover:text-[var(--ink)]'}`}
                     >
                       <span>{t('rail.stream')}</span>
                       <span className="text-[11px] font-normal text-[var(--ink-4)]">{session.rounds.length}</span>
                     </button>
                     <button
                       type="button"
-                      aria-pressed={view === 'board'}
+                      aria-pressed={activeView === 'board'}
                       onClick={() => onView('board')}
-                      className={`inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 text-[12px] font-medium transition-colors ${view === 'board' ? 'bg-[var(--raised)] text-[var(--ink)] shadow-[inset_0_0_0_1px_var(--line)]' : 'text-[var(--ink-3)] hover:text-[var(--ink)]'}`}
+                      className={`inline-flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 text-[12px] font-medium transition-colors ${activeView === 'board' ? 'bg-[var(--raised)] text-[var(--ink)] shadow-[inset_0_0_0_1px_var(--line)]' : 'text-[var(--ink-3)] hover:text-[var(--ink)]'}`}
                     >
                       <span>{t('rail.board')}</span>
                       {postCount > 0 && (
@@ -517,7 +530,7 @@ export function CollaborationRail(props: CollaborationRailProps) {
                 )}
               </div>
 
-              {view === 'stream' && liveCount > 0 && (
+              {activeView === 'stream' && liveCount > 0 && (
                 <button
                   type="button"
                   aria-pressed={filterLive}
@@ -530,7 +543,7 @@ export function CollaborationRail(props: CollaborationRailProps) {
                 </button>
               )}
 
-              {view === 'stream' && attentionCount > 0 && (
+              {activeView === 'stream' && attentionCount > 0 && (
                 <button
                   type="button"
                   aria-pressed={filterAttention}
@@ -577,7 +590,12 @@ export function CollaborationRail(props: CollaborationRailProps) {
                   key={peerKey}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => onReplaceTopTrail({ session: peerRun.session })}
+                  onClick={() =>
+                    onReplaceTopTrail({
+                      session: peerRun.session,
+                      turn: peerRun.n < peerRun.totalTurns ? peerRun.n : undefined,
+                    })
+                  }
                   className={`flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium transition-colors ${active ? 'bg-[var(--raised)] text-[var(--ink)] shadow-[inset_0_0_0_1px_var(--line)]' : 'text-[var(--ink-3)] hover:bg-[var(--hover)] hover:text-[var(--ink)]'}`}
                 >
                   <AgentMark agent={peerRun.session.agent} size={14} />
@@ -590,7 +608,7 @@ export function CollaborationRail(props: CollaborationRailProps) {
         )}
 
         {/* Pane A: Compact Collaboration Stream (kept mounted behind trail to preserve scroll position) */}
-        <div className={!topTrail && view === 'stream' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+        <div className={!topTrail && activeView === 'stream' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
           <SwarmGoalStrip plan={swarm?.plan} fallbackTitle={swarm?.title} />
 
           <div className="quiet-scroll flex min-h-0 flex-1 flex-col gap-[9px] overflow-y-auto p-3">
@@ -646,7 +664,7 @@ export function CollaborationRail(props: CollaborationRailProps) {
         </div>
 
         {/* Pane B: Read-Only Swarm Board */}
-        <div className={!topTrail && view === 'board' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+        <div className={!topTrail && activeView === 'board' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
           <SwarmBoard
             swarm={swarm}
             loading={swarmEntry?.loading}

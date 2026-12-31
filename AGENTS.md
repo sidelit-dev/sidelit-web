@@ -40,8 +40,8 @@ shared/                 Pure TypeScript modules for server and browser
   usage-rollup.ts         15-minute UTC usage bucket rollup (`UsageMetrics`) across IANA timezones
 src/store/              State and actions (React hooks, no JSX); api.ts is the only API client
   useAppStore.ts          Composes the hooks below into the props of each page
-  sub-sessions.ts         Extracts referenced child sub-sessions and expands native session runs
-src/ui/                 React 19 + Tailwind 4 components (`hooks.ts` for shared modal/dismiss lifecycles, `SubSessionCard.tsx` for inline expandable live sub-sessions)
+  sub-sessions.ts         Assigns referenced cross-agent sub-sessions once per earliest turn, computes authoritative card cost, and expands native session runs
+src/ui/                 React 19 + Tailwind 4 components (`hooks.ts` for shared modal/dismiss lifecycles, `SubSessionCard.tsx` for fixed-300px internal-scroll live sub-sessions with an activity footer)
 src/i18n/               Locale registry and one lazily loaded dictionary per language
 ```
 
@@ -58,7 +58,7 @@ One grouping pass in `shared/main-sessions.ts` turns the flat list from `GET /ap
 
 - A **session** is one `sidelit`, `ext:*`, or `native` conversation (`origin`). A **run** is one of its turns, so a reused session has several.
 - A **round** holds the depth-1 child runs launched together: sessions opened with the same prompt, or different agents launched within 10 minutes.
-- A **Main Session** walks multi-depth parent lineage (`<= 8` hops) to group every descendant under one top-level `owner:<topOwnerKey>` with an optional coordinator `root?: Session`, depth-1 `rounds`, depth >= 2 `helpers: Record<string, Session[]>`, and deduplicated `billableRuns: Run[]` (rolling up tokens, cost, agents, and live status across the whole tree without double-counting same-vendor subagents covered by any ancestor's native `costUsd`); standalone native conversations render with `root` + `rounds: []`, and unowned `sidelit`/`ext:*` sessions stay separate (`session:<id>`) rather than merging by `cwd`.
+- A **Main Session** walks multi-depth parent lineage (`<= 8` hops) to group every descendant under one top-level `owner:<topOwnerKey>` with an optional coordinator `root?: Session`, cross-agent `rounds`, nested collaboration `helpers: Record<string, Session[]>`, built-in vendor `subagents: Session[]` (excluded from the Collaboration Stream while remaining in totals and Swarm/link lookups), and deduplicated `billableRuns: Run[]` (rolling up tokens, cost, agents, and live status across the whole tree without double-counting same-vendor subagents covered by any ancestor's native `costUsd`); standalone native conversations render with `root` + `rounds: []`, and unowned `sidelit`/`ext:*` sessions stay separate (`session:<id>`) rather than merging by `cwd`.
 - A run's `tone` is its execution state as reported: `live`, `good` (done), `warn` (stopped), or `bad` (failed, interrupted, stalled). Rounds and Main Sessions take the most urgent tone of their runs.
 
 ## Non-negotiable rules

@@ -351,6 +351,7 @@ export function SwarmBoard({
 }: SwarmBoardProps) {
   const [membersExpanded, setMembersExpanded] = useState(false)
   const [focusedSeq, setFocusedSeq] = useState<number | null>(null)
+  const [following, setFollowing] = useState(true)
   const [farFromBottom, setFarFromBottom] = useState(false)
   const scroller = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
@@ -399,14 +400,26 @@ export function SwarmBoard({
   useEffect(() => {
     if (!hasSwarm) return
     const content = contentRef.current
+    const scrollerEl = scroller.current
     if (!content || typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(() => {
       const el = scroller.current
-      if (!el || !followingRef.current) return
-      el.scrollTop = el.scrollHeight
-      lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
+      if (!el) return
+      if (followingRef.current) {
+        el.scrollTop = el.scrollHeight
+        lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
+      } else {
+        const dist = Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)
+        setFarFromBottom(dist > JUMP_PILL_DISTANCE_PX)
+        if (dist <= FOLLOW_THRESHOLD_PX) {
+          followingRef.current = true
+          setFollowing(true)
+          lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
+        }
+      }
     })
     observer.observe(content)
+    if (scrollerEl) observer.observe(scrollerEl)
     return () => observer.disconnect()
   }, [hasSwarm, modal])
 
@@ -422,15 +435,22 @@ export function SwarmBoard({
     lastScrollRef.current = { top, height }
     setFarFromBottom(dist > JUMP_PILL_DISTANCE_PX)
     if (dist <= FOLLOW_THRESHOLD_PX) {
-      followingRef.current = true
+      if (!followingRef.current) {
+        followingRef.current = true
+        setFollowing(true)
+      }
     } else if (top < prev.top && height >= prev.height) {
-      followingRef.current = false
+      if (followingRef.current) {
+        followingRef.current = false
+        setFollowing(false)
+      }
     }
   }, [])
 
   const jumpToBottom = useCallback(() => {
     const el = scroller.current
     followingRef.current = true
+    setFollowing(true)
     setFarFromBottom(false)
     if (!el) return
     lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
@@ -440,6 +460,7 @@ export function SwarmBoard({
   const jumpToSeq = useCallback(
     (seq: number) => {
       followingRef.current = false
+      setFollowing(false)
       const el = scroller.current
       const target = document.getElementById(`swarm-post-${seq}`)
       if (el && target) {
@@ -615,7 +636,7 @@ export function SwarmBoard({
         </div>
       </div>
 
-      {farFromBottom && (
+      {!following && farFromBottom && (
         <button type="button" onClick={jumpToBottom} className="follow-pill">
           <span>{t('chat.followBottom')}</span>
         </button>

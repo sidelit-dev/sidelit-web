@@ -1,12 +1,12 @@
-// Inline expandable live sub-session card with ticking duration, live cost, steps/reply preview, and rail jump.
+// Inline expandable live sub-session card with fixed internal scroll, live activity footer, cost, and rail jump.
 import type { Session } from '@shared/contract.ts'
 import { briefHeadline, type Run } from '@shared/main-sessions.ts'
-import { costStatement } from '@shared/pricing.ts'
+import { describeCall } from '@shared/tool-calls.ts'
 import { ArrowUpRight, ChevronRight } from 'lucide-react'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { type MouseEvent, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { t } from '../i18n'
 import { agentDisplayName, compactModel, durationMs, formatDuration, runStatus } from '../store/format'
-import { resolvedSessionRuns } from '../store/sub-sessions'
+import { resolvedSessionRuns, subSessionCost } from '../store/sub-sessions'
 import type { LogEntry, ReadEntry } from '../store/useTranscripts'
 import { EffortGauge, isKnownEffort } from './EffortGauge'
 import { AgentMark } from './icons'
@@ -15,6 +15,7 @@ import { Markdown, type OnCopy, type OnOpenLink } from './Markdown'
 import { StepList } from './StepList'
 
 const LIVE_POLL_MS = 3000
+const INNER_FOLLOW_THRESHOLD_PX = 20
 
 export interface SubSessionCardProps {
   session: Session
@@ -49,6 +50,13 @@ export const SubSessionCard = memo(function SubSessionCard({
   const live = session.status !== 'idle'
   const sessionRef = useRef(session)
   sessionRef.current = session
+  const liveRef = useRef(live)
+  liveRef.current = live
+
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const followInnerRef = useRef(live)
+  const lastInnerScrollRef = useRef({ top: 0, height: 0 })
 
   // Collapsed cards stay fed by the 3s session poll; only expanded cards fetch transcripts.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reload only while expanded and when session identity or state updates
@@ -64,14 +72,64 @@ export const SubSessionCard = memo(function SubSessionCard({
     return () => window.clearInterval(timer)
   }, [open, live, onLoad])
 
+  // On expand: live cards start pinned at bottom to follow streaming steps; finished cards open at top for reading.
+  useLayoutEffect(() => {
+    if (!open) return
+    const el = scrollerRef.current
+    if (!el) return
+    if (liveRef.current) {
+      followInnerRef.current = true
+      el.scrollTop = el.scrollHeight
+    } else {
+      followInnerRef.current = false
+      el.scrollTop = 0
+    }
+    lastInnerScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
+  }, [open])
+
+  // Keep live expanded cards pinned to bottom as steps stream in unless the reader scrolls up inside the card.
+  useEffect(() => {
+    if (!open || !live) return
+    const content = contentRef.current
+    if (!content || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      const el = scrollerRef.current
+      if (!el || !followInnerRef.current) return
+      el.scrollTop = el.scrollHeight
+      lastInnerScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
+    })
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [open, live])
+
+  const onInnerScroll = useCallback(() => {
+    const el = scrollerRef.current
+    if (!el) return
+    const top = el.scrollTop
+    const height = el.scrollHeight
+    const dist = Math.max(0, height - top - el.clientHeight)
+    const prev = lastInnerScrollRef.current
+    lastInnerScrollRef.current = { top, height }
+    if (dist <= INNER_FOLLOW_THRESHOLD_PX) {
+      followInnerRef.current = true
+    } else if (top < prev.top && height >= prev.height) {
+      followInnerRef.current = false
+    }
+  }, [])
+
+  const onInnerClickCapture = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    if (!followInnerRef.current) return
+    if ((event.target as Element).closest('summary, .reveal, [aria-expanded]')) {
+      followInnerRef.current = false
+    }
+  }, [])
+
   const runs = useMemo(() => resolvedSessionRuns(session, log?.turns), [session, log?.turns])
   const latestRun = runs.at(-1)
   const latestTurn = log?.turns.at(-1)
   const title = subSessionTitle(session, latestRun)
 
-  const { total: costTotals } = useMemo(() => costStatement(runs), [runs])
-  const usd = costTotals.usd
-  const hasCost = costTotals.reported > costTotals.unpriced
+  const { usd, hasCost } = useMemo(() => subSessionCost(session), [session])
 
   const runTools = runs.reduce((sum, run) => sum + run.tools, 0)
   const loggedTools = log?.turns.reduce((sum, turn) => sum + turn.toolCount, 0) ?? 0
@@ -89,6 +147,17 @@ export const SubSessionCard = memo(function SubSessionCard({
   const hasEffort = isKnownEffort(session.effort ?? '')
   const readonlyPerm = session.permission === 'readonly'
   const showMeta = Boolean(model || hasEffort || readonlyPerm)
+
+  const lastStep = latestTurn?.steps.at(-1)
+  const activeTool =
+    lastStep?.kind === 'tool' && lastStep.state === 'running'
+      ? describeCall(lastStep.name, lastStep.detail).target || lastStep.name
+      : undefined
+  const activityText = liveInfo?.preview
+    ? t('sub.composing')
+    : activeTool
+      ? `${t('sub.executing')} · ${activeTool}`
+      : t('sub.thinking')
 
   return (
     <div
@@ -159,10 +228,10 @@ export const SubSessionCard = memo(function SubSessionCard({
       </div>
 
       {open && (
-        <div className="border-t border-[var(--line)] bg-[var(--inset)] px-3.5 py-3">
-          {showMeta && (
-            <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--ink-3)]">
-              {model && <span className="font-mono text-[11px]">{compactModel(model)}</span>}
+        <div className="flex h-[300px] flex-col border-t border-[var(--line)] bg-[var(--inset)]">
+          {(showMeta || (!live && subReply)) && (
+            <div className="flex shrink-0 items-center gap-1.5 border-b border-[var(--line)] bg-[var(--surface)] px-3.5 py-1.5 text-[11.5px] text-[var(--ink-3)]">
+              {model && <span className="truncate font-mono text-[11px]">{compactModel(model)}</span>}
               {model && hasEffort && <Dot />}
               {hasEffort && <EffortGauge effort={session.effort} />}
               {readonlyPerm && (
@@ -171,75 +240,119 @@ export const SubSessionCard = memo(function SubSessionCard({
                   <span className="tag tag-micro">readonly</span>
                 </>
               )}
-            </div>
-          )}
-
-          {subError && (
-            <div className="note mb-2 flex items-center justify-between gap-3" data-tone="bad">
-              <span className="min-w-0">{t('transcript.refreshFailed', { error: subError })}</span>
-              <Button onClick={() => onLoad(session, true)} className="btn-small">
-                {t('transcript.tryAgain')}
-              </Button>
-            </div>
-          )}
-
-          {!latestTurn && !subReply && !subError && live && (
-            <div className="py-1">
-              {liveInfo?.preview ? (
-                <Markdown text={liveInfo.preview} onCopy={onCopy} onOpenLink={onOpenLink} className="text-[13px]!" />
-              ) : liveInfo?.thinking ? (
-                <div className="text-[12.5px]">
-                  <span className="shimmer">{t('chat.thinking')}</span>
-                  <p className="raw-text mt-1.5 text-[var(--ink-4)]">{liveInfo.thinking}</p>
+              {!live && subReply && (
+                <div className="ml-auto">
+                  <CopyReply text={subReply} onCopy={onCopy} className="size-[22px]!" />
                 </div>
-              ) : (
-                <div role="status" aria-label={t('app.loading')} className="grid gap-2">
+              )}
+            </div>
+          )}
+
+          <div
+            ref={scrollerRef}
+            onScroll={onInnerScroll}
+            onClickCapture={onInnerClickCapture}
+            className="quiet-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 py-3"
+          >
+            <div ref={contentRef} className="min-w-0">
+              {subError && (
+                <div className="note mb-2 flex items-center justify-between gap-3" data-tone="bad">
+                  <span className="min-w-0">{t('transcript.refreshFailed', { error: subError })}</span>
+                  <Button onClick={() => onLoad(session, true)} className="btn-small">
+                    {t('transcript.tryAgain')}
+                  </Button>
+                </div>
+              )}
+
+              {!latestTurn && !subReply && !subError && live && (
+                <div className="py-1">
+                  {liveInfo?.preview ? (
+                    <Markdown
+                      text={liveInfo.preview}
+                      onCopy={onCopy}
+                      onOpenLink={onOpenLink}
+                      className="text-[13px]!"
+                    />
+                  ) : liveInfo?.thinking ? (
+                    <div className="text-[12.5px]">
+                      <span className="shimmer">{t('chat.thinking')}</span>
+                      <p className="raw-text mt-1.5 text-[var(--ink-4)]">{liveInfo.thinking}</p>
+                    </div>
+                  ) : (
+                    <div role="status" aria-label={t('app.loading')} className="grid gap-2">
+                      <i className="skeleton w-[36%]" />
+                      <i className="skeleton w-[74%]" />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!latestTurn && !subReply && !subError && !live && !log && (
+                <div role="status" aria-label={t('app.loading')} className="grid gap-2 py-1">
                   <i className="skeleton w-[36%]" />
                   <i className="skeleton w-[74%]" />
                 </div>
               )}
-            </div>
-          )}
 
-          {!latestTurn && !subReply && !subError && !live && !log && (
-            <div role="status" aria-label={t('app.loading')} className="grid gap-2 py-1">
-              <i className="skeleton w-[36%]" />
-              <i className="skeleton w-[74%]" />
-            </div>
-          )}
-
-          {latestTurn && (live || latestTurn.steps.length > 0) && (
-            <StepList turn={latestTurn} running={live} live={liveInfo} onCopy={onCopy} onOpenLink={onOpenLink} />
-          )}
-
-          {latestRun && latestRun.tone !== 'good' && latestRun.tone !== 'live' && (
-            <div className="mt-2.5 text-[12.5px]">
-              <StatusMark status={runStatus(latestRun)} />
-              {!live && (latestTurn?.detail || !subReply) && (
-                <p className="mt-1 wrap-anywhere text-[var(--ink-2)]">
-                  {latestTurn?.detail || t('chat.endedEarly', { n: latestRun.tools })}
-                </p>
+              {latestTurn && (live || latestTurn.steps.length > 0) && (
+                <StepList turn={latestTurn} running={live} live={liveInfo} onCopy={onCopy} onOpenLink={onOpenLink} />
               )}
+
+              {latestRun && latestRun.tone !== 'good' && latestRun.tone !== 'live' && (
+                <div className="mt-2.5 text-[12.5px]">
+                  <StatusMark status={runStatus(latestRun)} />
+                  {!live && (latestTurn?.detail || !subReply) && (
+                    <p className="mt-1 wrap-anywhere text-[var(--ink-2)]">
+                      {latestTurn?.detail || t('chat.endedEarly', { n: latestRun.tools })}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {!live && subReply && (
+                <Markdown
+                  text={subReply}
+                  onCopy={onCopy}
+                  onOpenLink={onOpenLink}
+                  className={
+                    latestTurn && latestTurn.steps.length > 0
+                      ? 'mt-3 border-t border-[var(--line)] pt-3 text-[13px]!'
+                      : 'text-[13px]!'
+                  }
+                />
+              )}
+
+              {!live &&
+                log &&
+                !subReply &&
+                !subError &&
+                latestRun?.tone === 'good' &&
+                !(latestTurn && latestTurn.steps.length > 0) && (
+                  <p className="text-[12.5px] text-[var(--ink-3)]">{t('transcript.noReply')}</p>
+                )}
+            </div>
+          </div>
+
+          {live && (
+            <div className="sub-live-footer relative flex shrink-0 items-center gap-2.5 overflow-hidden border-t border-[var(--line)] bg-[var(--surface)] px-3.5 py-2 text-[12px]">
+              <i aria-hidden="true" className="sub-live-beam" />
+              <span aria-hidden="true" className="sub-cadence">
+                <i />
+                <i />
+                <i />
+              </span>
+              <span
+                role="status"
+                aria-live="polite"
+                className="min-w-0 flex-1 truncate font-medium text-[var(--ink-2)]"
+              >
+                <span className="shimmer">{activityText}</span>
+              </span>
+              <span className="shrink-0 font-mono text-[11px] text-[var(--ink-4)] tabular-nums">
+                {formatDuration(elapsedMs)}
+              </span>
             </div>
           )}
-
-          {!live && subReply && (
-            <>
-              <div className="quiet-scroll mt-3 max-h-[360px] overflow-y-auto border-t border-[var(--line)] pt-3">
-                <Markdown text={subReply} onCopy={onCopy} onOpenLink={onOpenLink} className="text-[13px]!" />
-              </div>
-              <CopyReply text={subReply} onCopy={onCopy} />
-            </>
-          )}
-
-          {!live &&
-            log &&
-            !subReply &&
-            !subError &&
-            latestRun?.tone === 'good' &&
-            !(latestTurn && latestTurn.steps.length > 0) && (
-              <p className="text-[12.5px] text-[var(--ink-3)]">{t('transcript.noReply')}</p>
-            )}
         </div>
       )}
     </div>

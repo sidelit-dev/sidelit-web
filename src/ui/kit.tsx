@@ -146,7 +146,15 @@ export function IconButton({ title, className = '', ...props }: ButtonProps & { 
   return <button type="button" title={title} aria-label={title} className={`nav-icon ${className}`} {...props} />
 }
 
-export function CopyReply({ text, onCopy }: { text: string; onCopy: (text: string, done: string) => void }) {
+export function CopyReply({
+  text,
+  onCopy,
+  className = 'mt-1 -ml-1.5',
+}: {
+  text: string
+  onCopy: (text: string, done: string) => void
+  className?: string
+}) {
   const [copied, setCopied] = useState(false)
   const copy = () => {
     onCopy(text, t('session.replyCopied'))
@@ -154,7 +162,7 @@ export function CopyReply({ text, onCopy }: { text: string; onCopy: (text: strin
     setTimeout(() => setCopied(false), 1400)
   }
   return (
-    <IconButton title={t(copied ? 'session.replyCopied' : 'session.copyReply')} onClick={copy} className="mt-1 -ml-1.5">
+    <IconButton title={t(copied ? 'session.replyCopied' : 'session.copyReply')} onClick={copy} className={className}>
       {copied ? <Check size={14} /> : <Copy size={14} />}
     </IconButton>
   )

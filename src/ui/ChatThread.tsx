@@ -17,7 +17,7 @@ import {
 } from 'react'
 import { t } from '../i18n'
 import { agentDisplayName, durationMs, formatCountdown, formatDuration, formatMoment, runStatus } from '../store/format'
-import { extractReferencedSubSessions, resolvedSessionRuns } from '../store/sub-sessions'
+import { assignSubSessionsByTurn, resolvedSessionRuns } from '../store/sub-sessions'
 import type { LogEntry, ReadEntry } from '../store/useTranscripts'
 import { Collapsible, Disclosure } from './Collapsible'
 import { Button, CopyReply, StatusMark } from './kit'
@@ -381,26 +381,25 @@ export function ChatThread({
   const selfKey = sessionKey(session)
   const matchedSubsByTurn = useMemo(() => {
     if (!subSessions || subSessions.size === 0) return new Map<number, Session[]>()
-    const byTurn = new Map<number, Session[]>()
     const lastIndex = runs.length - 1
-    for (let i = 0; i < runs.length; i += 1) {
-      const run = runs[i]
+    const turnInputs = runs.map((run, i) => {
       const latest = i === lastIndex
       const turn = log?.turns.find((item) => item.n === run.n)
       const saved = latest ? read?.data?.reply : undefined
       const reply = run.running ? '' : (saved?.turn === run.n && saved.text) || turn?.reply || ''
       const livePreview = latest && run.running ? (read?.data?.live?.preview ?? '') : ''
-      const texts = [
-        reply,
-        livePreview,
-        ...(turn?.steps ?? []).flatMap((step) =>
-          step.kind === 'tool' ? (step.detail ? [step.detail] : []) : step.text ? [step.text] : [],
-        ),
-      ]
-      const found = extractReferencedSubSessions(texts, subSessions, selfKey)
-      if (found.length > 0) byTurn.set(run.n, found)
-    }
-    return byTurn
+      return {
+        n: run.n,
+        texts: [
+          reply,
+          livePreview,
+          ...(turn?.steps ?? []).flatMap((step) =>
+            step.kind === 'tool' ? (step.detail ? [step.detail] : []) : step.text ? [step.text] : [],
+          ),
+        ],
+      }
+    })
+    return assignSubSessionsByTurn(turnInputs, subSessions, selfKey)
   }, [runs, log, read, subSessions, selfKey])
   const retry = useCallback(() => onLoad(session, true), [session, onLoad])
   const still = useReducedMotion()

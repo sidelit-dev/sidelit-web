@@ -532,6 +532,46 @@ body:has(.resize-handle[data-dragging]) {
   animation: breathe 2.8s ease-in-out infinite;
 }
 
+/* Live sub-session footer: traveling 1px specular hairline and staggered 3-dot ink cadence. */
+.sub-live-beam {
+  @apply pointer-events-none absolute top-0 left-0 h-px w-[38%];
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--ink) 55%, transparent), transparent);
+  animation: sub-beam 2.4s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+}
+
+.sub-cadence {
+  @apply inline-flex shrink-0 items-center gap-[3px];
+}
+
+.sub-cadence > i {
+  @apply block size-[3.5px] rounded-full bg-[var(--ink-2)];
+  animation: sub-cadence-pulse 1.2s ease-in-out infinite;
+}
+
+.sub-cadence > i:nth-child(2) {
+  animation-delay: 160ms;
+}
+
+.sub-cadence > i:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+@keyframes sub-beam {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(270%); }
+}
+
+@keyframes sub-cadence-pulse {
+  0%, 80%, 100% {
+    opacity: 0.28;
+    transform: scale(0.82);
+  }
+  40% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
 /* A silver highlight crossing the words of whatever is happening right now. */
 .shimmer {
   color: transparent;
@@ -622,6 +662,10 @@ body:has(.resize-handle[data-dragging]) {
     color: inherit;
     background: none;
   }
+
+  .sub-live-beam { opacity: 0; }
+
+  .sub-cadence > i { opacity: 0.65; }
 }
 /* Prose, tables, and code adapt fluidly to the resized chat pane width. */
 .md-prose {

@@ -249,7 +249,7 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
       // Ignore chmod on Windows filesystems.
     }
     db.exec(
-      'PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA busy_timeout = 3000;',
+      'PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;',
     )
   }
 

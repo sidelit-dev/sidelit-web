@@ -57,19 +57,25 @@ function EmptyState({
   )
 }
 
-function collectSessionMap(session: MainSession): Map<string, Session> {
+function collectSessionMap(
+  session: MainSession,
+  { includeRoot = true, includeSubagents = true }: { includeRoot?: boolean; includeSubagents?: boolean } = {},
+): Map<string, Session> {
   const map = new Map<string, Session>()
   const add = (item?: Session) => {
     if (!item) return
     if (item.selfKey) map.set(item.selfKey.toLowerCase(), item)
     map.set(item.id.toLowerCase(), item)
   }
-  add(session.root)
+  if (includeRoot) add(session.root)
   for (const round of session.rounds) {
     for (const run of round.runs) add(run.session)
   }
   for (const list of Object.values(session.helpers)) {
     for (const helper of list) add(helper)
+  }
+  if (includeSubagents) {
+    for (const subagent of session.subagents) add(subagent)
   }
   return map
 }
@@ -86,11 +92,13 @@ function CoordinatorWorkbench(
   const { railCollapsed, onRailCollapsed } = props
   const { root, rounds } = session
   const wide = useMedia(DOCK_QUERY)
+  const hasDefaultRail = rounds.length > 0 || root.hasSwarm === true
 
   const [railView, setRailView] = useState<RailView>(() => (rounds.length > 0 ? 'stream' : 'board'))
   const [trail, setTrail] = useState<TrailEntry[]>(() => {
     const focused = rounds.find((round) => round.key === focusedKey)
-    if (focused?.runs[0]) return [{ session: focused.runs[0].session, turn: focused.runs[0].n }]
+    const first = focused?.runs[0]
+    if (first) return [{ session: first.session, turn: first.n < first.totalTurns ? first.n : undefined }]
     return []
   })
   const [modalMode, setModalMode] = useState<'none' | 'narrow' | 'expanded'>('none')
@@ -103,7 +111,13 @@ function CoordinatorWorkbench(
 
   const rootKey = sessionKey(root)
   const swarmEntry = swarms[rootKey]
-  const localMap = useMemo(() => collectSessionMap(session), [session])
+  // Center Stage SubSessionCards only render for cross-agent collaboration sessions, never built-in vendor subagents.
+  const collabMap = useMemo(
+    () => collectSessionMap(session, { includeRoot: false, includeSubagents: false }),
+    [session],
+  )
+  // Right Rail Swarm @mentions and conversation:// links still resolve built-in vendor subagents.
+  const localMap = useMemo(() => collectSessionMap(session, { includeRoot: true, includeSubagents: true }), [session])
   const bySessionKey = useMemo(() => {
     const map = new Map<string, Session>()
     const add = (item?: Session) => {
@@ -117,6 +131,7 @@ function CoordinatorWorkbench(
       for (const list of Object.values(main.helpers)) {
         for (const helper of list) add(helper)
       }
+      for (const subagent of main.subagents) add(subagent)
     }
     for (const main of allSessions) addMain(main)
     addMain(session)
@@ -144,6 +159,8 @@ function CoordinatorWorkbench(
           const hit = list.find((h) => h.selfKey === selfKey || h.id === selfKey)
           if (hit) return hit
         }
+        const subHit = main.subagents.find((s) => s.selfKey === selfKey || s.id === selfKey)
+        if (subHit) return subHit
       }
       return undefined
     },
@@ -169,13 +186,22 @@ function CoordinatorWorkbench(
         if (top && sessionKey(top.session) === sessionKey(entry.session) && top.turn === entry.turn) return prev
         return [...prev, entry]
       })
-      if (wide) onRailCollapsed(false)
-      else setModalMode('narrow')
+      if (wide) {
+        if (hasDefaultRail) onRailCollapsed(false)
+      } else {
+        setModalMode('narrow')
+      }
     },
-    [wide, onRailCollapsed],
+    [wide, hasDefaultRail, onRailCollapsed],
   )
 
-  const popTrail = useCallback(() => setTrail((prev) => prev.slice(0, -1)), [])
+  const popTrail = useCallback(() => {
+    setTrail((prev) => {
+      const next = prev.slice(0, -1)
+      if (next.length === 0 && !hasDefaultRail) setModalMode('none')
+      return next
+    })
+  }, [hasDefaultRail])
 
   const replaceTopTrail = useCallback(
     (entry: TrailEntry) => setTrail((prev) => (prev.length > 0 ? [...prev.slice(0, -1), entry] : [entry])),
@@ -187,6 +213,7 @@ function CoordinatorWorkbench(
     allSessions,
     rootKey,
     sessionKey: session.key,
+    hasDefaultRail,
     onSelectKey,
     findSession,
     pushTrail,
@@ -197,6 +224,7 @@ function CoordinatorWorkbench(
     allSessions,
     rootKey,
     sessionKey: session.key,
+    hasDefaultRail,
     onSelectKey,
     findSession,
     pushTrail,
@@ -206,6 +234,7 @@ function CoordinatorWorkbench(
   const onOpenLink = useCallback((href: string): boolean => {
     const latest = latestRef.current
     if (href.startsWith('sidecar://swarm')) {
+      if (!latest.hasDefaultRail) return false
       setTrail([])
       latest.openRail('board')
       return true
@@ -241,7 +270,7 @@ function CoordinatorWorkbench(
       const first = round.runs[0]
       if (!first) return
       setRailView('stream')
-      pushTrail({ session: first.session, turn: first.n })
+      pushTrail({ session: first.session, turn: first.n < first.totalTurns ? first.n : undefined })
     },
     [pushTrail],
   )
@@ -254,10 +283,11 @@ function CoordinatorWorkbench(
     return count
   }, [rounds])
 
-  const showRail = modal || (wide && !railCollapsed)
+  const hasRail = hasDefaultRail || trail.length > 0
+  const showRail = hasRail && (modal || (wide && (!hasDefaultRail || !railCollapsed)))
   const postCount = swarmEntry?.data?.posts.length ?? 0
 
-  const railTrigger = !showRail && (
+  const railTrigger = hasDefaultRail && !showRail && (
     <button
       type="button"
       onClick={() => openRail(rounds.length > 0 ? 'stream' : 'board')}
@@ -306,7 +336,7 @@ function CoordinatorWorkbench(
           now={now}
           reads={reads}
           logs={logs}
-          subSessions={localMap}
+          subSessions={collabMap}
           onLoad={onLoad}
           onCopy={onCopy}
           onOpenLink={onOpenLink}
@@ -340,7 +370,8 @@ function CoordinatorWorkbench(
               onModal={(raised) => setModalMode(raised ? (wide ? 'expanded' : 'narrow') : 'none')}
               onCollapse={() => {
                 setModalMode('none')
-                if (wide) onRailCollapsed(true)
+                if (!hasDefaultRail) setTrail([])
+                else if (wide) onRailCollapsed(true)
               }}
               now={now}
               reads={reads}
@@ -617,6 +648,21 @@ export function CollaborationView(props: CollaborationViewProps) {
   const [railCollapsed, setRailCollapsed] = useState(false)
   const { loaded, session, focusedKey } = props
 
+  const onOpenStandaloneLink = useCallback(
+    (href: string): boolean => {
+      if (!href.startsWith('conversation://')) return false
+      const key = href.slice('conversation://'.length).split(/[/?#]/)[0]?.trim()
+      if (!key) return false
+      const otherMain = props.allSessions.find(
+        (main) => main.key !== session?.key && (main.root?.selfKey === key || main.key === `owner:${key}`),
+      )
+      if (!otherMain) return false
+      props.onSelectKey(otherMain.key)
+      return true
+    },
+    [props.allSessions, props.onSelectKey, session?.key],
+  )
+
   if (!loaded) return <div className="flex-1 bg-[var(--canvas)]" />
   if (!session) {
     return (
@@ -628,8 +674,8 @@ export function CollaborationView(props: CollaborationViewProps) {
     )
   }
 
-  // 1. Standalone native conversation (no rounds, no Swarm): centered Stage, zero Right Rail.
-  if (session.root && session.rounds.length === 0 && !session.root.hasSwarm) {
+  // 1. Standalone native conversation (no rounds, no Swarm, no built-in subagents): centered Stage, zero Right Rail.
+  if (session.root && session.rounds.length === 0 && !session.root.hasSwarm && session.subagents.length === 0) {
     return (
       <Suspense fallback={<div className="flex-1 bg-[var(--canvas)]" />}>
         <RootConversationPane
@@ -642,12 +688,13 @@ export function CollaborationView(props: CollaborationViewProps) {
           logs={props.logs}
           onLoad={props.onLoad}
           onCopy={props.onCopy}
+          onOpenLink={onOpenStandaloneLink}
         />
       </Suspense>
     )
   }
 
-  // 2. Coordinator with collaboration rounds or Swarm board: 3-column read-only workbench.
+  // 2. Coordinator with collaboration rounds, Swarm board, or built-in subagents: 3-column read-only workbench.
   if (session.root) {
     const withRoot = session as MainSession & { root: Session }
     return (
