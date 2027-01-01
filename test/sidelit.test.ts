@@ -278,7 +278,7 @@ test('sidelitEnvironment uses single-spawn batch read --turns and falls back gra
   delete process.env.FAKE_LEGACY_CLI
 
   const modernRunner = createSidelitRunner({ sidelitPath: fakeBin })
-  const modernService = createSessionService(() => [sidelitEnvironment(modernRunner)])
+  const modernService = createSessionService(() => [sidelitEnvironment(modernRunner)], { sourceWaitMs: 5_000 })
   const modernResult = await modernService.list()
   assert.equal(modernResult.pending, null)
   assert.equal(modernResult.sessions.length, 2)
@@ -312,7 +312,7 @@ test('sidelitEnvironment uses single-spawn batch read --turns and falls back gra
   // Second direct call must be memoized as unsupported without another spawn.
   assert.equal(await legacyRunner.readTurns(['codex-11111111']), null)
 
-  const legacyService = createSessionService(() => [sidelitEnvironment(legacyRunner)])
+  const legacyService = createSessionService(() => [sidelitEnvironment(legacyRunner)], { sourceWaitMs: 5_000 })
   const legacyResult = await legacyService.list()
   assert.equal(legacyResult.pending, null)
   assert.deepEqual(
