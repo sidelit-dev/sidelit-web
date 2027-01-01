@@ -14,7 +14,7 @@
 | `--select` | `#55575d` | white 24% | Edge of the selected card |
 | `--ink` / `--ink-2` / `--ink-3` / `--ink-4` | `#1a1b1e` `#46484d` `#62646a` `#696b71` | `#eceef1` `#bcc0c8` `#9297a1` `#858a94` | Primary / secondary / quiet / receding |
 
-Every ink and state color reaches 4.5:1 on all of these surfaces. Vendor hues are the vendors' own: they reach 3:1 on cards, so they never carry text or stand alone. A `.card` is a hairline plus, in the dark, a faint light on its top left edge. Only floating layers (`.floating`, `.follow-pill`, modal, toast) cast a shadow. All pages share these surfaces and the same page title.
+Every ink and state color reaches 4.5:1 on all of these surfaces. Dark (`obsidian graphite`, `<html data-theme="dark">`) is the default surface theme so first paint never flashes light, with Light (`porcelain`) and System modes available in the sidebar and Settings. Vendor hues are the vendors' own: they reach 3:1 on cards, so they never carry text or stand alone. A `.card` is a hairline plus, in the dark, a faint light on its top left edge. Only floating layers (`.floating`, `.follow-pill`, modal, toast) cast a shadow. All pages share these surfaces and the same page title.
 
 ## Color budget
 
