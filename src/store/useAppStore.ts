@@ -33,7 +33,7 @@ const BEFORE_START: Bootstrap = {
     externalSources: [],
   },
   settings: {
-    theme: 'system',
+    theme: 'dark',
     lang: 'auto',
     wslDistros: [],
     localLogs: false,

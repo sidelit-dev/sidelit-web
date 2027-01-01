@@ -6,13 +6,13 @@ import path from 'node:path'
 import test from 'node:test'
 import { loadSettings, saveSettings } from '../server/settings.ts'
 
-test('loadSettings returns default settings (localLogs: true) when config.json does not exist', async (t) => {
+test('loadSettings returns default settings (theme: dark, localLogs: true) when config.json does not exist', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sidelit-web-settings-'))
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
 
   const loaded = loadSettings(dir)
   assert.equal(loaded.loadError, null)
-  assert.equal(loaded.settings.theme, 'system')
+  assert.equal(loaded.settings.theme, 'dark')
   assert.equal(loaded.settings.lang, 'auto')
   assert.deepEqual(loaded.settings.wslDistros, [])
   assert.equal(loaded.settings.localLogs, true)
@@ -23,23 +23,25 @@ test('saveSettings atomically writes valid config.json and round-trips through l
   t.after(() => fs.rm(dir, { recursive: true, force: true }))
 
   const defaults = loadSettings(dir).settings
-  const next = {
-    ...defaults,
-    theme: 'dark' as const,
-    localLogs: false,
-    wslDistros: [{ distro: 'Ubuntu-24.04', agents: ['codex', 'agy'] }],
+  for (const theme of ['light', 'system', 'dark'] as const) {
+    const next = {
+      ...defaults,
+      theme,
+      localLogs: false,
+      wslDistros: [{ distro: 'Ubuntu-24.04', agents: ['codex', 'agy'] }],
+    }
+
+    const saved = saveSettings(next, dir)
+    assert.equal(saved.settings.theme, theme)
+    assert.equal(saved.settings.localLogs, false)
+    assert.deepEqual(saved.settings.wslDistros, [{ distro: 'Ubuntu-24.04', agents: ['codex', 'agy'] }])
+
+    const reloaded = loadSettings(dir)
+    assert.equal(reloaded.loadError, null)
+    assert.equal(reloaded.settings.theme, theme)
+    assert.equal(reloaded.settings.localLogs, false)
+    assert.deepEqual(reloaded.settings.wslDistros, [{ distro: 'Ubuntu-24.04', agents: ['codex', 'agy'] }])
   }
-
-  const saved = saveSettings(next, dir)
-  assert.equal(saved.settings.theme, 'dark')
-  assert.equal(saved.settings.localLogs, false)
-  assert.deepEqual(saved.settings.wslDistros, [{ distro: 'Ubuntu-24.04', agents: ['codex', 'agy'] }])
-
-  const reloaded = loadSettings(dir)
-  assert.equal(reloaded.loadError, null)
-  assert.equal(reloaded.settings.theme, 'dark')
-  assert.equal(reloaded.settings.localLogs, false)
-  assert.deepEqual(reloaded.settings.wslDistros, [{ distro: 'Ubuntu-24.04', agents: ['codex', 'agy'] }])
 })
 
 test('loadSettings conservatively migrates legacy localLogsUsage / localLogsTitles booleans', async (t) => {
@@ -76,6 +78,7 @@ test('saveSettings refuses to overwrite a corrupted config.json and loadSettings
   assert.equal(await fs.readFile(file, 'utf8'), '{ broken json')
   const brokenLoaded = loadSettings(dirBroken)
   assert.notEqual(brokenLoaded.loadError, null)
+  assert.equal(brokenLoaded.settings.theme, 'dark')
   assert.equal(brokenLoaded.settings.localLogs, false)
 
   await fs.writeFile(
@@ -85,6 +88,7 @@ test('saveSettings refuses to overwrite a corrupted config.json and loadSettings
   )
   const invalidLoaded = loadSettings(dirInvalid)
   assert.notEqual(invalidLoaded.loadError, null)
+  assert.equal(invalidLoaded.settings.theme, 'dark')
   assert.equal(invalidLoaded.settings.localLogs, false)
 })
 

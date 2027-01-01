@@ -84,7 +84,7 @@ function resolveLocalLogs(raw: Record<string, unknown>, migrateLegacy: boolean):
 /** Missing settings take their defaults, and unknown ones are dropped. */
 function validateSettings(raw: unknown, migrateLegacy = false): WebSettings {
   const obj = asObject(raw, 'Settings')
-  const { theme = 'system', lang = 'auto', wslDistros = [] } = obj
+  const { theme = 'dark', lang = 'auto', wslDistros = [] } = obj
   return {
     theme: validTheme(theme),
     lang: validLang(lang),

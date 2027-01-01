@@ -1310,6 +1310,7 @@ test('11. fresh user without ~/.sidelit or installed skills completes full HTTP 
 
   // 1. GET /api/bootstrap
   const boot = parseOk<Bootstrap>(await apiGet({ port, reqPath: '/api/bootstrap', token }), 'GET /api/bootstrap')
+  assert.equal(boot.settings.theme, 'dark')
   assert.equal(boot.settings.localLogs, true)
   assert.equal(boot.capabilities.localLogs, 'on')
 
