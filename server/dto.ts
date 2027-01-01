@@ -24,6 +24,10 @@ const MAX_SWARM_POST_CHARS = 32_768
 const MAX_TURN_NUMBER = 1_000_000
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const CONVERSATION_UUID_LINK = /conversation:\/\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi
+// Any line suffix starting at an absolute, home-relative, dot-relative, UNC, or file:/// path is redacted to EOL.
+const PATH_TO_EOL =
+  /["'\x60]?(?:file:\/\/\/|\\\\[A-Za-z0-9._-]+\\|(?<![A-Za-z])[A-Za-z]:[\\/](?![\\/])|(?<![A-Za-z0-9._-])~[\\/]|(?<![A-Za-z0-9._-])\.{1,2}[\\/]|(?<![:/A-Za-z0-9._-])\/(?![/\s])[^/\r\n]*(?<!:)\/)[^\r\n]*/gi
+const ANY_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
 const DOCTOR_PROBES = new Set(['auth', 'handshake'])
 const WRITE_BOUNDARIES = new Set(['workspace-sandbox', 'auto-mode', 'unrestricted'])
 const SWARM_ROLES = new Set<SwarmMember['role']>(['coordinator', 'worker'])
@@ -71,10 +75,15 @@ export function redactConversationLinks(text: string): string {
   )
 }
 
-function boundProse(value: unknown, maxChars = MAX_FIELD_CHARS): string | undefined {
+export function boundProse(value: unknown, maxChars = MAX_FIELD_CHARS): string | undefined {
   if (typeof value !== 'string') return undefined
   const redacted = redactConversationLinks(value)
   return redacted.length > maxChars ? redacted.slice(0, maxChars) : redacted
+}
+
+/** Redacts conversation UUID links, host filesystem paths, and raw UUIDs from error messages crossing the HTTP boundary. */
+export function sanitizeErrorMessage(text: string): string {
+  return redactConversationLinks(text).replace(PATH_TO_EOL, '<redacted-path>').replace(ANY_UUID, '<redacted-id>')
 }
 
 function projectBaseUsage(raw: unknown): Omit<Usage, 'costUsd' | 'breakdown'> | undefined {
@@ -251,13 +260,13 @@ export function projectPage(raw: EventPage): EventPage {
 
 function projectSwarmPlan(raw: unknown): SwarmPlan | undefined {
   if (!isRecord(raw)) return undefined
-  const goalTitle = boundStr(raw.goalTitle, 512)
-  const goalLine = boundStr(raw.goalLine, 1024)
+  const goalTitle = boundProse(raw.goalTitle, 512)
+  const goalLine = boundProse(raw.goalLine, 1024)
   const tasks: Record<string, string> = {}
   if (isRecord(raw.tasks)) {
     for (const [k, v] of Object.entries(raw.tasks)) {
       const key = boundStr(k, 128)
-      const val = boundStr(v, 1024)
+      const val = boundProse(v, 1024)
       if (key && val !== undefined) tasks[key] = val
     }
   }
@@ -265,9 +274,9 @@ function projectSwarmPlan(raw: unknown): SwarmPlan | undefined {
     ? raw.threads.flatMap((entry): SwarmPlanThread[] => {
         if (!isRecord(entry)) return []
         const id = boundStr(entry.id, 128)
-        const title = boundStr(entry.title, 512)
+        const title = boundProse(entry.title, 512)
         if (!id || !title) return []
-        const goal = boundStr(entry.goal, 1024)
+        const goal = boundProse(entry.goal, 1024)
         const threadTasks = Array.isArray(entry.tasks)
           ? entry.tasks.map((t) => boundStr(t, 128)).filter((t): t is string => Boolean(t))
           : []
@@ -321,7 +330,7 @@ function projectSwarmPost(raw: unknown): SwarmPost | null {
 export function projectSwarmSnapshot(raw: SwarmSnapshot | null): SwarmSnapshot | null {
   const source: unknown = raw
   if (!isRecord(source)) return null
-  const title = boundStr(source.title, 512)
+  const title = boundProse(source.title, 512)
   const plan = projectSwarmPlan(source.plan)
   const members = Array.isArray(source.members)
     ? source.members.map(projectSwarmMember).filter((m): m is SwarmMember => m !== null)
@@ -417,7 +426,8 @@ export function projectQuotaReport(raw: QuotaReport): QuotaReport {
   const workspace = str(source.workspace)
   const note = str(source.note)
   const errorCode = source.errorCode === 'not_installed' ? 'not_installed' : undefined
-  const error = str(source.error)
+  const rawError = str(source.error)
+  const error = rawError ? sanitizeErrorMessage(rawError) : undefined
   const checkedAt = str(source.checkedAt)
   return {
     ok: source.ok === true,

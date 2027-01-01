@@ -1,7 +1,6 @@
 // Shared decoding, hashing, token-usage, shell-link, and read-only SQLite copy primitives for local-logs.
 import crypto from 'node:crypto'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import zlib from 'node:zlib'
@@ -9,6 +8,7 @@ import type { Agent, SessionDetail, SessionEvent, Usage } from '../../shared/con
 import { HAIKU_HIGH_TIER_TOKENS, type PriceTier, type UsageBucket } from '../../shared/local-logs.ts'
 import type { StoredShellLink } from './catalog-db.ts'
 import { LocalLogsError } from './errors.ts'
+import { resolveSqliteTempRoot } from './paths.ts'
 
 export { LocalLogsError } from './errors.ts'
 
@@ -51,6 +51,11 @@ export function ownerKey(rawId: string): string {
 
 export function hash24(input: string): string {
   return crypto.hash('sha256', input).slice(0, 24)
+}
+
+/** Stable catalog file_key for v2+ Codex state SQLite metadata imports (never storing threads.title). */
+export function codexStateFileKey(env: string, stateDbPath: string): string {
+  return hash24(`codex-state-v2\0${env}\0${stateDbPath}`)
 }
 
 /** Safe public session ID (`nat-<16-hex>`) matching SESSION_ID regex `[a-z0-9][a-z0-9_-]{0,63}`. */
@@ -113,15 +118,22 @@ export function readLogText(filePath: string): string {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
       throw new LocalLogsError('not_found', 'Transcript file is missing.')
     }
-    throw err
+    throw new LocalLogsError('forbidden', 'Transcript file could not be read.')
   }
   if (!stat.isFile() || stat.size > MAX_LOG_FILE_BYTES) {
     throw new LocalLogsError('not_found', 'Transcript file is missing or exceeds the 128 MB size limit.')
   }
-  const text = filePath.endsWith('.zst')
-    ? zlib.zstdDecompressSync(fs.readFileSync(filePath), { maxOutputLength: MAX_DECOMPRESSED_BYTES }).toString('utf8')
-    : fs.readFileSync(filePath, 'utf8')
-  return text.startsWith('\uFEFF') ? text.slice(1) : text
+  try {
+    const text = filePath.endsWith('.zst')
+      ? zlib.zstdDecompressSync(fs.readFileSync(filePath), { maxOutputLength: MAX_DECOMPRESSED_BYTES }).toString('utf8')
+      : fs.readFileSync(filePath, 'utf8')
+    return text.startsWith('\uFEFF') ? text.slice(1) : text
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new LocalLogsError('not_found', 'Transcript file is missing.')
+    }
+    throw new LocalLogsError('forbidden', 'Transcript file could not be read.')
+  }
 }
 
 export function readTextOrZst(filePath: string): string | null {
@@ -204,7 +216,11 @@ export function mergeBucket(
   })
 }
 
-export function listFilesRecursive(rootDir: string, suffixes: readonly string[]): string[] {
+export function listFilesRecursive(
+  rootDir: string,
+  suffixes: readonly string[],
+  onDirError?: (dir: string) => void,
+): string[] {
   const results: string[] = []
   const stack = [rootDir]
   while (stack.length > 0) {
@@ -213,7 +229,9 @@ export function listFilesRecursive(rootDir: string, suffixes: readonly string[])
     let entries: fs.Dirent[]
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (!(dir === rootDir && code === 'ENOENT')) onDirError?.(dir)
       continue
     }
     for (const entry of entries) {
@@ -280,7 +298,7 @@ export function collectShellLinks(
 /** Copies a vendor SQLite database (+ optional -wal) into a private temp dir and opens it read-only. */
 export function withSqliteCopy<T>(
   dbPath: string,
-  prefix: string,
+  _prefix: string,
   fn: (db: DatabaseSync) => T,
   onError?: (kind: 'oversized' | 'error', err?: unknown) => void,
 ): T | null {
@@ -293,7 +311,19 @@ export function withSqliteCopy<T>(
       onError?.('oversized')
       return null
     }
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+    const tempRoot = resolveSqliteTempRoot()
+    try {
+      if (fs.lstatSync(tempRoot).isSymbolicLink()) {
+        throw new Error('Refusing to use symlinked SQLite temp root.')
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    }
+    fs.mkdirSync(tempRoot, { recursive: true, mode: 0o700 })
+    if (fs.lstatSync(tempRoot).isSymbolicLink()) {
+      throw new Error('Refusing to use symlinked SQLite temp root.')
+    }
+    tmpDir = fs.mkdtempSync(path.join(tempRoot, `${process.pid}-`))
     const copyDb = path.join(tmpDir, 'copy.sqlite')
     fs.copyFileSync(dbPath, copyDb)
     if (walStat) fs.copyFileSync(`${dbPath}-wal`, `${copyDb}-wal`)

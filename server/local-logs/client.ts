@@ -9,6 +9,7 @@ import {
   type LocalLogsRequest,
   type LocalLogsResponse,
   type LocalLogsSnapshot,
+  type LocalLogsStreamFrame,
   type NativeTranscript,
 } from '../../shared/local-logs.ts'
 import { purgeLocalLogsCache } from './cache.ts'
@@ -16,6 +17,7 @@ import { LocalLogsError } from './errors.ts'
 import { wslTargetsKey } from './paths.ts'
 
 const DEFAULT_TIMEOUT_MS = 30_000
+const DEFAULT_SCAN_TIMEOUT_MS = 120_000
 const MAX_STDOUT_CHARS = 32 * 1024 * 1024
 
 export interface LocalLogsClientOptions {
@@ -28,11 +30,13 @@ export interface ExecLocalLogsOptions {
   timeoutMs?: number
   entryPath?: string
   env?: NodeJS.ProcessEnv
+  onFrame?: (frame: LocalLogsStreamFrame) => void
 }
 
 export interface ScanCallInput {
   wslTargets?: WslTarget[]
   budgetMs?: number
+  onFrame?: (frame: LocalLogsStreamFrame) => void
 }
 
 interface ActiveProcess {
@@ -71,24 +75,25 @@ function killTree(child: ChildProcess): void {
   }
 }
 
-function parseResponse(stdout: string): LocalLogsResponse | null {
-  try {
-    const line = stdout.split(/\r?\n/).findLast((item) => item.startsWith('{')) ?? ''
-    const parsed: unknown = JSON.parse(line)
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      'version' in parsed &&
-      parsed.version === LOCAL_LOGS_PROTOCOL_VERSION &&
-      'ok' in parsed &&
-      typeof parsed.ok === 'boolean'
-    ) {
-      return parsed as LocalLogsResponse
+function parseStreamFrame(parsed: Record<string, unknown>): LocalLogsStreamFrame | null {
+  if (parsed.kind === 'progress') {
+    if (typeof parsed.done === 'number' && typeof parsed.total === 'number') {
+      return parsed as LocalLogsStreamFrame
     }
     return null
-  } catch {
+  }
+  if (parsed.kind === 'snapshot') {
+    if (
+      typeof parsed.done === 'number' &&
+      typeof parsed.total === 'number' &&
+      parsed.data &&
+      typeof parsed.data === 'object'
+    ) {
+      return parsed as LocalLogsStreamFrame
+    }
     return null
   }
+  return null
 }
 
 function errorResponse(error: string): LocalLogsResponse {
@@ -112,7 +117,7 @@ function runLocalLogsChild(
   options: ExecLocalLogsOptions,
   active?: Set<ActiveProcess>,
 ): Promise<LocalLogsResponse> {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const timeoutMs = options.timeoutMs ?? (request.op === 'scan' ? DEFAULT_SCAN_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
   const entryPath = options.entryPath ?? defaultEntryPath()
 
   return new Promise((resolve) => {
@@ -150,20 +155,92 @@ function runLocalLogsChild(
       resolveExited()
     }
 
-    const timer = setTimeout(() => {
+    const onTimeout = () => {
       killTree(child)
       finish(errorResponse(`Local-logs scanner timed out after ${timeoutMs}ms.`))
-    }, timeoutMs)
+    }
+    let timer = setTimeout(onTimeout, timeoutMs)
+    const resetTimer = () => {
+      if (settled) return
+      clearTimeout(timer)
+      timer = setTimeout(onTimeout, timeoutMs)
+    }
 
-    let stdout = ''
+    let lineBuf = ''
+    let finalResponse: LocalLogsResponse | null = null
     let stderr = ''
+
+    const processLine = (rawLine: string): void => {
+      if (settled) return
+      const line = rawLine.trim()
+      if (!line.startsWith('{')) return
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(line)
+      } catch {
+        return
+      }
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        !('version' in parsed) ||
+        parsed.version !== LOCAL_LOGS_PROTOCOL_VERSION
+      ) {
+        return
+      }
+      if ('ok' in parsed && typeof parsed.ok === 'boolean') {
+        finalResponse = parsed as LocalLogsResponse
+        return
+      }
+      if ('kind' in parsed) {
+        const frame = parseStreamFrame(parsed as Record<string, unknown>)
+        if (frame) {
+          try {
+            options.onFrame?.(frame)
+          } catch {
+            // Isolate listener errors so the child IPC stream never breaks.
+          }
+        }
+      }
+    }
+
     child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-      if (stdout.length + chunk.length > MAX_STDOUT_CHARS) {
+      if (settled) return
+      resetTimer()
+      let nl = chunk.indexOf('\n')
+      if (nl === -1) {
+        if (lineBuf.length + chunk.length > MAX_STDOUT_CHARS) {
+          killTree(child)
+          finish(errorResponse('Local-logs scanner output exceeded maximum size limit.'))
+          return
+        }
+        lineBuf += chunk
+        return
+      }
+      if (lineBuf.length + nl > MAX_STDOUT_CHARS) {
         killTree(child)
         finish(errorResponse('Local-logs scanner output exceeded maximum size limit.'))
         return
       }
-      stdout += chunk
+      processLine(lineBuf + chunk.slice(0, nl))
+      let start = nl + 1
+      nl = chunk.indexOf('\n', start)
+      while (nl !== -1) {
+        if (nl - start > MAX_STDOUT_CHARS) {
+          killTree(child)
+          finish(errorResponse('Local-logs scanner output exceeded maximum size limit.'))
+          return
+        }
+        processLine(chunk.slice(start, nl))
+        start = nl + 1
+        nl = chunk.indexOf('\n', start)
+      }
+      lineBuf = chunk.slice(start)
+      if (lineBuf.length > MAX_STDOUT_CHARS) {
+        killTree(child)
+        finish(errorResponse('Local-logs scanner output exceeded maximum size limit.'))
+      }
     })
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
       stderr = (stderr + chunk).slice(-16 * 1024)
@@ -181,9 +258,12 @@ function runLocalLogsChild(
 
     child.on('close', (code) => {
       markExited()
-      const response = parseResponse(stdout)
-      if (response) {
-        finish(response)
+      if (lineBuf.trim()) {
+        processLine(lineBuf)
+        lineBuf = ''
+      }
+      if (finalResponse) {
+        finish(finalResponse)
       } else {
         const detail =
           stderr.trim().split(/\r?\n/).at(-1) || `Local-logs scanner exited with code ${code ?? 'unknown'}.`
@@ -195,7 +275,10 @@ function runLocalLogsChild(
 
 /** Creates a local-logs bridge with serialized scan writes, non-blocking transcript reads, and active child abort. */
 export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
-  const inFlight = new Map<string, Promise<LocalLogsResponse>>()
+  const inFlight = new Map<
+    string,
+    { promise: Promise<LocalLogsResponse>; listeners: Set<(frame: LocalLogsStreamFrame) => void> }
+  >()
   const active = new Set<ActiveProcess>()
   let scanQueue: Promise<void> = Promise.resolve()
   let abortGen = 0
@@ -216,27 +299,42 @@ export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
 
   const request = (req: LocalLogsRequest, callOptions: ExecLocalLogsOptions = {}): Promise<LocalLogsResponse> => {
     const key = flightKeyOf(req)
-    let pending = inFlight.get(key)
-    if (!pending) {
+    let entry = inFlight.get(key)
+    if (!entry) {
+      const listeners = new Set<(frame: LocalLogsStreamFrame) => void>()
+      if (callOptions.onFrame) listeners.add(callOptions.onFrame)
       const mergedOpts: ExecLocalLogsOptions = {
         timeoutMs: callOptions.timeoutMs ?? options.timeoutMs,
         entryPath: callOptions.entryPath ?? options.entryPath,
         env: callOptions.env,
+        onFrame: (frame) => {
+          for (const listener of listeners) {
+            try {
+              listener(frame)
+            } catch {
+              // Isolate listener errors across concurrent callers.
+            }
+          }
+        },
       }
       // Serialize write scans; run read-only transcript reads immediately against WAL SQLite.
       const job = req.op === 'scan' ? enqueueScan(req, mergedOpts) : runLocalLogsChild(req, mergedOpts, active)
-      pending = job.finally(() => {
-        if (inFlight.get(key) === pending) inFlight.delete(key)
+      const promise = job.finally(() => {
+        if (inFlight.get(key)?.promise === promise) inFlight.delete(key)
       })
-      inFlight.set(key, pending)
+      entry = { promise, listeners }
+      inFlight.set(key, entry)
+    } else if (callOptions.onFrame) {
+      entry.listeners.add(callOptions.onFrame)
     }
-    return pending
+    return entry.promise
   }
 
   return {
     request,
 
     async scan(input: ScanCallInput = {}, callOptions: ExecLocalLogsOptions = {}): Promise<LocalLogsSnapshot> {
+      const onFrame = callOptions.onFrame ?? input.onFrame
       const response = await request(
         {
           version: LOCAL_LOGS_PROTOCOL_VERSION,
@@ -244,7 +342,7 @@ export function createLocalLogsClient(options: LocalLogsClientOptions = {}) {
           ...(input.wslTargets ? { wslTargets: input.wslTargets } : {}),
           ...(input.budgetMs !== undefined ? { budgetMs: input.budgetMs } : {}),
         },
-        callOptions,
+        onFrame ? { ...callOptions, onFrame } : callOptions,
       )
       if (response.ok && response.op === 'scan') return response.data
       throw toClientError(response)

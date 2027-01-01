@@ -70,8 +70,9 @@ test('a finished session is read once, and again only after it changes', async (
   const sessions = [session('a', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } })]
   const logs = { a: turn('Audit', 'Done.') }
   const { runner, reads } = fakeRunner(sessions, logs)
-  const service = createSessionService(() => [runner])
-  await service.list()
+  const service = createSessionService(() => [runner], { sourceStaleMs: 0 })
+  const first = await service.list()
+  assert.equal(first.pending, null)
   const settled = reads.length
   await service.list()
   assert.equal(reads.length, settled)
@@ -81,7 +82,9 @@ test('a finished session is read once, and again only after it changes', async (
     updatedAt: at(60),
     lastTurn: { n: 2, startedAt: at(3), outcome: 'done', tools: 0 },
   })
-  const [again] = await service.list()
+  const {
+    sessions: [again],
+  } = await service.list()
   assert.deepEqual(
     again.turns.map((t) => t.brief),
     ['Audit', 'One more'],
@@ -115,7 +118,11 @@ test('every turn is summarized with its own times, usage, outcome, and a bounded
     ],
     logs,
   )
-  const [a, b, c] = await createSessionService(() => [runner]).list()
+  const {
+    sessions: [a, b, c],
+    pending,
+  } = await createSessionService(() => [runner]).list()
+  assert.equal(pending, null)
   const [{ brief = '', briefId, ...first }, { briefId: _, ...second }] = a.turns
 
   assert.equal(a.coordinator, 'agy')
@@ -159,7 +166,9 @@ test('completed turn events retain accounting when the list is less detailed, wi
       ],
     },
   )
-  const [logged, missing] = await createSessionService(() => [runner]).list()
+  const {
+    sessions: [logged, missing],
+  } = await createSessionService(() => [runner]).list()
   assert.deepEqual(
     logged.turns.map(({ model, usage }) => [model, usage]),
     [
@@ -177,12 +186,14 @@ test('a session running a follow-up turn keeps its finished turns and is read on
   const sessions = [running(1)]
   const logs = { a: [...turn('Audit', 'Done.'), { type: 'input' as const, text: 'Fixed it' }] }
   const { runner, reads } = fakeRunner(sessions, logs)
-  const service = createSessionService(() => [runner])
+  const service = createSessionService(() => [runner], { sourceStaleMs: 0 })
   await service.list()
   const settled = reads.length
 
   sessions[0] = running(7)
-  const [{ turns }] = await service.list()
+  const {
+    sessions: [{ turns }],
+  } = await service.list()
   assert.equal(reads.length, settled)
   assert.deepEqual(
     turns.map(({ n, tools, brief, endedAt }) => [n, tools, brief, Boolean(endedAt)]),
@@ -203,7 +214,7 @@ test('a session always has a turn, and keeps how it ended even when its log does
     ],
     { starting: [], lost: [{ type: 'input', text: 'Audit' }] },
   )
-  const list = await createSessionService(() => [runner]).list()
+  const { sessions: list } = await createSessionService(() => [runner]).list()
   assert.deepEqual(
     list.map(({ turns }) => turns.map(({ n, startedAt, outcome, brief }) => [n, startedAt, outcome, brief])),
     [[[1, at(0), undefined, undefined]], [[1, at(2), 'error', undefined]], [[1, at(0), 'interrupted', 'Audit']]],
@@ -232,7 +243,12 @@ test('aggregates enabled WSL distros with env tags and ignores offline distros',
       nextSeq: 2,
     }),
   })
-  const list = await createSessionService(() => [source(), source('Ubuntu-24.04'), source('Offline-Distro')]).list()
+  const { sessions: list, pending } = await createSessionService(() => [
+    source(),
+    source('Ubuntu-24.04'),
+    source('Offline-Distro'),
+  ]).list()
+  assert.equal(pending, null)
   assert.deepEqual(
     list.map(({ id, env, turns }) => [id, env, turns[0].brief]),
     [
@@ -270,7 +286,7 @@ test('concurrent polls deduplicate readEvents and do not clobber newer finished 
         : { events: [], nextSeq: since }
     },
   }
-  const service = createSessionService(() => [runner])
+  const service = createSessionService(() => [runner], { sourceStaleMs: 0 })
   const p1 = service.list()
   const p2 = service.list()
   releaseFirst()
@@ -284,7 +300,9 @@ test('concurrent polls deduplicate readEvents and do not clobber newer finished 
     updatedAt: at(20),
     lastTurn: { n: 1, startedAt: at(0), endedAt: at(20), outcome: 'done', tools: 1 },
   })
-  const [done] = await service.list()
+  const {
+    sessions: [done],
+  } = await service.list()
   assert.equal(done.turns[0].outcome, 'done')
   assert.equal(calls, 2)
 })
@@ -360,7 +378,7 @@ test('selfKey deduplicates sidelit sessions against native sessions, propagates 
     ],
   })
 
-  const list = await service.list()
+  const { sessions: list } = await service.list()
   assert.equal(list.length, 3)
   assert.equal(JSON.stringify(list).includes('raw-vendor-secret-uuid-must-not-leak'), false)
   assert.equal(JSON.stringify(list).includes(rawLinkUuid), false)
@@ -448,7 +466,9 @@ test('turn_end and lastTurn context fill are projected when valid and stripped w
     },
   )
 
-  const [logged, fallbackValid, fallbackBad] = await createSessionService(() => [runner]).list()
+  const {
+    sessions: [logged, fallbackValid, fallbackBad],
+  } = await createSessionService(() => [runner]).list()
   assert.deepEqual(logged.turns[0].context, { used: 42_000, size: 512_000 })
   assert.equal(logged.turns[1].context, undefined)
   assert.deepEqual(fallbackValid.turns[0].context, { used: 0, size: 200_000 })
@@ -466,7 +486,9 @@ test('malformed non-integer turn numbers are sanitized and never forward undecla
     {},
   )
 
-  const [listed] = await createSessionService(() => [runner]).list()
+  const {
+    sessions: [listed],
+  } = await createSessionService(() => [runner]).list()
   assert.equal(Number.isInteger(listed.turns[0].n), true)
   assert.equal(JSON.stringify(listed).includes('UNDECLARED'), false)
 
@@ -508,7 +530,7 @@ test('untrusted sources cannot infinite-loop event pages or inject invalid sessi
     },
   }
 
-  const list = await createSessionService(() => [hostileSource]).list()
+  const { sessions: list } = await createSessionService(() => [hostileSource]).list()
 
   assert.deepEqual(
     list.map((item) => item.id),
@@ -530,7 +552,9 @@ test('truncated TurnSummary.brief never leaks an unmatched opening backtick', as
     },
   )
 
-  const [item] = await createSessionService(() => [runner]).list()
+  const {
+    sessions: [item],
+  } = await createSessionService(() => [runner]).list()
   const brief = item.turns[0].brief ?? ''
   assert.equal(brief.endsWith('…'), true)
   const backticks = (brief.match(/`/g) ?? []).length
@@ -554,7 +578,7 @@ test('headlessRoot native sessions merge into matching sidelit sessions with chi
     { 'agy-11112222': turn('Run check', 'Done.') },
   )
 
-  const list = await createSessionService(() => [runner], {
+  const { sessions: list } = await createSessionService(() => [runner], {
     getNativeSessions: () => [
       {
         id: `nat-${attachedKey}`,
@@ -659,7 +683,7 @@ test('unowned sidelit sessions attribute via in-window shellLinks and transitive
     },
   )
 
-  const list = await createSessionService(() => [runner], {
+  const { sessions: list } = await createSessionService(() => [runner], {
     getArchivedSelfKeys: () => [archivedParentKey],
     getShellLinks: () => [
       {
@@ -717,4 +741,341 @@ test('unowned sidelit sessions attribute via in-window shellLinks and transitive
   assert.deepEqual([...byId.keys()].sort(), ['agy-a1b2c3d4', 'codex-b2c3d4e5'])
   assert.deepEqual(byId.get('agy-a1b2c3d4')?.parent, { selfKey: activeParentKey, via: 'shell' })
   assert.equal(byId.get('codex-b2c3d4e5')?.parent, undefined)
+})
+
+test('slow secondary environments do not block list() and settle to pending: null on resolve or reject', async () => {
+  const localDone = session('local-1', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } })
+  const wslDone = session('wsl-1', {
+    agent: 'agy',
+    cwd: '/mnt/d/repo',
+    lastTurn: { n: 1, startedAt: at(1), outcome: 'done', tools: 0 },
+  })
+  const localSource: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => ({ sessions: [localDone] }),
+    readEvents: async () => ({
+      events: [
+        { type: 'input', ts: at(0), turn: 1, text: 'Local prompt' },
+        { type: 'turn_end', ts: at(5), outcome: 'done' },
+      ],
+      nextSeq: 2,
+    }),
+  }
+
+  // Case 1: Slow secondary source resolves after sourceWaitMs.
+  let releaseWsl!: () => void
+  const wslGate = new Promise<void>((resolve) => {
+    releaseWsl = resolve
+  })
+  const slowResolveSource: SessionSource = {
+    env: 'wsl:Ubuntu-24.04',
+    read: async () => ({}),
+    list: async () => {
+      await wslGate
+      return { sessions: [wslDone] }
+    },
+    readEvents: async () => ({
+      events: [
+        { type: 'input', ts: at(1), turn: 1, text: 'WSL prompt' },
+        { type: 'turn_end', ts: at(6), outcome: 'done' },
+      ],
+      nextSeq: 2,
+    }),
+  }
+
+  const resolvingService = createSessionService(() => [localSource, slowResolveSource], {
+    sourceWaitMs: 40,
+    sourceStaleMs: 60_000,
+  })
+  const t0 = Date.now()
+  const first = await resolvingService.list()
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed < 250, `expected first list() to return near sourceWaitMs, took ${elapsed}ms`)
+  assert.deepEqual(
+    first.sessions.map((s) => s.id),
+    ['local-1'],
+  )
+  assert.deepEqual(first.pending, { envs: ['wsl:Ubuntu-24.04'] })
+
+  releaseWsl()
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const afterResolve = await resolvingService.list()
+  assert.equal(afterResolve.pending, null)
+  assert.deepEqual(afterResolve.sessions.map((s) => [s.id, s.env]).sort(), [
+    ['local-1', undefined],
+    ['wsl-1', 'wsl:Ubuntu-24.04'],
+  ])
+
+  // Case 2: Slow secondary source rejects (offline WSL distro) -> must NEVER remain stuck in pending.envs.
+  let rejectWsl!: (err: Error) => void
+  const rejectGate = new Promise<never>((_resolve, reject) => {
+    rejectWsl = reject
+  })
+  const slowRejectSource: SessionSource = {
+    env: 'wsl:Offline-24.04',
+    read: async () => ({}),
+    list: () => rejectGate,
+    readEvents: async () => ({ events: [], nextSeq: 0 }),
+  }
+
+  const rejectingService = createSessionService(() => [localSource, slowRejectSource], {
+    sourceWaitMs: 40,
+    sourceStaleMs: 60_000,
+  })
+  const beforeReject = await rejectingService.list()
+  assert.deepEqual(
+    beforeReject.sessions.map((s) => s.id),
+    ['local-1'],
+  )
+  assert.deepEqual(beforeReject.pending, { envs: ['wsl:Offline-24.04'] })
+
+  rejectWsl(new Error('WSL distro stopped'))
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  const afterReject = await rejectingService.list()
+  assert.equal(afterReject.pending, null)
+  assert.deepEqual(
+    afterReject.sessions.map((s) => s.id),
+    ['local-1'],
+  )
+})
+
+test('createSessionService prefers batch readTurns over N readEvents calls and falls back seamlessly when readTurns returns null', async () => {
+  const s1 = session('codex-1', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } })
+  const s2 = session('claude-2', {
+    agent: 'claude',
+    lastTurn: { n: 1, startedAt: at(2), outcome: 'done', tools: 1 },
+  })
+
+  // Batch readTurns path: 1 batch call, 0 readEvents calls, cached on subsequent list().
+  const batchCalls: string[][] = []
+  let eventCalls = 0
+  const batchSource: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => ({ sessions: [s1, s2] }),
+    readTurns: async (ids) => {
+      batchCalls.push([...ids])
+      return new Map([
+        ['codex-1', [{ n: 1, startedAt: at(0), endedAt: at(5), outcome: 'done', tools: 0, brief: 'Batch prompt 1' }]],
+        ['claude-2', [{ n: 1, startedAt: at(2), endedAt: at(8), outcome: 'done', tools: 1, brief: 'Batch prompt 2' }]],
+      ])
+    },
+    readEvents: async () => {
+      eventCalls += 1
+      return { events: [], nextSeq: 0 }
+    },
+  }
+
+  const batchService = createSessionService(() => [batchSource], { sourceStaleMs: 0 })
+  const first = await batchService.list()
+  assert.equal(first.pending, null)
+  assert.deepEqual(batchCalls, [['codex-1', 'claude-2']])
+  assert.equal(eventCalls, 0)
+  assert.deepEqual(
+    first.sessions.map((s) => [s.id, s.turns[0]?.brief]),
+    [
+      ['codex-1', 'Batch prompt 1'],
+      ['claude-2', 'Batch prompt 2'],
+    ],
+  )
+
+  await batchService.list()
+  assert.equal(batchCalls.length, 1, 'unchanged sessions must not re-invoke batch readTurns')
+  assert.equal(eventCalls, 0)
+
+  // Fallback path: readTurns returns null (< 0.6.5 CLI) -> falls back seamlessly to readEvents.
+  let fallbackReads = 0
+  const fallbackSource: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => ({ sessions: [s1, s2] }),
+    readTurns: async () => null,
+    readEvents: async (id) => {
+      fallbackReads += 1
+      return {
+        events: [
+          { type: 'input', ts: at(0), turn: 1, text: `Fallback ${id}` },
+          { type: 'turn_end', ts: at(5), outcome: 'done' },
+        ],
+        nextSeq: 2,
+      }
+    },
+  }
+
+  const fallbackResult = await createSessionService(() => [fallbackSource]).list()
+  assert.equal(fallbackReads, 2)
+  assert.deepEqual(
+    fallbackResult.sessions.map((s) => [s.id, s.turns[0]?.brief]),
+    [
+      ['codex-1', 'Fallback codex-1'],
+      ['claude-2', 'Fallback claude-2'],
+    ],
+  )
+
+  // Transient error path: readTurns throwing an error/timeout must NOT trigger N readEvents fallback spawns.
+  let errorFallbackReads = 0
+  const errorSource: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => ({ sessions: [s1, s2] }),
+    readTurns: async () => {
+      throw new Error('batch read timed out')
+    },
+    readEvents: async () => {
+      errorFallbackReads += 1
+      return { events: [], nextSeq: 0 }
+    },
+  }
+  const errorResult = await createSessionService(() => [errorSource]).list()
+  assert.equal(errorFallbackReads, 0, 'transient readTurns error must not fall back to N readEvents spawns')
+  assert.equal(errorResult.sessions.length, 2)
+})
+
+test('local source failure surfaces SessionListPayload.error and invalidate() clears sourceStaleMs cache immediately', async () => {
+  let failLocal = true
+  let listCalls = 0
+  const source: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => {
+      listCalls += 1
+      if (failLocal) throw new Error('sidelit CLI unavailable')
+      return {
+        sessions: [session('codex-ok', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } })],
+      }
+    },
+    readTurns: async () =>
+      new Map([['codex-ok', [{ n: 1, startedAt: at(0), endedAt: at(2), outcome: 'done', tools: 0, brief: 'Ok' }]]]),
+    readEvents: async () => ({ events: [], nextSeq: 0 }),
+  }
+
+  const service = createSessionService(() => [source], { sourceStaleMs: 60_000 })
+  const failed = await service.list()
+  assert.equal(failed.pending, null)
+  assert.equal(failed.error, 'sidelit CLI unavailable')
+  assert.deepEqual(failed.sessions, [])
+  assert.equal(listCalls, 1)
+
+  // Within sourceStaleMs, invalidate('local') forces an immediate refresh and clears error on recovery.
+  failLocal = false
+  service.invalidate('local')
+  const recovered = await service.list()
+  assert.equal(listCalls, 2)
+  assert.equal(recovered.error, undefined)
+  assert.deepEqual(
+    recovered.sessions.map((s) => s.id),
+    ['codex-ok'],
+  )
+
+  // Without invalidate(), a poll within sourceStaleMs reuses cached list without re-calling source.list().
+  await service.list()
+  assert.equal(listCalls, 2)
+})
+
+test('invalidate() while a source.list() is in-flight prevents stale pre-clean results from overwriting cache or blocking refresh', async () => {
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  let listCalls = 0
+  let currentSessions: ListedSession[] = [
+    session('codex-stale', { lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 } }),
+  ]
+
+  const source: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => {
+      listCalls += 1
+      if (listCalls === 1) {
+        const snapshot = [...currentSessions]
+        await firstGate
+        return { sessions: snapshot }
+      }
+      return { sessions: [...currentSessions] }
+    },
+    readTurns: async (ids) =>
+      new Map(
+        ids.map((id) => [id, [{ n: 1, startedAt: at(0), endedAt: at(2), outcome: 'done', tools: 0, brief: id }]]),
+      ),
+    readEvents: async () => ({ events: [], nextSeq: 0 }),
+  }
+
+  const service = createSessionService(() => [source], { sourceWaitMs: 30, sourceStaleMs: 60_000 })
+  // First list() times out waiting for the slow in-flight source.list() (call #1).
+  const initial = await service.list()
+  assert.equal(listCalls, 1)
+  assert.deepEqual(initial.pending, { envs: ['local'] })
+
+  // Live clean removes codex-stale and invalidates 'local' WHILE call #1 is still in flight.
+  currentSessions = [session('codex-fresh', { lastTurn: { n: 1, startedAt: at(5), outcome: 'done', tools: 0 } })]
+  service.invalidate('local')
+
+  // Now release the stale call #1; it MUST NOT overwrite state.items or stamp lastCompletedAt.
+  releaseFirst()
+  await new Promise((resolve) => setTimeout(resolve, 25))
+
+  const afterClean = await service.list()
+  assert.equal(listCalls, 2, 'post-invalidation list() must trigger a fresh refresh instead of trusting stale call #1')
+  assert.equal(afterClean.pending, null)
+  assert.deepEqual(
+    afterClean.sessions.map((s) => s.id),
+    ['codex-fresh'],
+  )
+})
+
+test('createSessionService reports history progress in pending, calls warmHistory, and caches selfKey in findSelfKey', async () => {
+  let listCalls = 0
+  let warmCalls = 0
+  let historyStatus: { ready: boolean; scanning: boolean; done: number; total: number } = {
+    ready: false,
+    scanning: true,
+    done: 3,
+    total: 10,
+  }
+  const source: SessionSource = {
+    env: 'local',
+    read: async () => ({}),
+    list: async () => {
+      listCalls += 1
+      return {
+        sessions: [
+          session('agy-1234abcd', {
+            agent: 'agy',
+            selfKey: 'aabbccdd11223344',
+            lastTurn: { n: 1, startedAt: at(0), outcome: 'done', tools: 0 },
+          }),
+        ],
+      }
+    },
+    readTurns: async () =>
+      new Map([['agy-1234abcd', [{ n: 1, startedAt: at(0), endedAt: at(2), outcome: 'done', tools: 0, brief: 'Hi' }]]]),
+    readEvents: async () => ({ events: [], nextSeq: 0 }),
+  }
+
+  const service = createSessionService(() => [source], {
+    sourceWaitMs: 30,
+    sourceStaleMs: 60_000,
+    warmHistory: () => {
+      warmCalls += 1
+    },
+    getHistoryStatus: () => historyStatus,
+  })
+
+  const first = await service.list()
+  assert.ok(warmCalls >= 1)
+  assert.deepEqual(first.pending, {
+    history: { ready: false, done: 3, total: 10 },
+    envs: [],
+  })
+
+  // findSelfKey reuses cached session selfKey without spawning another list().
+  const selfKey = await service.findSelfKey('agy-1234abcd', 'local')
+  assert.equal(selfKey, 'aabbccdd11223344')
+  assert.equal(listCalls, 1)
+
+  historyStatus = { ready: true, scanning: false, done: 10, total: 10 }
+  const settled = await service.list()
+  assert.equal(settled.pending, null)
 })

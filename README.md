@@ -6,7 +6,7 @@
 npx sidelit-web
 ```
 
-Requires Node.js `>= 24.3`. Bundles the first-party [`sidelit`](https://github.com/sidelit-dev/sidelit) engine out of the box with zero config, zero API keys, and zero third-party runtime dependencies — **Sessions**, **Usage**, **Environments** (Quotas & Doctor), and **Settings** all work immediately, with an optional 1-click **Cross-agent skill** installer in Settings for Claude Code, Codex, and Antigravity. Pass `--no-local-logs` to hard-disable local log reading at launch.
+Requires Node.js `>= 24.3`. Bundles the first-party [`sidelit`](https://github.com/sidelit-dev/sidelit) engine out of the box with zero config, zero API keys, and zero third-party runtime dependencies — **Sessions**, **Usage**, **Quotas**, and **Settings** (including **Doctor** and an optional 1-click **Cross-agent skill** installer for Claude Code, Codex, and Antigravity) all work immediately. Pass `--no-local-logs` to hard-disable local log reading at launch.
 
 ![sidelit-web multi-agent daily usage analytics](docs/preview-usage.png)
 
@@ -16,7 +16,7 @@ Requires Node.js `>= 24.3`. Bundles the first-party [`sidelit`](https://github.c
 
 - **Unified Usage Analytics**: Daily token, cache-savings, and API-equivalent USD breakdowns across Claude Code, Codex, and Antigravity (local + optional Windows WSL) in any IANA timezone — including archived and internal review sessions in totals while keeping the session list clean. CLI-reported costs take precedence; unpriced models are counted separately and never treated as `$0.00`.
 - **Read-Only 3-Column Workbench & Inline Live Sub-Session Cards**: Read the Main Conversation in the center stage—where referenced cross-agent collaboration sessions (`claude-xxxxxxxx`, `codex-xxxxxxxx`, `agy-xxxxxxxx`, and collaboration links) render deduplicated inline status cards with breathing live indicators, ticking elapsed time, accumulated USD cost once usage is reported, a fixed `300px` internal-scroll viewport with a live activity footer, and a `↗` jump into the right rail—while monitoring the pure cross-agent Collaboration Stream (built-in vendor subagents stay out of the stream while remaining counted in totals and drillable from Swarm Board), multi-depth worker/helper lineages, and live read-only **Swarm Board** (`GET /api/sessions/:id/swarm`) from `1280px` (zero `start`/`send`/`stop` session mutation).
-- **On-Demand Quotas & Doctor**: Zero-token quota windows, credits, and spend limits plus auth, sandbox, and CLI health checks with copyable fixes across local and WSL environments — probed lazily only when opening Environments or clicking Refresh.
+- **On-Demand Quotas & Doctor**: Zero-token quota windows, credits, and spend limits probed lazily only when opening **Quotas** or clicking Refresh, plus on-demand auth, sandbox, and CLI **Doctor** health checks with copyable fixes inside **Settings**.
 - **1-Click Skill Management & Safe Settings**: Install, update, or uninstall the bundled `sidelit` skill into Claude Code (`~/.claude/skills` / `$CLAUDE_CONFIG_DIR`) or Codex & Antigravity (`~/.agents/skills`) with optimistic stamp locking (`--expect-stamp`), edit `~/.sidelit/config.json`, preview-before-delete session pruning, light/dark themes, and built-in i18n (`en`, `zh-CN`; [add a language](AGENTS.md#adding-a-ui-language)).
 
 ## CLI Options

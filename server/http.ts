@@ -19,6 +19,7 @@ import {
   projectQuotaCache,
   projectQuotaReport,
   projectSwarmSnapshot,
+  sanitizeErrorMessage,
 } from './dto.ts'
 import { HttpError } from './errors.ts'
 import { publicIdOf, SESSION_ID_RE } from './identity.ts'
@@ -91,17 +92,23 @@ function sessionId(encoded: string): string {
 
 function mapTranscriptError(err: unknown): never {
   if (err instanceof HttpError) throw err
-  const message = err instanceof Error ? err.message : String(err)
+  const isFsError = !(err instanceof LocalLogsError) && typeof err === 'object' && err !== null && 'path' in err
   const code =
     err instanceof LocalLogsError
       ? err.code
       : typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string'
         ? err.code
         : undefined
+  const message = err instanceof Error ? err.message : String(err)
+  if (isFsError) {
+    if (code === 'ENOENT' || /ENOENT/i.test(message)) throw new HttpError(404, 'Transcript file not found.')
+    if (code === 'EACCES' || code === 'EPERM') throw new HttpError(403, 'Transcript file could not be read.')
+    throw new HttpError(502, 'Transcript file could not be read.')
+  }
   if (code === 'not_found') throw new HttpError(404, message)
   if (code === 'forbidden') throw new HttpError(403, message)
   if (code === 'bad_request') throw new HttpError(400, message)
-  if (/ENOENT/i.test(message)) throw new HttpError(404, message)
+  if (code === 'ENOENT' || /ENOENT/i.test(message)) throw new HttpError(404, 'Transcript file not found.')
   throw new HttpError(502, message)
 }
 
@@ -147,6 +154,10 @@ export function createAppServer({
     getNativeSessions: () => (localLogsEnabled() ? localLogs.getNativeSessions(enabledTargets()) : []),
     getArchivedSelfKeys: () => (localLogsEnabled() ? (localLogs.getArchivedSelfKeys?.(enabledTargets()) ?? []) : []),
     getShellLinks: () => (localLogsEnabled() ? (localLogs.getShellLinks?.(enabledTargets()) ?? []) : []),
+    getHistoryStatus: () => (localLogsEnabled() ? (localLogs.getHistoryStatus?.(enabledTargets()) ?? null) : null),
+    warmHistory: () => {
+      if (localLogsEnabled()) localLogs.warm?.(enabledTargets())
+    },
   })
   const capabilities = (settings: WebSettings = readSettings().settings): Capabilities => ({
     localLogs: disableLocalLogs ? 'locked' : settings.localLogs ? 'on' : 'off',
@@ -183,9 +194,8 @@ export function createAppServer({
     let targetId = id
     if (!targetId.startsWith('nat-')) {
       if (!targetId.startsWith('agy-')) return null
-      const { sessions: listed } = await sourceOf(envParam).list(500)
-      const matched = Array.isArray(listed) ? listed.find((s) => s.id === id) : undefined
-      const selfKey = typeof matched?.selfKey === 'string' ? matched.selfKey : ''
+      const source = sourceOf(envParam)
+      const selfKey = await sessions.findSelfKey(id, source.env)
       if (!selfKey) return null
       const nativeEnv = envParam && envParam !== 'local' ? envParam : ''
       targetId = publicIdOf('agy', nativeEnv, selfKey)
@@ -237,6 +247,7 @@ export function createAppServer({
       const usagePayload = await localLogs.getUsage(refresh, enabledTargets())
       return {
         ...usagePayload,
+        ...(usagePayload.error ? { error: sanitizeErrorMessage(usagePayload.error) } : {}),
         snapshot: usagePayload.snapshot
           ? { ...usagePayload.snapshot, sessions: [], archivedSelfKeys: undefined, shellLinks: undefined }
           : null,
@@ -272,14 +283,16 @@ export function createAppServer({
         : []
       return { checks: projected, checkedAt: new Date().toISOString() }
     },
-    'POST /api/clean': ({ body: { days = 30, dryRun = true, confirm } }) => {
+    'POST /api/clean': async ({ body: { days = 30, dryRun = true, confirm } }) => {
       if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > MAX_CLEAN_DAYS) {
         throw new HttpError(400, `days must be an integer between 1 and ${MAX_CLEAN_DAYS}.`)
       }
       if (dryRun === false && confirm !== true) {
         throw new HttpError(400, 'Live clean requires { "dryRun": false, "confirm": true }.')
       }
-      return runner.clean({ days, dryRun: dryRun !== false })
+      const report = await runner.clean({ days, dryRun: dryRun !== false })
+      if (dryRun === false) sessions.invalidate('local')
+      return report
     },
     'GET /api/core-config': () => readCoreConfig(runner),
     'PUT /api/core-config': ({ body }) => writeCoreConfig(runner, body),
@@ -349,14 +362,18 @@ export function createAppServer({
         res.destroy()
         return
       }
-      const status = err instanceof HttpError ? err.status : 500
-      const message = err instanceof Error ? err.message : String(err)
+      const isHttp = err instanceof HttpError
+      const status = isHttp ? err.status : 500
+      const message = isHttp ? sanitizeErrorMessage(err.message) : 'Internal server error.'
       sendJson(res, status, { ok: false, error: message })
     })
   })
 
   return {
     server,
+    warm(): void {
+      sessions.warm()
+    },
     /** Binds strictly to 127.0.0.1. `port` 0 picks a free one. */
     start(port = 0): Promise<{ port: number; url: string }> {
       return new Promise((resolve, reject) => {

@@ -1,7 +1,7 @@
 // Which page is open and what is selected on it, mirrored in the URL so that links and reloads lead back.
 import { useCallback, useState } from 'react'
 
-const PAGES = ['sessions', 'usage', 'environments', 'settings'] as const
+const PAGES = ['sessions', 'usage', 'quotas', 'settings'] as const
 export type TabId = (typeof PAGES)[number]
 
 interface Place {
@@ -12,8 +12,10 @@ interface Place {
 
 function placeInUrl(): Place {
   const params = new URLSearchParams(window.location.search)
+  const rawTab = params.get('tab')
+  const normalized = rawTab === 'environments' ? 'quotas' : rawTab
   return {
-    tab: PAGES.find((page) => page === params.get('tab')) ?? 'sessions',
+    tab: PAGES.find((page) => page === normalized) ?? 'sessions',
     selectedKey: params.get('select'),
   }
 }

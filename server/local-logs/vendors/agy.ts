@@ -38,6 +38,7 @@ import {
   summarizeArgs,
   withSqliteCopy,
 } from '../decode.ts'
+import { isDirInsideRoots, isPathInsideRoots } from '../paths.ts'
 
 const MAX_SWARM_POSTS = 2000
 const PBTXT_ARCHIVED = /\barchived\s*:\s*true\b/i
@@ -50,6 +51,24 @@ const AGY_NOISY_SYSTEM_PREFIXES = [
   '[swarm] swarm_wait ends the turn',
   '[BROWSER_HOST_FACTS',
 ] as const
+
+function isRegularNonSymlinkFile(filePath: string): boolean {
+  try {
+    const stat = fs.lstatSync(filePath)
+    return !stat.isSymbolicLink() && stat.isFile()
+  } catch {
+    return false
+  }
+}
+
+export function isRegularDirectory(dirPath: string): boolean {
+  try {
+    const stat = fs.lstatSync(dirPath)
+    return !stat.isSymbolicLink() && stat.isDirectory()
+  } catch {
+    return false
+  }
+}
 
 /** Decodes Antigravity `workspace_uris` (`["file:///d%3A/..."]` or string) into a clean OS path. */
 export function decodeWorkspaceUri(raw: unknown): string {
@@ -77,19 +96,39 @@ export function decodeWorkspaceUri(raw: unknown): string {
   }
 }
 
-export function listAgyTranscripts(rootDir: string): string[] {
+export function listAgyTranscriptEntries(
+  rootDir: string,
+  onDirError?: (dir: string) => void,
+): Array<{ filePath: string; fp: FileFingerprint }> {
+  if (!isRegularDirectory(rootDir)) return []
+  const allowed = [{ dir: rootDir }]
   const brainDir = path.join(rootDir, 'brain')
+  if (!isRegularDirectory(brainDir) || !isDirInsideRoots(brainDir, allowed)) return []
   let entries: fs.Dirent[]
   try {
     entries = fs.readdirSync(brainDir, { withFileTypes: true })
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') onDirError?.(brainDir)
     return []
   }
-  const files: string[] = []
+  const files: Array<{ filePath: string; fp: FileFingerprint }> = []
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
-    const transcript = path.join(brainDir, entry.name, '.system_generated', 'logs', 'transcript.jsonl')
-    if (statFile(transcript)) files.push(transcript)
+    const convDir = path.join(brainDir, entry.name)
+    const sysDir = path.join(convDir, '.system_generated')
+    const logsDir = path.join(sysDir, 'logs')
+    const transcript = path.join(logsDir, 'transcript.jsonl')
+    if (
+      !isRegularDirectory(convDir) ||
+      !isRegularDirectory(sysDir) ||
+      !isRegularDirectory(logsDir) ||
+      !isRegularNonSymlinkFile(transcript) ||
+      !isPathInsideRoots(transcript, allowed)
+    ) {
+      continue
+    }
+    const fp = statFile(transcript)
+    if (fp) files.push({ filePath: transcript, fp })
   }
   return files
 }
@@ -183,9 +222,10 @@ export function parseAgyTranscriptFile(
 
   const swarmDir = path.resolve(path.dirname(filePath), '..', 'swarm')
   const hasSwarm =
-    statFile(path.join(swarmDir, 'swarm.json')) !== null ||
-    statFile(path.join(swarmDir, 'members.json')) !== null ||
-    statFile(path.join(swarmDir, 'board.jsonl')) !== null
+    isRegularDirectory(swarmDir) &&
+    (isRegularNonSymlinkFile(path.join(swarmDir, 'swarm.json')) ||
+      isRegularNonSymlinkFile(path.join(swarmDir, 'members.json')) ||
+      isRegularNonSymlinkFile(path.join(swarmDir, 'board.jsonl')))
 
   const conversation: StoredConversation | null =
     createdAtMs !== null &&
@@ -222,7 +262,10 @@ export function parseAgyTranscriptFile(
 /** Stats `annotations/*.pbtxt` without reading contents so unchanged directories skip disk reads completely. */
 export function scanAgyAnnotationsMeta(
   annDir: string,
+  rootDir?: string,
 ): { fp: FileFingerprint; files: Array<{ name: string; full: string }> } | null {
+  const allowed = rootDir ? [{ dir: rootDir }] : null
+  if (!isRegularDirectory(annDir) || (allowed && !isDirInsideRoots(annDir, allowed))) return null
   let entries: fs.Dirent[]
   try {
     entries = fs.readdirSync(annDir, { withFileTypes: true })
@@ -235,6 +278,7 @@ export function scanAgyAnnotationsMeta(
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.pbtxt')) continue
     const full = path.join(annDir, entry.name)
+    if (!isRegularNonSymlinkFile(full) || (allowed && !isPathInsideRoots(full, allowed))) continue
     const fp = statFile(full)
     if (!fp) continue
     files.push({ name: entry.name, full })
@@ -245,9 +289,15 @@ export function scanAgyAnnotationsMeta(
   return { fp: { mtimeMs: maxMtime, size: aggSize }, files }
 }
 
-export function parseAgyAnnotationsFiles(files: Array<{ name: string; full: string }>, env: string): StoredMetaTitle[] {
+export function parseAgyAnnotationsFiles(
+  files: Array<{ name: string; full: string }>,
+  env: string,
+  rootDir?: string,
+): StoredMetaTitle[] {
+  const allowed = rootDir ? [{ dir: rootDir }] : null
   const out: StoredMetaTitle[] = []
   for (const { name, full } of files) {
+    if (!isRegularNonSymlinkFile(full) || (allowed && !isPathInsideRoots(full, allowed))) continue
     const text = readTextOrZst(full)
     if (!text) continue
     const convId = name.slice(0, -'.pbtxt'.length).trim()
@@ -272,7 +322,10 @@ export function parseAgyAnnotationsFiles(files: Array<{ name: string; full: stri
 
 export function scanAgyChildrenMeta(
   brainDir: string,
+  rootDir?: string,
 ): { fp: FileFingerprint; files: Array<{ parentId: string; kind: 'swarm' | 'subagent'; filePath: string }> } | null {
+  const allowed = rootDir ? [{ dir: rootDir }] : null
+  if (!isRegularDirectory(brainDir) || (allowed && !isDirInsideRoots(brainDir, allowed))) return null
   let convDirs: fs.Dirent[]
   try {
     convDirs = fs.readdirSync(brainDir, { withFileTypes: true })
@@ -284,19 +337,29 @@ export function scanAgyChildrenMeta(
   let aggSize = 0
   for (const dir of convDirs) {
     if (!dir.isDirectory()) continue
-    const sysDir = path.join(brainDir, dir.name, '.system_generated')
-    const membersPath = path.join(sysDir, 'swarm', 'members.json')
-    const membersFp = statFile(membersPath)
+    const convDir = path.join(brainDir, dir.name)
+    const sysDir = path.join(convDir, '.system_generated')
+    if (!isRegularDirectory(convDir) || !isRegularDirectory(sysDir)) continue
+    const swarmDir = path.join(sysDir, 'swarm')
+    const membersPath = path.join(swarmDir, 'members.json')
+    const membersFp =
+      isRegularDirectory(swarmDir) &&
+      isRegularNonSymlinkFile(membersPath) &&
+      (!allowed || isPathInsideRoots(membersPath, allowed))
+        ? statFile(membersPath)
+        : null
     if (membersFp) {
       files.push({ parentId: dir.name, kind: 'swarm', filePath: membersPath })
       if (membersFp.mtimeMs > maxMtime) maxMtime = membersFp.mtimeMs
       aggSize += membersFp.size + 1
     }
     const subDir = path.join(sysDir, 'subagents')
+    if (!isRegularDirectory(subDir)) continue
     try {
       for (const entry of fs.readdirSync(subDir, { withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.endsWith('.json')) continue
         const full = path.join(subDir, entry.name)
+        if (!isRegularNonSymlinkFile(full) || (allowed && !isPathInsideRoots(full, allowed))) continue
         const fp = statFile(full)
         if (!fp) continue
         files.push({ parentId: dir.name, kind: 'subagent', filePath: full })
@@ -314,9 +377,12 @@ export function scanAgyChildrenMeta(
 export function parseAgyChildrenFiles(
   files: Array<{ parentId: string; kind: 'swarm' | 'subagent'; filePath: string }>,
   env: string,
+  rootDir?: string,
 ): StoredMetaTitle[] {
+  const allowed = rootDir ? [{ dir: rootDir }] : null
   const byKey = new Map<string, StoredMetaTitle>()
   for (const item of files) {
+    if (!isRegularNonSymlinkFile(item.filePath) || (allowed && !isPathInsideRoots(item.filePath, allowed))) continue
     const text = readTextOrZst(item.filePath)
     if (!text) continue
     let parsed: unknown
@@ -370,7 +436,7 @@ export function parseAgyMetaDb(
 ): StoredMetaTitle[] | null {
   return withSqliteCopy(
     dbPath,
-    'sidelit-logs-db-',
+    'sidelit-logs-tmp-',
     (db) => {
       const byKey = new Map<string, StoredMetaTitle>()
       let rows: Array<Record<string, unknown>>
@@ -454,10 +520,11 @@ export function parseAgyMetaDb(
       return [...byKey.values()]
     },
     (kind, err) => {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code || 'read_error'
       warnings.push(
         kind === 'oversized'
           ? `Skipped oversized Antigravity titles DB (${rootLabel}).`
-          : `Skipped Antigravity metadata DB (${rootLabel}): ${err instanceof Error ? err.message : String(err)}`,
+          : `Skipped Antigravity metadata DB (${rootLabel}): ${code}`,
       )
     },
   )
@@ -700,7 +767,7 @@ export function parseAgyTranscript(content: string, nowMs: number, liveHint: boo
 }
 
 function parseSwarmPlan(filePath: string): SwarmPlan | undefined {
-  if (!fs.existsSync(filePath)) return undefined
+  if (!isRegularNonSymlinkFile(filePath)) return undefined
   let raw: unknown
   try {
     raw = JSON.parse(readLogText(filePath))
@@ -741,7 +808,7 @@ function parseSwarmPlan(filePath: string): SwarmPlan | undefined {
 }
 
 function parseSwarmMembers(filePath: string): { title?: string; members: SwarmMember[] } {
-  if (!fs.existsSync(filePath)) return { members: [] }
+  if (!isRegularNonSymlinkFile(filePath)) return { members: [] }
   let raw: unknown
   try {
     raw = JSON.parse(readLogText(filePath))
@@ -789,7 +856,7 @@ function parseSwarmMembers(filePath: string): { title?: string; members: SwarmMe
 }
 
 function parseSwarmBoard(filePath: string): SwarmPost[] {
-  if (!fs.existsSync(filePath)) return []
+  if (!isRegularNonSymlinkFile(filePath)) return []
   let content: string
   try {
     content = readLogText(filePath)
@@ -830,10 +897,17 @@ function parseSwarmBoard(filePath: string): SwarmPost[] {
 }
 
 /** Reads an Antigravity `.system_generated/swarm/` directory, hashing all conversation UUIDs. */
-export function readAgySwarmDir(swarmDir: string): SwarmSnapshot | null {
-  const plan = parseSwarmPlan(path.join(swarmDir, 'plan.json'))
-  const { title, members } = parseSwarmMembers(path.join(swarmDir, 'members.json'))
-  const posts = parseSwarmBoard(path.join(swarmDir, 'board.jsonl'))
+export function readAgySwarmDir(swarmDir: string, rootDir?: string): SwarmSnapshot | null {
+  const allowed = rootDir ? [{ dir: rootDir }] : null
+  if (!isRegularDirectory(swarmDir) || (allowed && !isDirInsideRoots(swarmDir, allowed))) return null
+  const canRead = (filePath: string): boolean =>
+    isRegularNonSymlinkFile(filePath) && (!allowed || isPathInsideRoots(filePath, allowed))
+  const planPath = path.join(swarmDir, 'plan.json')
+  const membersPath = path.join(swarmDir, 'members.json')
+  const boardPath = path.join(swarmDir, 'board.jsonl')
+  const plan = canRead(planPath) ? parseSwarmPlan(planPath) : undefined
+  const { title, members } = canRead(membersPath) ? parseSwarmMembers(membersPath) : { members: [] }
+  const posts = canRead(boardPath) ? parseSwarmBoard(boardPath) : []
   if (!plan && members.length === 0 && posts.length === 0 && !title) return null
   return {
     ...(title ? { title } : {}),

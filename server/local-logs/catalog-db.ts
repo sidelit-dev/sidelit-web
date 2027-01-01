@@ -4,9 +4,11 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Agent, Usage } from '../../shared/contract.ts'
 import type { PriceTier, UsageBucket } from '../../shared/local-logs.ts'
+import { codexStateFileKey } from './decode.ts'
 
 export const CATALOG_PARSER_VERSION = 3
-const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 2
+export const CODEX_SCRUB_APP_ID = 2
 
 export interface FileRow {
   fileKey: string
@@ -215,6 +217,7 @@ function createSchema(db: DatabaseSync): void {
     CREATE INDEX idx_meta_titles_self ON meta_titles(self_key);
 
     PRAGMA user_version = ${SCHEMA_VERSION};
+    PRAGMA application_id = ${CODEX_SCRUB_APP_ID};
   `)
 }
 
@@ -254,8 +257,69 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
   }
 
   const versionRow = db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined
-  if ((versionRow?.user_version ?? 0) !== SCHEMA_VERSION) {
+  const currentVersion = versionRow?.user_version ?? 0
+  if (currentVersion !== SCHEMA_VERSION) {
     resetDatabase(db)
+  } else {
+    const codexSqliteRows = db
+      .prepare(
+        "SELECT rowid, file_key, length(cast(file_key as blob)) AS byte_len, env, file_path FROM files WHERE agent = 'codex' AND lower(file_path) LIKE '%.sqlite'",
+      )
+      .all() as Array<{ rowid: number; file_key: string; byte_len: number; env: string; file_path: string }>
+    const legacyRowIds = codexSqliteRows
+      .filter((r) => r.byte_len !== 24 || r.file_key !== codexStateFileKey(r.env, r.file_path))
+      .map((r) => r.rowid)
+    const orphanRow = db
+      .prepare(
+        "SELECT EXISTS(SELECT 1 FROM meta_titles WHERE agent = 'codex' AND file_key NOT IN (SELECT file_key FROM files WHERE agent = 'codex')) AS has_orphan",
+      )
+      .get() as { has_orphan?: number } | undefined
+    const hasOrphanMeta = (orphanRow?.has_orphan ?? 0) !== 0
+    const appRow = db.prepare('PRAGMA application_id').get() as { application_id?: number } | undefined
+    let appId = appRow?.application_id ?? 0
+    if (legacyRowIds.length > 0 || hasOrphanMeta || appId < 1) {
+      let inTx = false
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        inTx = true
+        const delFile = db.prepare('DELETE FROM files WHERE rowid = ?')
+        for (const rowid of legacyRowIds) {
+          delFile.run(rowid)
+        }
+        db.exec(
+          "DELETE FROM meta_titles WHERE agent = 'codex' AND file_key NOT IN (SELECT file_key FROM files WHERE agent = 'codex')",
+        )
+        db.exec('COMMIT')
+        inTx = false
+        db.exec('PRAGMA application_id = 1')
+        appId = 1
+      } catch {
+        if (inTx) {
+          try {
+            db.exec('ROLLBACK')
+          } catch {
+            // Ignore rollback errors after contention.
+          }
+        }
+      }
+    }
+    if (appId === 1) {
+      if (isMemory) {
+        db.exec('PRAGMA application_id = 2')
+      } else {
+        try {
+          db.exec('VACUUM')
+          const ckpt = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as
+            | { busy?: number; log?: number }
+            | undefined
+          if ((ckpt?.busy ?? 0) === 0 && (ckpt?.log ?? 0) <= 0) {
+            db.exec('PRAGMA application_id = 2')
+          }
+        } catch {
+          // Retry VACUUM on next uncontended open without failing the scan.
+        }
+      }
+    }
   }
 
   const deleteFileChildren = (fileKey: string): void => {
@@ -691,6 +755,38 @@ export function openCatalogDb(catalogPath: string | null): CatalogDb {
         // Ignore close errors.
       }
     },
+  }
+}
+
+/** Opens the private SQLite catalog read-only to resolve one `publicId` without acquiring write locks or running migrations. */
+export function lookupCatalogTranscriptTarget(catalogPath: string | null, publicId: string): TranscriptTarget | null {
+  if (!catalogPath) return null
+  assertNotSymlink(path.dirname(catalogPath))
+  assertNotSymlink(catalogPath)
+  if (!fs.existsSync(catalogPath)) return null
+  const db = new DatabaseSync(catalogPath, { readOnly: true })
+  try {
+    db.exec('PRAGMA busy_timeout = 3000')
+    const row = db
+      .prepare(
+        'SELECT public_id, agent, env, file_path, last_turn_open, updated_at_ms FROM conversations WHERE public_id = ?',
+      )
+      .get(publicId) as Record<string, unknown> | undefined
+    if (!row) return null
+    return {
+      publicId: String(row.public_id),
+      agent: row.agent as Agent,
+      env: String(row.env ?? ''),
+      filePath: String(row.file_path),
+      lastTurnOpen: Number(row.last_turn_open ?? 0) === 1,
+      updatedAtMs: Number(row.updated_at_ms ?? 0),
+    }
+  } finally {
+    try {
+      db.close()
+    } catch {
+      // Ignore close errors.
+    }
   }
 }
 

@@ -1,8 +1,14 @@
 // Child-process stdio entrypoint for local-logs catalog scanning and lazy single-file transcript reading.
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { AGENTS, type Agent, type WslTarget } from '../../shared/contract.ts'
-import { LOCAL_LOGS_PROTOCOL_VERSION, type LocalLogsRequest, type LocalLogsResponse } from '../../shared/local-logs.ts'
+import {
+  LOCAL_LOGS_PROTOCOL_VERSION,
+  type LocalLogsRequest,
+  type LocalLogsResponse,
+  type LocalLogsStreamFrame,
+} from '../../shared/local-logs.ts'
 import { LocalLogsError } from './errors.ts'
 import { scanLocalLogs } from './scanner.ts'
 import { readNativeSwarm, readNativeTranscript } from './transcripts.ts'
@@ -74,8 +80,38 @@ function parseRequest(raw: unknown): { ok: true; request: LocalLogsRequest } | {
   return { ok: false, error: `Unsupported request op: ${String(raw.op)}.` }
 }
 
+const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4))
+const MAX_EAGAIN_RETRIES = 250
+
+/** Writes one NDJSON line synchronously to stdout fd 1 so Windows pipes flush immediately during synchronous scans. */
+function writeStdoutLineSync(line: string): void {
+  const buf = Buffer.from(`${line}\n`, 'utf8')
+  let offset = 0
+  let retries = 0
+  while (offset < buf.length) {
+    try {
+      const written = fs.writeSync(1, buf, offset, buf.length - offset)
+      if (written <= 0) break
+      offset += written
+      retries = 0
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'EAGAIN' && retries < MAX_EAGAIN_RETRIES) {
+        retries += 1
+        Atomics.wait(SLEEP_ARR, 0, 0, 2)
+        continue
+      }
+      if (code === 'EPIPE' || code === 'EOF' || code === 'EAGAIN') return
+      throw err
+    }
+  }
+}
+
 /** Validates and executes one LocalLogsRequest, always returning a versioned LocalLogsResponse. */
-export function handleLocalLogsRequest(raw: unknown): LocalLogsResponse {
+export function handleLocalLogsRequest(
+  raw: unknown,
+  options: { onFrame?: (frame: LocalLogsStreamFrame) => void } = {},
+): LocalLogsResponse {
   const parsed = parseRequest(raw)
   if (!parsed.ok) {
     return { version: LOCAL_LOGS_PROTOCOL_VERSION, ok: false, error: parsed.error, code: 'bad_request' }
@@ -87,7 +123,7 @@ export function handleLocalLogsRequest(raw: unknown): LocalLogsResponse {
         version: LOCAL_LOGS_PROTOCOL_VERSION,
         ok: true,
         op: 'scan',
-        data: scanLocalLogs({ wslTargets: req.wslTargets, budgetMs: req.budgetMs }),
+        data: scanLocalLogs({ wslTargets: req.wslTargets, budgetMs: req.budgetMs, onFrame: options.onFrame }),
       }
     }
     if (req.op === 'swarm') {
@@ -105,12 +141,18 @@ export function handleLocalLogsRequest(raw: unknown): LocalLogsResponse {
       data: readNativeTranscript(req.publicId, { wslTargets: req.wslTargets }),
     }
   } catch (err) {
-    const code = err instanceof LocalLogsError ? err.code : undefined
+    if (err instanceof LocalLogsError) {
+      return {
+        version: LOCAL_LOGS_PROTOCOL_VERSION,
+        ok: false,
+        error: err.message,
+        code: err.code,
+      }
+    }
     return {
       version: LOCAL_LOGS_PROTOCOL_VERSION,
       ok: false,
-      error: err instanceof Error ? err.message : String(err),
-      ...(code ? { code } : {}),
+      error: 'Local-logs operation failed.',
     }
   }
 }
@@ -123,16 +165,18 @@ async function runStdio(): Promise<void> {
   }
   let response: LocalLogsResponse
   try {
-    response = handleLocalLogsRequest(JSON.parse(chunks.join('').trim()))
-  } catch (err) {
+    response = handleLocalLogsRequest(JSON.parse(chunks.join('').trim()), {
+      onFrame: (frame) => writeStdoutLineSync(JSON.stringify(frame)),
+    })
+  } catch {
     response = {
       version: LOCAL_LOGS_PROTOCOL_VERSION,
       ok: false,
-      error: `Invalid JSON request: ${err instanceof Error ? err.message : String(err)}`,
+      error: 'Invalid JSON request.',
       code: 'bad_request',
     }
   }
-  process.stdout.write(`${JSON.stringify(response)}\n`)
+  writeStdoutLineSync(JSON.stringify(response))
 }
 
 function isMainEntry(): boolean {
@@ -145,11 +189,10 @@ function isMainEntry(): boolean {
 
 if (isMainEntry()) {
   runStdio().catch((err: unknown) => {
-    const response: LocalLogsResponse = {
-      version: LOCAL_LOGS_PROTOCOL_VERSION,
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    }
-    process.stdout.write(`${JSON.stringify(response)}\n`)
+    const response: LocalLogsResponse =
+      err instanceof LocalLogsError
+        ? { version: LOCAL_LOGS_PROTOCOL_VERSION, ok: false, error: err.message, code: err.code }
+        : { version: LOCAL_LOGS_PROTOCOL_VERSION, ok: false, error: 'Local-logs operation failed.' }
+    writeStdoutLineSync(JSON.stringify(response))
   })
 }

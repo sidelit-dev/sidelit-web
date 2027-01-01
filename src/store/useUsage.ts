@@ -1,6 +1,6 @@
-// Usage analytics state: fetches /api/usage through api.ts with non-blocking scan polling and sidelit fallback.
+// Usage analytics state: fetches /api/usage lazily when Usage is active, with non-blocking scan polling and sidelit fallback.
 import type { Agent, Session, UsageApiPayload, WslTarget } from '@shared/contract.ts'
-import type { AgentCoverage } from '@shared/local-logs.ts'
+import type { AgentCoverage, UsageBucket } from '@shared/local-logs.ts'
 import {
   bucketsFromSessions,
   formatDateInTimeZone,
@@ -16,11 +16,29 @@ const TIMEZONE_STORAGE_KEY = 'sidelit-web.usage.timeZone'
 const TIMEFRAME_STORAGE_KEY = 'sidelit-web.usage.timeframe'
 const ROLLOVER_POLL_MS = 60_000
 const SCAN_POLL_MS = 2_500
+const EMPTY_BUCKETS: UsageBucket[] = []
+const EMPTY_TOTALS: UsageRollup['totals'] = {
+  inputTokens: 0,
+  freshInputTokens: 0,
+  cachedInputTokens: 0,
+  cacheWriteInputTokens: 0,
+  cacheWrite1hInputTokens: 0,
+  outputTokens: 0,
+  totalTokens: 0,
+  requests: 0,
+  unpricedRequests: 0,
+  usd: 0,
+  uncachedUsd: 0,
+  cacheSavingsUsd: 0,
+  activeDays: 0,
+}
 
 /** `0` selects all available dates; `7` and `30` select contiguous calendar windows ending today. */
 export type UsageTimeframe = 7 | 30 | 0
 
 export interface UseUsageOptions {
+  /** True only while the Usage tab is open, avoiding eager startup fetches and background aggregation. */
+  active: boolean
   localLogsEnabled: boolean
   sessions: readonly Session[]
   wslDistros?: readonly WslTarget[]
@@ -54,7 +72,7 @@ function detectLocalTimeZone(): string {
   }
 }
 
-export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOptions) {
+export function useUsage({ active, localLogsEnabled, sessions, wslDistros }: UseUsageOptions) {
   const [payload, setPayload] = useState<UsageApiPayload | null>(null)
   const [loading, setLoading] = useState(false)
   const [clientError, setClientError] = useState<string | null>(null)
@@ -64,6 +82,8 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
   const localTimeZone = useMemo(() => detectLocalTimeZone(), [])
   const requestId = useRef(0)
   const foregroundId = useRef(0)
+  const payloadRef = useRef<UsageApiPayload | null>(null)
+  payloadRef.current = payload
   const wslKey = useMemo(
     () =>
       (wslDistros ?? [])
@@ -95,7 +115,7 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
 
   const load = useCallback(
     async (refresh = false, quiet = false) => {
-      if (!localLogsEnabled) return
+      if (!active || !localLogsEnabled) return
       const current = ++requestId.current
       const fg = quiet ? 0 : ++foregroundId.current
       if (!quiet) {
@@ -116,31 +136,37 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
         if (!quiet && fg === foregroundId.current) setLoading(false)
       }
     },
-    [localLogsEnabled],
+    [active, localLogsEnabled],
   )
 
   useEffect(() => {
     if (!localLogsEnabled) {
       requestId.current += 1
       foregroundId.current += 1
+      payloadRef.current = null
       setPayload(null)
       setClientError(null)
       setLoading(false)
       prevWslKey.current = wslKey
       return
     }
+    let invalidated = false
     if (prevWslKey.current !== wslKey) {
       prevWslKey.current = wslKey
+      requestId.current += 1
+      payloadRef.current = null
       setPayload(null)
+      invalidated = true
     }
-    void load(false, false)
-  }, [localLogsEnabled, wslKey, load])
+    if (!active) return
+    void load(false, !invalidated && payloadRef.current !== null)
+  }, [active, localLogsEnabled, wslKey, load])
 
   const scanning = localLogsEnabled && payload?.scanning === true
 
-  // Gently poll while the server's background local-log scan is in progress, refreshing immediately on tab return.
+  // Gently poll while the Usage tab is active and a background local-log scan is in progress.
   useEffect(() => {
-    if (!scanning) return
+    if (!active || !scanning) return
     const pollIfVisible = () => {
       if (document.visibilityState === 'visible') void load(false, true)
     }
@@ -150,18 +176,20 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
       clearInterval(id)
       document.removeEventListener('visibilitychange', pollIfVisible)
     }
-  }, [scanning, load])
+  }, [active, scanning, load])
 
   const requestedTimeZone = timeZoneSelection === 'auto' ? localTimeZone : timeZoneSelection
 
-  // Advance the 7D/30D window automatically when a long-lived tab crosses local or selected-zone midnight.
+  // Advance the 7D/30D window automatically when an active Usage tab crosses local or selected-zone midnight.
   useEffect(() => {
+    if (!active) return
     const checkRollover = () => {
       const now = Date.now()
       setNowMs((prev) =>
         formatDateInTimeZone(now, requestedTimeZone) === formatDateInTimeZone(prev, requestedTimeZone) ? prev : now,
       )
     }
+    checkRollover()
     const onVisibility = () => {
       if (document.visibilityState === 'visible') checkRollover()
     }
@@ -171,13 +199,20 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
       clearInterval(id)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [requestedTimeZone])
+  }, [active, requestedTimeZone])
 
-  const sessionBuckets = useMemo(() => bucketsFromSessions(sessions), [sessions])
   const snapshot = localLogsEnabled ? (payload?.snapshot ?? null) : null
-  const awaitingFirstScan = localLogsEnabled && snapshot === null && (loading || scanning)
+  const awaitingFirstScan =
+    localLogsEnabled &&
+    snapshot === null &&
+    (loading || scanning || (active && payload === null && clientError === null))
   const usingLocalLogs = localLogsEnabled && snapshot !== null
-  const buckets = usingLocalLogs ? snapshot.buckets : awaitingFirstScan ? [] : sessionBuckets
+  const needsSessionBuckets = active && !usingLocalLogs && !awaitingFirstScan
+  const sessionBuckets = useMemo(
+    () => (needsSessionBuckets ? bucketsFromSessions(sessions) : EMPTY_BUCKETS),
+    [needsSessionBuckets, sessions],
+  )
+  const buckets = usingLocalLogs ? snapshot.buckets : awaitingFirstScan ? EMPTY_BUCKETS : sessionBuckets
   const source: 'local-logs' | 'sidelit' = usingLocalLogs || awaitingFirstScan ? 'local-logs' : 'sidelit'
   const measurement: UsageMeasurement = usingLocalLogs || awaitingFirstScan ? 'requests' : 'turns'
   const scannedAt = usingLocalLogs ? snapshot.scannedAt : null
@@ -186,16 +221,24 @@ export function useUsage({ localLogsEnabled, sessions, wslDistros }: UseUsageOpt
   const warnings = usingLocalLogs ? (snapshot.warnings ?? []) : []
   const error = clientError ?? (localLogsEnabled ? (payload?.error ?? null) : null)
 
-  const rollup: UsageRollup = useMemo(
-    () =>
-      rollupUsage(buckets, {
+  const rollup: UsageRollup = useMemo(() => {
+    if (!active) {
+      return {
         timeZone: requestedTimeZone,
-        days: timeframe > 0 ? timeframe : undefined,
-        nowMs,
         measurement,
-      }),
-    [buckets, requestedTimeZone, timeframe, nowMs, measurement],
-  )
+        daily: [],
+        byAgent: [],
+        byModel: [],
+        totals: EMPTY_TOTALS,
+      }
+    }
+    return rollupUsage(buckets, {
+      timeZone: requestedTimeZone,
+      days: timeframe > 0 ? timeframe : undefined,
+      nowMs,
+      measurement,
+    })
+  }, [active, buckets, requestedTimeZone, timeframe, nowMs, measurement])
 
   return {
     localLogsEnabled,

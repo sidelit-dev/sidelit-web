@@ -43,15 +43,17 @@ function EmptyState({
       )}
       <div className="mt-1 flex flex-wrap justify-center gap-2">
         {localLogs === 'off' && onEnableLocalLogs ? (
-          <Button onClick={onEnableLocalLogs} className="btn-primary">
-            {t('start.enableLocalLogs')}
-          </Button>
+          <>
+            <Button onClick={onEnableLocalLogs} className="btn-primary">
+              {t('start.enableLocalLogs')}
+            </Button>
+            <Button onClick={() => onSwitchTab('settings')}>{t('nav.settings')}</Button>
+          </>
         ) : (
-          <Button onClick={() => onSwitchTab('environments')} className="btn-primary">
-            {t('start.check')}
+          <Button onClick={() => onSwitchTab('settings')} className="btn-primary">
+            {t('nav.settings')}
           </Button>
         )}
-        <Button onClick={() => onSwitchTab('settings')}>{t('nav.settings')}</Button>
       </div>
     </div>
   )
@@ -311,8 +313,6 @@ function CoordinatorWorkbench(
         <RootConversationPane
           root={root}
           title={session.title}
-          project={session.project}
-          compactHeader
           topbarRight={
             <>
               <TelemetryPopover session={session} onOpen={openRoundFromTelemetry} compact />
@@ -634,22 +634,7 @@ export function CollaborationView(props: CollaborationViewProps) {
   const [railCollapsed, setRailCollapsed] = useState(false)
   const { loaded, session, focusedKey } = props
 
-  const onOpenStandaloneLink = useCallback(
-    (href: string): boolean => {
-      if (!href.startsWith('conversation://')) return false
-      const key = href.slice('conversation://'.length).split(/[/?#]/)[0]?.trim()
-      if (!key) return false
-      const otherMain = props.allSessions.find(
-        (main) => main.key !== session?.key && (main.root?.selfKey === key || main.key === `owner:${key}`),
-      )
-      if (!otherMain) return false
-      props.onSelectKey(otherMain.key)
-      return true
-    },
-    [props.allSessions, props.onSelectKey, session?.key],
-  )
-
-  if (!loaded) return <div className="flex-1 bg-[var(--canvas)]" />
+  if (!loaded || (!session && props.isPending)) return <div className="flex-1 bg-[var(--canvas)]" />
   if (!session) {
     return (
       <EmptyState
@@ -660,32 +645,12 @@ export function CollaborationView(props: CollaborationViewProps) {
     )
   }
 
-  // 1. Standalone native conversation (no rounds, no Swarm, no built-in subagents): centered Stage, zero Right Rail.
-  if (session.root && session.rounds.length === 0 && !session.root.hasSwarm && session.subagents.length === 0) {
-    return (
-      <Suspense fallback={<div className="flex-1 bg-[var(--canvas)]" />}>
-        <RootConversationPane
-          key={session.key}
-          root={session.root}
-          title={session.title}
-          project={session.project}
-          now={props.now}
-          reads={props.reads}
-          logs={props.logs}
-          onLoad={props.onLoad}
-          onCopy={props.onCopy}
-          onOpenLink={onOpenStandaloneLink}
-        />
-      </Suspense>
-    )
-  }
-
-  // 2. Coordinator with collaboration rounds, Swarm board, or built-in subagents: 3-column read-only workbench.
+  // 1. Unified workbench for every session with a root conversation (keyed by root.id so progressive upgrades never remount).
   if (session.root) {
     const withRoot = session as MainSession & { root: Session }
     return (
       <CoordinatorWorkbench
-        key={`${session.key}:${focusedKey}`}
+        key={`${session.root.id}:${focusedKey}`}
         {...props}
         session={withRoot}
         railCollapsed={railCollapsed}
@@ -694,7 +659,7 @@ export function CollaborationView(props: CollaborationViewProps) {
     )
   }
 
-  // 3. No-root fallback (unowned sidelit / ext:* sessions): wide timeline stream + Inspector.
+  // 2. No-root fallback (unowned sidelit / ext:* sessions): wide timeline stream + Inspector.
   return (
     <FallbackWorkspace
       key={`${session.key}:${focusedKey}`}

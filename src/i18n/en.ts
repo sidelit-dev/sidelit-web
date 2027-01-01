@@ -4,7 +4,7 @@ export type Message = string | (Partial<Record<Intl.LDMLPluralRule, string>> & {
 
 const en = {
   'nav.usage': 'Usage',
-  'nav.environments': 'Environments',
+  'nav.quotas': 'Quotas',
   'nav.settings': 'Settings',
   'nav.expand': 'Expand sidebar',
   'nav.collapse': 'Collapse sidebar',
@@ -63,6 +63,8 @@ const en = {
   'tree.other': 'Other',
   'tree.noMatch': 'No match',
   'tree.empty': 'No sessions yet',
+  'tree.indexing': 'Reading local history…',
+  'tree.indexingCount': 'Reading local history · {done} / {total}',
 
   'state.running': 'Running',
   'state.done': 'Done',
@@ -178,12 +180,10 @@ const en = {
   'work.using': 'Using {target}',
 
   'start.title': 'No sessions yet',
-  'start.check': 'Run Doctor',
   'start.enableLocalLogs': 'Enable local conversations',
   'start.localLogsHidden': 'Local agent conversations are turned off.',
   'start.localLogsLocked': 'Local log reading is disabled by --no-local-logs.',
 
-  'quota.title': 'Quotas',
   'quota.checkAll': 'Check all',
   'quota.checkAgain': 'Check {agent}',
   'quota.checking': 'Checking…',

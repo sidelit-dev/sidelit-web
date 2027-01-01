@@ -177,6 +177,7 @@ const runner = createSidelitRunner({
 })
 const app = createAppServer({ runner, engineVersion: engine.version, externalSources, disableLocalLogs })
 const { url } = await app.start(port)
+app.warm()
 
 console.log(`sidelit-web v${version} listening on ${url}`)
 console.log(`sidelit core: v${engine.version} (${engine.scriptPath})`)

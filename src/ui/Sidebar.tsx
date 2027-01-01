@@ -7,6 +7,7 @@ import {
   ChevronsUp,
   Ellipsis,
   Folder,
+  Gauge,
   GitBranch,
   Languages,
   Monitor,
@@ -14,13 +15,12 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Search,
-  Server,
   Settings2,
   Sun,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LOCALES, t } from '../i18n'
-import { agentDisplayName, formatAge, quotaLevel, shortAgentName } from '../store/format'
+import { agentDisplayName, formatAge, shortAgentName } from '../store/format'
 import type { AgentFilter, AppStore } from '../store/useAppStore'
 import type { TabId } from '../store/useNavigation'
 import { AgentMark, BrandMark } from './icons'
@@ -29,6 +29,7 @@ import { Resizable } from './Resizable'
 
 const RECENT_LIMIT = 5
 const IDLE_COLLAPSE_MS = 14 * 24 * 60 * 60 * 1000
+const INDEXING_DELAY_MS = 500
 const THEMES = ['system', 'light', 'dark'] as const
 const FILTER_AGENT_ORDER: Record<Agent, number> = { claude: 0, codex: 1, agy: 2 }
 const FILTER_AGENTS = [...AGENTS].sort(
@@ -274,12 +275,23 @@ function AgentFilterBar({ value, onChange }: { value: AgentFilter; onChange: (ne
 export function Sidebar(props: AppStore['sidebar']) {
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState(false)
+  const [showIndexing, setShowIndexing] = useState(false)
   const narrow = useMedia('(width < 960px)')
   const drawer = useRef<HTMLDialogElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLElement>(null)
   const compact = !narrow && collapsed
   const selectedKey = props.tab === 'sessions' ? props.selectedSessionKey : ''
+  const hasHistoryProgress = props.historyProgress !== null
+
+  useEffect(() => {
+    if (!hasHistoryProgress) {
+      setShowIndexing(false)
+      return
+    }
+    const id = setTimeout(() => setShowIndexing(true), INDEXING_DELAY_MS)
+    return () => clearTimeout(id)
+  }, [hasHistoryProgress])
 
   useEffect(() => {
     if (!narrow && drawer.current?.open) drawer.current.close()
@@ -334,7 +346,6 @@ export function Sidebar(props: AppStore['sidebar']) {
   const nextTheme = THEMES[(THEMES.indexOf(props.theme) + 1) % THEMES.length]
   const ThemeIcon = props.theme === 'dark' ? Moon : props.theme === 'light' ? Sun : Monitor
   const themeLabel = t(`theme.${props.theme}`)
-  const quota = props.lowestQuota
 
   const brand = (
     <button
@@ -443,7 +454,7 @@ export function Sidebar(props: AppStore['sidebar']) {
         >
           {(!props.projects.length || matches?.size === 0) && (
             <p className="px-3 py-5 text-[12px] text-[var(--ink-3)]">
-              {!props.loaded
+              {!props.loaded || (!props.projects.length && props.isPending && !q)
                 ? t('app.loading')
                 : q || props.agentFilter !== 'all'
                   ? t('tree.noMatch')
@@ -462,11 +473,24 @@ export function Sidebar(props: AppStore['sidebar']) {
         </nav>
       </div>
 
+      {showIndexing && !compact && props.historyProgress && (
+        <div className="flex shrink-0 items-center gap-2 border-t border-[var(--line)] px-3.5 py-2 text-[11.5px] text-[var(--ink-3)]">
+          <span className="led size-[5px]!" aria-hidden="true" />
+          <span className="min-w-0 truncate" role="status" aria-live="polite">
+            {props.historyProgress.total > 0
+              ? t('tree.indexingCount', {
+                  done: props.historyProgress.done.toLocaleString(),
+                  total: props.historyProgress.total.toLocaleString(),
+                })
+              : t('tree.indexing')}
+          </span>
+        </div>
+      )}
+
       <nav className="flex shrink-0 flex-col gap-0.5 border-t border-[var(--line)] px-[11px] py-3">
-        {(['usage', 'environments', 'settings'] as const).map((tab) => {
-          const Icon = tab === 'settings' ? Settings2 : tab === 'usage' ? BarChart3 : Server
-          const label =
-            tab === 'settings' ? t('nav.settings') : tab === 'usage' ? t('nav.usage') : t('nav.environments')
+        {(['usage', 'quotas', 'settings'] as const).map((tab) => {
+          const Icon = tab === 'settings' ? Settings2 : tab === 'usage' ? BarChart3 : Gauge
+          const label = tab === 'settings' ? t('nav.settings') : tab === 'usage' ? t('nav.usage') : t('nav.quotas')
           const active = props.tab === tab
           return (
             <button
@@ -480,13 +504,6 @@ export function Sidebar(props: AppStore['sidebar']) {
             >
               <Icon size={16} className="shrink-0" />
               {!compact && label}
-              {tab === 'environments' && quota && (
-                <span
-                  className={`rounded-full text-[11px] font-medium ${quotaLevel(quota.leftPercent) === 'bad' ? 'text-[var(--bad)]' : 'text-[var(--warn)]'} ${compact ? 'absolute top-1 right-1 size-[6px] bg-current' : 'ml-auto truncate'}`}
-                >
-                  {!compact && `${agentDisplayName(quota.agent)} ${quota.leftPercent}%`}
-                </span>
-              )}
             </button>
           )
         })}

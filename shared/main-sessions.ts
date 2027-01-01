@@ -529,3 +529,99 @@ export function buildProjects(mainSessions: MainSession[]): Project[] {
     }))
     .sort(newestFirst)
 }
+
+export interface SelectionMemory {
+  key: string
+  memberId: string
+  scopedOwner: string
+}
+
+export const EMPTY_SELECTION_MEMORY: SelectionMemory = { key: '', memberId: '', scopedOwner: '' }
+
+const normEnvOf = (env: string | undefined): string => (env && env !== 'local' ? env : '')
+
+/** Environment-scoped owner reference (`owner:<env>:<selfKey>`) so local and WSL identities never collide. */
+export function scopedOwnerRefOf(session: Session | undefined): string {
+  return session?.selfKey ? `owner:${normEnvOf(session.env)}:${session.selfKey}` : ''
+}
+
+function matchesSessionSelectionRef(session: Session, ref: string): boolean {
+  if (session.id === ref || ref === `session:${sessionKey(session)}`) return true
+  if (session.selfKey === undefined) return false
+  if (scopedOwnerRefOf(session) === ref) return true
+  const env = normEnvOf(session.env)
+  return env ? ref === `owner:${env}:${session.selfKey}` : ref === `owner:${session.selfKey}`
+}
+
+export function matchesMainSelectionRef(main: MainSession, ref: string | null): boolean {
+  if (!ref) return false
+  if (main.key === ref) return true
+  if (main.root && matchesSessionSelectionRef(main.root, ref)) return true
+  for (const round of main.rounds) {
+    if (round.runs.some((run) => matchesSessionSelectionRef(run.session, ref))) return true
+  }
+  for (const list of Object.values(main.helpers)) {
+    if (list.some((helper) => matchesSessionSelectionRef(helper, ref))) return true
+  }
+  return main.subagents.some((sub) => matchesSessionSelectionRef(sub, ref))
+}
+
+/** Resolves the active MainSession and heals stale selection keys across progressive `native -> sidelit` deduplication. */
+export function resolveMainSelection(input: {
+  mainSessions: MainSession[]
+  filteredMainSessions: MainSession[]
+  selectedKey: string | null
+  memory: SelectionMemory
+  historyNotReady: boolean
+}): {
+  activeSession: MainSession | null
+  focusedKey: string
+  nextMemory: SelectionMemory
+  healedSelectedKey: string | null
+} {
+  const { mainSessions, filteredMainSessions, selectedKey, memory, historyNotReady } = input
+  const direct = selectedKey ? mainSessions.find((m) => m.key === selectedKey || m.root?.id === selectedKey) : undefined
+  let focused: Round | undefined
+  if (!direct && selectedKey) {
+    for (const main of mainSessions) {
+      focused =
+        main.rounds.find((round) => round.key === selectedKey) ??
+        main.rounds.find((round) =>
+          round.runs.some((r) => r.session.id === selectedKey || selectedKey === `session:${sessionKey(r.session)}`),
+        )
+      if (focused) break
+    }
+  }
+  const explicit =
+    direct ??
+    (selectedKey
+      ? mainSessions.find(
+          (m) => matchesMainSelectionRef(m, selectedKey) || (focused !== undefined && m.rounds.includes(focused)),
+        )
+      : undefined)
+  const matchesShown = (m: MainSession) =>
+    matchesMainSelectionRef(m, memory.key) ||
+    matchesMainSelectionRef(m, memory.memberId) ||
+    (memory.scopedOwner !== '' && matchesMainSelectionRef(m, memory.scopedOwner))
+  const holdAutoOpen = !selectedKey && !memory.key && !memory.memberId && !memory.scopedOwner && historyNotReady
+  const shownMatch = explicit ? undefined : (filteredMainSessions.find(matchesShown) ?? mainSessions.find(matchesShown))
+  const activeSession =
+    explicit ??
+    shownMatch ??
+    (holdAutoOpen
+      ? undefined
+      : (filteredMainSessions.find((m) => m.running) ?? filteredMainSessions[0] ?? mainSessions[0])) ??
+    null
+  const primary = activeSession?.root ?? activeSession?.rounds[0]?.runs[0]?.session
+  const nextMemory: SelectionMemory = activeSession
+    ? { key: activeSession.key, memberId: primary?.id ?? '', scopedOwner: scopedOwnerRefOf(primary) }
+    : EMPTY_SELECTION_MEMORY
+  const healedSelectedKey =
+    selectedKey && !explicit && shownMatch && shownMatch.key !== selectedKey ? shownMatch.key : null
+  return {
+    activeSession,
+    focusedKey: focused?.key ?? '',
+    nextMemory,
+    healedSelectedKey,
+  }
+}

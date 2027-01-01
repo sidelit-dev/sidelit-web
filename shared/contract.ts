@@ -98,6 +98,23 @@ export type Session = Omit<ListedSession, 'lastTurn'> & {
   turns: TurnSummary[]
 }
 
+export interface HistoryProgress {
+  ready: boolean
+  done: number
+  total: number
+}
+
+export interface SessionsPending {
+  history?: HistoryProgress
+  envs: string[]
+}
+
+export interface SessionListPayload {
+  sessions: Session[]
+  pending: SessionsPending | null
+  error?: string
+}
+
 export interface SwarmPlanThread {
   id: string
   title: string

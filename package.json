@@ -1,6 +1,6 @@
 {
   "name": "sidelit-web",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Offline local usage dashboard and multi-agent workbench for Claude Code, Codex, and Antigravity.",
   "license": "MIT",
   "homepage": "https://github.com/sidelit-dev/sidelit-web#readme",
@@ -49,7 +49,7 @@
     "test": "node --test \"test/**/*.test.ts\""
   },
   "dependencies": {
-    "sidelit": "^0.6.4"
+    "sidelit": "^0.6.5"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",

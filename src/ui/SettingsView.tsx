@@ -1,16 +1,17 @@
-// Settings page: sidelit's own config, this app's preferences, and cleanup of old sessions.
+// Settings page: sidelit's own config, this app's preferences, Doctor diagnostics, and cleanup of old sessions.
 import {
   AGENTS,
   type Agent,
   type AgentModelsReport,
   type CleanReport,
+  type DoctorCheck,
   type ModelOption,
   type SkillTargetStatus,
   type WslTarget,
 } from '@shared/contract.ts'
-import { Check, ChevronDown, Plus, RefreshCw, X } from 'lucide-react'
+import { Check, ChevronDown, Copy, Plus, RefreshCw, X } from 'lucide-react'
 import { type ChangeEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
-import { t } from '../i18n'
+import { type MessageKey, t } from '../i18n'
 import { type CoreForm, rowId } from '../store/coreConfig'
 import { agentDisplayName, errorText, formatRelativeTime } from '../store/format'
 import type { AppStore } from '../store/useAppStore'
@@ -19,12 +20,13 @@ import { type Editor, useSave } from '../store/useSave'
 import { EffortGauge, isKnownEffort } from './EffortGauge'
 import { useOutsideDismiss } from './hooks'
 import { AgentMark } from './icons'
-import { Button, IconButton, Page, Segmented } from './kit'
+import { Button, IconButton, Page, Segmented, StatusMark } from './kit'
 
 type SettingsViewProps = AppStore['preferences']
 
 interface SectionProps {
   title: string
+  subtitle?: string
   path?: string
   action?: ReactNode
   children: ReactNode
@@ -33,12 +35,15 @@ interface SectionProps {
   reload?: () => void
 }
 
-function Section({ title, path, action, children, editor, disabled, reload }: SectionProps) {
+function Section({ title, subtitle, path, action, children, editor, disabled, reload }: SectionProps) {
   return (
     <section className="card">
       <header className="flex min-h-[56px] items-center gap-4 border-b border-[var(--line)] px-5 py-2.5">
         <div className="min-w-0 flex-1">
-          <h2 className="text-[13px] font-semibold">{title}</h2>
+          <div className="flex flex-wrap items-baseline gap-2.5">
+            <h2 className="text-[13px] font-semibold">{title}</h2>
+            {subtitle && <span className="text-[11.5px] text-[var(--ink-3)]">{subtitle}</span>}
+          </div>
           {path && (
             <p className="truncate font-mono text-[11px] text-[var(--ink-3)]" title={path}>
               {path}
@@ -761,13 +766,134 @@ function CleanupSection({ onClean, onNotify }: Pick<SettingsViewProps, 'onClean'
   )
 }
 
+const DOCTOR_CHECK_NAMES: Record<string, MessageKey> = {
+  config: 'doctor.config',
+  signin: 'doctor.signIn',
+  sandbox: 'doctor.sandbox',
+  network: 'doctor.network',
+  sessions: 'doctor.sessions',
+  leftover: 'doctor.leftovers',
+}
+const DOCTOR_PROPER_NAMES: Record<string, string> = { node: 'Node.js', cli: 'CLI' }
+const doctorEnvName = (distro: string) => (distro ? `WSL ${distro}` : t('environment.local'))
+
+type RankedCheck = { check: DoctorCheck; optional: boolean; rank: number }
+
+function DoctorCheckRow({ check, optional, onCopy }: RankedCheck & Pick<SettingsViewProps, 'onCopy'>) {
+  const tone = check.ok ? (check.warning ? 'warn' : 'good') : optional ? 'idle' : 'bad'
+  const label = t(check.ok ? 'doctor.ok' : optional ? 'app.notInstalled' : 'doctor.issue')
+  const { fix } = check
+  const name = DOCTOR_CHECK_NAMES[check.check]
+  const facts = [check.version, check.status, check.probe, check.path || check.file || check.dir]
+    .filter(Boolean)
+    .join('  ')
+  const badges = check.writeBoundary && (
+    <span className="tag tag-micro" data-tone={check.writeBoundary === 'unrestricted' ? 'warn' : undefined}>
+      {check.writeBoundary}
+    </span>
+  )
+  return (
+    <li className="grid items-start gap-x-4 gap-y-1.5 border-t border-[var(--line)] px-5 py-2.5 text-[12px] sm:grid-cols-[96px_170px_minmax(0,1fr)]">
+      <StatusMark status={{ tone, label }} verbose />
+      <strong className="font-medium">
+        {name ? t(name) : (DOCTOR_PROPER_NAMES[check.check] ?? check.check)}
+        {check.agent && <span className="font-normal text-[var(--ink-3)]"> · {agentDisplayName(check.agent)}</span>}
+      </strong>
+      {check.ok ? (
+        <div className="grid min-w-0 gap-1">
+          <span className="flex flex-wrap items-center gap-2">
+            {facts && <span className="raw-text text-[11px]! text-[var(--ink-3)]">{facts}</span>}
+            {badges}
+          </span>
+          {check.warning && <p className="text-[11.5px] text-[var(--warn)]">{check.warning}</p>}
+        </div>
+      ) : (
+        <div className="flex min-w-0 flex-wrap items-start justify-between gap-2 [overflow-wrap:anywhere]">
+          <div className="min-w-0 flex-1">
+            <p className="flex flex-wrap items-center gap-2">
+              <span>{check.problem || facts}</span>
+              {badges}
+            </p>
+            {check.warning && <p className="mt-1 text-[11.5px] text-[var(--warn)]">{check.warning}</p>}
+            {fix && <p className="raw-text mt-1 text-[11px]! text-[var(--ink-3)]">{fix}</p>}
+          </div>
+          {fix && (
+            <Button onClick={() => onCopy(fix, t('doctor.fixCopied'))} className="btn-small">
+              <Copy size={11} />
+              {t('doctor.copyFix')}
+            </Button>
+          )}
+        </div>
+      )}
+    </li>
+  )
+}
+
+function DoctorSection({
+  doctorEnvs,
+  doctorResults,
+  doctorLoading,
+  onRunDoctor,
+  onCopy,
+}: Pick<SettingsViewProps, 'doctorEnvs' | 'doctorResults' | 'doctorLoading' | 'onRunDoctor' | 'onCopy'>) {
+  return (
+    <Section title="Doctor" subtitle={t('doctor.help')}>
+      {doctorEnvs.map(({ env, distro }) => {
+        const result = doctorResults[env]
+        const busy = doctorLoading.has(env)
+        // A CLI that is simply absent from a WSL distro is not a fault. Faults come first, then absences.
+        const checks: RankedCheck[] = (result?.checks ?? [])
+          .map((check) => {
+            const optional = Boolean(distro) && check.check === 'cli' && !check.ok && !check.path
+            return { check, optional, rank: check.ok ? 2 : optional ? 1 : 0 }
+          })
+          .sort((a, b) => a.rank - b.rank)
+        const issues = checks.filter((c) => c.rank === 0).length
+        const label = issues ? t('doctor.issues', { n: issues }) : t('doctor.noIssues')
+
+        return (
+          <div key={env}>
+            <div className="flex min-h-[52px] flex-wrap items-center gap-x-3 gap-y-2 px-5 py-2.5">
+              <h3 className="text-[12.5px] font-medium text-[var(--ink)]">{doctorEnvName(distro)}</h3>
+              {checks.length > 0 && (
+                <>
+                  <StatusMark status={{ tone: issues ? 'bad' : 'good', label }} verbose />
+                  {result?.checkedAt && (
+                    <span className="text-[11px] text-[var(--ink-3)]">{formatRelativeTime(result.checkedAt)}</span>
+                  )}
+                </>
+              )}
+              <Button disabled={busy} onClick={() => onRunDoctor(env)} className="ml-auto">
+                {busy ? t('doctor.running') : checks.length > 0 ? t('doctor.runAgain') : t('doctor.run')}
+              </Button>
+            </div>
+            {result?.error && (
+              <p className="note mx-5 mb-4" data-tone="bad">
+                {result.error}
+              </p>
+            )}
+            {checks.length > 0 && (
+              <ul>
+                {checks.map((row) => (
+                  <DoctorCheckRow key={`${row.check.check}:${row.check.agent ?? ''}`} {...row} onCopy={onCopy} />
+                ))}
+              </ul>
+            )}
+          </div>
+        )
+      })}
+    </Section>
+  )
+}
+
 export function SettingsView(props: SettingsViewProps) {
   return (
-    <Page title={t('nav.settings')}>
-      <div className="grid max-w-[820px] grid-cols-[minmax(0,1fr)] gap-[14px]">
+    <Page title={t('nav.settings')} maxWidth="max-w-[860px]">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-[14px]">
         <SkillSection {...props} />
         <CoreSection {...props} />
         <PreferencesSection {...props} />
+        <DoctorSection {...props} />
         <CleanupSection {...props} />
       </div>
     </Page>

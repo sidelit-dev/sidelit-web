@@ -3,7 +3,7 @@ import type { Message, MessageKey } from './en'
 
 const zhCN: Record<MessageKey, Message> = {
   'nav.usage': '用量',
-  'nav.environments': '环境',
+  'nav.quotas': '额度',
   'nav.settings': '设置',
   'nav.expand': '展开侧栏',
   'nav.collapse': '收起侧栏',
@@ -62,6 +62,8 @@ const zhCN: Record<MessageKey, Message> = {
   'tree.other': '其他',
   'tree.noMatch': '无匹配项',
   'tree.empty': '还没有会话',
+  'tree.indexing': '正在读取本地历史…',
+  'tree.indexingCount': '正在读取本地历史 · {done} / {total}',
 
   'state.running': '运行中',
   'state.done': '完成',
@@ -171,12 +173,10 @@ const zhCN: Record<MessageKey, Message> = {
   'work.using': '正在使用 {target}',
 
   'start.title': '还没有会话',
-  'start.check': '运行 Doctor',
   'start.enableLocalLogs': '开启本地对话记录',
   'start.localLogsHidden': '本地智能体对话记录已关闭。',
   'start.localLogsLocked': '已通过 --no-local-logs 禁用本地日志读取。',
 
-  'quota.title': '额度',
   'quota.checkAll': '全部刷新',
   'quota.checkAgain': '刷新 {agent}',
   'quota.checking': '检查中…',

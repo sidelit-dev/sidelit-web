@@ -21,7 +21,7 @@ import type {
   ListedSession,
   QuotaReport,
   SavedSettings,
-  Session,
+  SessionListPayload,
   SkillStatusPayload,
   SwarmSnapshot,
   UsageApiPayload,
@@ -95,6 +95,7 @@ function createFakeRunner(): SidelitRunner & { cleans: Array<{ days: number; dry
     help: async () => ({ configPath: path.join(os.tmpdir(), 'sidelit-web-no-such-config.json') }),
     list: async () => ({ sessions }),
     read: async () => ({}),
+    readTurns: async () => null,
     readEvents: async () => ({
       events: [{ type: 'input', ts, turn: 1, text: 'Review auth boundary' }],
       nextSeq: 1,
@@ -125,6 +126,8 @@ async function startTestServer(
   const noopLocalLogs: LocalLogsService = {
     getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
     getNativeSessions: () => [],
+    getHistoryStatus: () => ({ ready: true, scanning: false, done: 0, total: 0 }),
+    warm: () => {},
     readTranscript: async () => ({ events: [], detail: {} }),
     readSwarm: async () => null,
     onSettingsChanged: async () => {},
@@ -394,6 +397,8 @@ test('GET /api/sessions projects sessions without canStop or nativeId, and nat-*
         openTurn: true,
       },
     ],
+    getHistoryStatus: () => ({ ready: true, scanning: false, done: 0, total: 0 }),
+    warm: () => {},
     readTranscript: async (id) => {
       assert.equal(id, nativeId)
       return { events: nativeEvents, detail: { reply: { turn: 1, text: `Reply conversation://${rawUuid}` } } }
@@ -451,7 +456,10 @@ test('GET /api/sessions projects sessions without canStop or nativeId, and nat-*
 
   const listText = await (await fetch(`${origin}/api/sessions`, { headers: auth })).text()
   assert.equal(listText.includes('private-secret-native-id'), false)
-  const { result: listed } = JSON.parse(listText) as { result: Session[] }
+  const {
+    result: { sessions: listed, pending },
+  } = JSON.parse(listText) as { result: SessionListPayload }
+  assert.equal(pending, null)
   for (const s of listed) assert.equal('canStop' in s, false)
   assert.equal(
     listed.some((s) => s.id === nativeId && s.hasSwarm === true && s.openTurn === true),
@@ -575,6 +583,13 @@ test('GET /api/usage respects localLogs opt-out cache cleanup and --no-local-log
       lockedCalls += 1
       return []
     },
+    getHistoryStatus: () => {
+      lockedCalls += 1
+      return { ready: true, scanning: false, done: 0, total: 0 }
+    },
+    warm: () => {
+      lockedCalls += 1
+    },
     readTranscript: async () => {
       lockedCalls += 1
       return { events: [], detail: {} }
@@ -641,8 +656,10 @@ test('external read-only --source projects without canStop and resists settings 
     .result
   assert.deepEqual(boot.capabilities.externalSources, ['ext:partner'])
 
-  const listed = ((await (await fetch(`${origin}/api/sessions`, { headers: auth })).json()) as { result: Session[] })
-    .result
+  const {
+    result: { sessions: listed, pending },
+  } = (await (await fetch(`${origin}/api/sessions`, { headers: auth })).json()) as { result: SessionListPayload }
+  assert.equal(pending, null)
   assert.equal(listed.length, 1)
   assert.equal(listed[0].env, 'ext:partner')
   assert.equal('canStop' in listed[0], false)
@@ -755,6 +772,10 @@ test('SessionSource binds list, detail, and events to the same read-only CLI env
     calls.push(args)
     return {}
   }
+  runner.readTurns = async (...args) => {
+    calls.push(args)
+    return null
+  }
   runner.readEvents = async (...args) => {
     calls.push(args)
     return { events: [], nextSeq: 0 }
@@ -765,10 +786,12 @@ test('SessionSource binds list, detail, and events to the same read-only CLI env
     assert.equal('stop' in source, false)
     await source.list(20)
     await source.read('x')
+    await source.readTurns?.(['x', 'y'])
     await source.readEvents('x', 12)
     assert.deepEqual(calls.splice(0), [
       [20, distro],
       ['x', distro],
+      [['x', 'y'], distro],
       ['x', 12, distro],
     ])
   }
@@ -779,6 +802,8 @@ test('GET /api/sessions/:id/swarm preserves SwarmPlan when goalTitle is empty an
   const localLogs: LocalLogsService = {
     getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
     getNativeSessions: () => [],
+    getHistoryStatus: () => ({ ready: true, scanning: false, done: 0, total: 0 }),
+    warm: () => {},
     readTranscript: async () => ({ events: [], detail: {} }),
     readSwarm: async (id) => {
       assert.equal(id, nativeId)
@@ -849,6 +874,8 @@ test('GET /api/sessions/:id/swarm preserves trailing ellipsis after single-pass 
   const localLogs: LocalLogsService = {
     getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
     getNativeSessions: () => snapshot.sessions,
+    getHistoryStatus: () => ({ ready: true, scanning: false, done: 0, total: 0 }),
+    warm: () => {},
     readTranscript: async () => ({ events: [], detail: {} }),
     readSwarm: async (id) => readNativeSwarm(id, { roots, catalogPath }),
     onSettingsChanged: async () => {},
@@ -873,6 +900,8 @@ test('GET /api/sessions/:id maps structured local-logs error codes to 404 and 40
   const localLogs: LocalLogsService = {
     getUsage: async () => ({ enabled: true, scanning: false, snapshot: null }),
     getNativeSessions: () => [],
+    getHistoryStatus: () => ({ ready: true, scanning: false, done: 0, total: 0 }),
+    warm: () => {},
     readTranscript: async (id) => {
       if (id === missingId) throw Object.assign(new Error('Opaque missing key'), { code: 'not_found' })
       if (id === blockedId) throw Object.assign(new Error('Boundary blocked'), { code: 'forbidden' })
@@ -914,6 +943,8 @@ test('GET /api/sessions/:id/swarm resolves a native Swarm board for a sidelit ag
         hasSwarm: true,
       },
     ],
+    getHistoryStatus: () => ({ ready: true, scanning: false, done: 0, total: 0 }),
+    warm: () => {},
     readTranscript: async () => ({ events: [], detail: {} }),
     readSwarm: async (id) => {
       readSwarmCalls.push(id)
@@ -930,33 +961,40 @@ test('GET /api/sessions/:id/swarm resolves a native Swarm board for a sidelit ag
 
   const { origin, token, runner } = await startTestServer(t, { localLogs })
   const headers = { Authorization: `Bearer ${token}` }
-  runner.list = async () => ({
-    sessions: [
-      {
-        id: 'agy-1234abcd',
-        agent: 'agy',
-        cwd: '/repo',
-        selfKey,
-        status: 'idle',
-        createdAt: ts,
-        updatedAt: ts,
-        lastTurn: { n: 1, startedAt: ts, outcome: 'done', tools: 0 },
-      },
-    ],
-  })
+  let listCalls = 0
+  runner.list = async () => {
+    listCalls += 1
+    return {
+      sessions: [
+        {
+          id: 'agy-1234abcd',
+          agent: 'agy',
+          cwd: '/repo',
+          selfKey,
+          status: 'idle',
+          createdAt: ts,
+          updatedAt: ts,
+          lastTurn: { n: 1, startedAt: ts, outcome: 'done', tools: 0 },
+        },
+      ],
+    }
+  }
   runner.readEvents = async () => ({ events: [], nextSeq: 0 })
 
   const listJson = (await (await fetch(`${origin}/api/sessions`, { headers })).json()) as {
     ok: true
-    result: Session[]
+    result: SessionListPayload
   }
-  const agySession = listJson.result.find((s) => s.id === 'agy-1234abcd')
+  assert.equal(listJson.result.pending, null)
+  const agySession = listJson.result.sessions.find((s) => s.id === 'agy-1234abcd')
   assert.equal(agySession?.hasSwarm, true)
+  assert.equal(listCalls, 1)
 
   const swarmRes = await fetch(`${origin}/api/sessions/agy-1234abcd/swarm`, { headers })
   assert.equal(swarmRes.status, 200)
   const { result: swarm } = (await swarmRes.json()) as { ok: true; result: SwarmSnapshot | null }
   assert.deepEqual(readSwarmCalls, [expectedNatId])
+  assert.equal(listCalls, 1, 'GET /api/sessions/agy-*/swarm must reuse cached selfKey without spawning list(500)')
   assert.equal(swarm?.title, 'Agy Sidelit Swarm')
   assert.equal(swarm?.posts[0]?.text, 'Swarm board resolved')
 })
@@ -1015,9 +1053,128 @@ test('GET /api/usage preserves snapshot.buckets while trimming snapshot.sessions
 
   // Trimming /api/usage must not wipe the cached native sessions served by /api/sessions.
   const sessionsRes = await fetch(`${origin}/api/sessions`, { headers })
-  const { result: listed } = (await sessionsRes.json()) as { ok: true; result: Session[] }
+  const {
+    result: { sessions: listed },
+  } = (await sessionsRes.json()) as { ok: true; result: SessionListPayload }
   assert.equal(
     listed.some((s) => s.id === 'nat-0123456789abcdef'),
     true,
   )
+})
+
+test('GET /api/sessions returns local sessions immediately with pending.envs when an external source is slow, then clears pending', async (t) => {
+  const ts = '2026-10-10T10:00:00.000Z'
+  let releaseSlow!: () => void
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve
+  })
+  const slowExt: SessionSource = {
+    env: 'ext:slow-env',
+    list: async () => {
+      await slowGate
+      return {
+        sessions: [
+          {
+            id: 'ext-slow-1',
+            agent: 'codex',
+            cwd: '/slow',
+            status: 'idle',
+            createdAt: ts,
+            updatedAt: ts,
+            lastTurn: { n: 1, startedAt: ts, outcome: 'done', tools: 0 },
+          },
+        ],
+      }
+    },
+    read: async () => ({}),
+    readEvents: async () => ({ events: [], nextSeq: 0 }),
+  }
+
+  const { origin, token } = await startTestServer(t, { externalSources: [slowExt] })
+  const auth = { Authorization: `Bearer ${token}` }
+
+  const firstRes = await fetch(`${origin}/api/sessions`, { headers: auth })
+  assert.equal(firstRes.status, 200)
+  const firstPayload = ((await firstRes.json()) as { ok: true; result: SessionListPayload }).result
+  assert.equal(
+    firstPayload.sessions.some((s) => s.id === 'codex-1'),
+    true,
+  )
+  assert.deepEqual(firstPayload.pending, { envs: ['ext:slow-env'] })
+
+  releaseSlow()
+  await new Promise((resolve) => setTimeout(resolve, 40))
+
+  const secondRes = await fetch(`${origin}/api/sessions`, { headers: auth })
+  assert.equal(secondRes.status, 200)
+  const secondPayload = ((await secondRes.json()) as { ok: true; result: SessionListPayload }).result
+  assert.equal(secondPayload.pending, null)
+  assert.equal(
+    secondPayload.sessions.some((s) => s.id === 'ext-slow-1' && s.env === 'ext:slow-env'),
+    true,
+  )
+})
+
+test('live POST /api/clean invalidates cached local sessions immediately and local list failure surfaces error', async (t) => {
+  const ts = '2026-10-10T10:00:00.000Z'
+  const done = { n: 1, startedAt: ts, outcome: 'done', tools: 0 }
+  let activeSessions: ListedSession[] = [
+    { id: 'codex-1', agent: 'codex', cwd: '/repo', status: 'idle', createdAt: ts, updatedAt: ts, lastTurn: done },
+    { id: 'claude-stale', agent: 'claude', cwd: '/repo', status: 'idle', createdAt: ts, updatedAt: ts, lastTurn: done },
+  ]
+  let failList = false
+
+  const { origin, token, runner } = await startTestServer(t)
+  const auth = { Authorization: `Bearer ${token}` }
+  const writeHeaders = { Origin: origin, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  runner.list = async () => {
+    if (failList) throw new Error('local CLI crashed')
+    return { sessions: [...activeSessions] }
+  }
+  runner.clean = async (opts) => {
+    if (!opts.dryRun) {
+      activeSessions = activeSessions.filter((s) => s.id !== 'claude-stale')
+    }
+    return { removed: opts.dryRun ? [] : ['claude-stale'], skipped: [], ...opts }
+  }
+
+  const before = (
+    (await (await fetch(`${origin}/api/sessions`, { headers: auth })).json()) as {
+      result: SessionListPayload
+    }
+  ).result
+  assert.deepEqual(before.sessions.map((s) => s.id).sort(), ['claude-stale', 'codex-1'])
+
+  const cleanRes = await fetch(`${origin}/api/clean`, {
+    method: 'POST',
+    headers: writeHeaders,
+    body: JSON.stringify({ days: 30, dryRun: false, confirm: true }),
+  })
+  assert.equal(cleanRes.status, 200)
+
+  // Immediately re-fetching within sourceStaleMs MUST reflect the cleaned list (not stale cached sessions).
+  const after = (
+    (await (await fetch(`${origin}/api/sessions`, { headers: auth })).json()) as {
+      result: SessionListPayload
+    }
+  ).result
+  assert.deepEqual(
+    after.sessions.map((s) => s.id),
+    ['codex-1'],
+  )
+
+  // Local list failure after invalidation surfaces error on SessionListPayload instead of failing silently.
+  failList = true
+  await fetch(`${origin}/api/clean`, {
+    method: 'POST',
+    headers: writeHeaders,
+    body: JSON.stringify({ days: 30, dryRun: false, confirm: true }),
+  })
+  const errored = (
+    (await (await fetch(`${origin}/api/sessions`, { headers: auth })).json()) as {
+      result: SessionListPayload
+    }
+  ).result
+  assert.equal(errored.error, 'local CLI crashed')
 })

@@ -95,7 +95,7 @@ export type LocalLogsRequest =
       op: 'scan'
       /** Exact per-distro AND per-agent consent from settings.wslDistros. */
       wslTargets?: WslTarget[]
-      /** Soft scan budget in ms before checkpointing and returning partial:true (default 15_000). */
+      /** Optional soft scan budget in ms before checkpointing and returning partial:true; omitted runs in one pass. */
       budgetMs?: number
     }
   | {
@@ -113,6 +113,22 @@ export type LocalLogsRequest =
       publicId: string
       /** Exact per-distro AND per-agent consent used to verify root containment before reading. */
       wslTargets?: WslTarget[]
+    }
+
+export type LocalLogsStreamFrame =
+  | {
+      version: typeof LOCAL_LOGS_PROTOCOL_VERSION
+      kind: 'progress'
+      done: number
+      total: number
+    }
+  | {
+      version: typeof LOCAL_LOGS_PROTOCOL_VERSION
+      kind: 'snapshot'
+      includesBuckets?: boolean
+      done: number
+      total: number
+      data: LocalLogsSnapshot
     }
 
 export type LocalLogsResponse =

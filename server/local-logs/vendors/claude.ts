@@ -26,8 +26,8 @@ import {
   summarizeArgs,
 } from '../decode.ts'
 
-export function listClaudeFiles(rootDir: string): string[] {
-  return listFilesRecursive(path.join(rootDir, 'projects'), ['.jsonl'])
+export function listClaudeFiles(rootDir: string, onDirError?: (dir: string) => void): string[] {
+  return listFilesRecursive(path.join(rootDir, 'projects'), ['.jsonl'], onDirError)
 }
 
 export function pickBetterClaudeRecord(prev: StoredClaudeRecord, next: StoredClaudeRecord): StoredClaudeRecord {

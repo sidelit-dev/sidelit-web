@@ -1,6 +1,12 @@
 // Composes the app's state: startup, settings, skill management, filtering, and selection.
 import type { Agent, Bootstrap, SkillStatusPayload, SkillTargetId, WebSettings } from '@shared/contract.ts'
-import { buildMainSessions, buildProjects } from '@shared/main-sessions.ts'
+import {
+  buildMainSessions,
+  buildProjects,
+  EMPTY_SELECTION_MEMORY,
+  resolveMainSelection,
+  type SelectionMemory,
+} from '@shared/main-sessions.ts'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { setLocale, t } from '../i18n'
 import { ApiError, api, initAuthToken } from './api'
@@ -62,15 +68,16 @@ export function useAppStore() {
 
   const ready = bootState === 'ready'
   const { tab, selectedKey, switchTab, selectKey } = useNavigation()
-  const { sessions, now, reload } = useSessions(ready, notify)
+  const { sessions, pending, now, reload } = useSessions(ready, notify)
   const { reads, logs, swarms, load, loadSwarm } = useTranscripts()
   const usage = useUsage({
+    active: ready && tab === 'usage',
     localLogsEnabled: ready && capabilities.localLogs === 'on',
     sessions: sessions ?? [],
     wslDistros: settings.wslDistros,
   })
-  const { lowestQuota, environments } = useEnvironments({
-    active: ready && tab === 'environments',
+  const { quotas, doctor } = useEnvironments({
+    active: ready && tab === 'quotas',
     platform,
     wslDistros: settings.wslDistros,
     quotaCache,
@@ -165,29 +172,23 @@ export function useAppStore() {
   const projects = useMemo(() => buildProjects(filteredMainSessions), [filteredMainSessions])
 
   // Without a selection, newer activity elsewhere must not swap the session someone is reading.
-  const shownKey = useRef('')
-  const { activeSession, focusedKey } = useMemo(() => {
-    const rounds = mainSessions.flatMap((main) => main.rounds)
-    const focused =
-      rounds.find((round) => round.key === selectedKey) ??
-      rounds.find((round) => round.runs.some((run) => run.session.id === selectedKey))
-    const active =
-      mainSessions.find(
-        (main) =>
-          main.key === selectedKey ||
-          main.root?.id === selectedKey ||
-          (focused !== undefined && main.rounds.includes(focused)),
-      ) ??
-      filteredMainSessions.find((main) => main.key === shownKey.current) ??
-      mainSessions.find((main) => main.key === shownKey.current) ??
-      filteredMainSessions.find((main) => main.running) ??
-      filteredMainSessions[0] ??
-      mainSessions[0]
-    return { activeSession: active ?? null, focusedKey: focused?.key ?? '' }
-  }, [mainSessions, filteredMainSessions, selectedKey])
+  const shownMemory = useRef<SelectionMemory>(EMPTY_SELECTION_MEMORY)
+  const historyNotReady = pending?.history?.ready === false
+  const { activeSession, focusedKey, nextMemory, healedSelectedKey } = useMemo(
+    () =>
+      resolveMainSelection({
+        mainSessions,
+        filteredMainSessions,
+        selectedKey,
+        memory: shownMemory.current,
+        historyNotReady,
+      }),
+    [mainSessions, filteredMainSessions, selectedKey, historyNotReady],
+  )
   useEffect(() => {
-    shownKey.current = activeSession?.key ?? ''
-  }, [activeSession])
+    shownMemory.current = nextMemory
+    if (healedSelectedKey && healedSelectedKey !== selectedKey) selectKey(healedSelectedKey)
+  }, [nextMemory, healedSelectedKey, selectedKey, selectKey])
 
   // Lazily load the active session's read-only Swarm board, refreshing on polls while the session tree runs.
   useEffect(() => {
@@ -259,6 +260,8 @@ export function useAppStore() {
   )
 
   const loaded = sessions !== null
+  const isPending = pending !== null
+  const historyProgress = pending?.history ?? null
   return {
     bootState,
     bootError,
@@ -275,12 +278,13 @@ export function useAppStore() {
     sidebar: {
       tab,
       loaded,
+      isPending,
+      historyProgress,
       projects,
       agentFilter,
       selectedSessionKey: activeSession?.key ?? '',
       theme: settings.theme,
       lang: settings.lang,
-      lowestQuota,
       onAgentFilter: setAgentFilter,
       onSelectKey: selectKey,
       onSwitchTab: switchTab,
@@ -289,6 +293,7 @@ export function useAppStore() {
     collaboration: {
       localLogs: capabilities.localLogs,
       loaded,
+      isPending,
       session: activeSession,
       allSessions: mainSessions,
       focusedKey,
@@ -308,7 +313,7 @@ export function useAppStore() {
       localLogsState: capabilities.localLogs,
       onOpenSettings: () => switchTab('settings'),
     },
-    environments: { ...environments, onCopy: copyText },
+    quotas,
     preferences: {
       capabilities,
       settings,
@@ -321,6 +326,8 @@ export function useAppStore() {
       skillLoading,
       skillError,
       skillBusyTarget,
+      ...doctor,
+      onCopy: copyText,
       onLoadSkill: loadSkillStatus,
       onSkillAction: runSkillAction,
       onSyncModels: syncModels,

@@ -6,15 +6,7 @@ import { ChevronDown, ChevronUp, Copy, GitBranch, Maximize2, Minimize2, X } from
 import { useReducedMotion } from 'motion/react'
 import { Fragment, type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { currentLocale, t } from '../i18n'
-import {
-  agentDisplayName,
-  compactModel,
-  compactNumber,
-  distroOf,
-  formatAge,
-  formatTokens,
-  runStatus,
-} from '../store/format'
+import { agentDisplayName, compactModel, compactNumber, distroOf, formatTokens, runStatus } from '../store/format'
 import type { AppStore } from '../store/useAppStore'
 import { ChatThread } from './ChatThread'
 import { useModalDialog } from './hooks'
@@ -258,12 +250,10 @@ export function Inspector(props: InspectorProps) {
   )
 }
 
-/** Center Stage reading view for a standalone native session or a coordinator's main conversation. */
+/** Center Stage reading view for any root conversation (standalone native or coordinator). */
 export function RootConversationPane({
   root,
   title,
-  project,
-  compactHeader = false,
   topbarRight,
   now,
   reads,
@@ -276,8 +266,6 @@ export function RootConversationPane({
 }: {
   root: Session
   title: string
-  project: string
-  compactHeader?: boolean
   topbarRight?: ReactNode
   now: number
   reads: AppStore['collaboration']['reads']
@@ -306,114 +294,54 @@ export function RootConversationPane({
   const latestContext = log?.turns.at(-1)?.context ?? lastRun.context
   const threadNow = root.status !== 'idle' || hasLiveSub ? now : 0
 
-  if (compactHeader) {
-    return (
-      <div className="flex min-h-0 min-w-[380px] flex-1 flex-col bg-[var(--canvas)]">
-        <header className="flex h-[48px] shrink-0 items-center gap-2.5 border-b border-[var(--line)] px-5">
-          <div className="flex min-w-0 items-center gap-2">
-            <AgentMark agent={root.agent} size={16} />
-            <h1
-              title={title}
-              className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.015em] text-[var(--ink)]"
-            >
-              {title}
-            </h1>
-            {root.branch && (
-              <span
-                title={root.branch}
-                className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[5px] border border-[var(--line)] bg-[var(--inset)] px-1.5 font-mono text-[11px] text-[var(--ink-3)]"
-              >
-                <GitBranch size={10} className="shrink-0" aria-hidden="true" />
-                <span className="max-w-[160px] truncate">{root.branch}</span>
-              </span>
-            )}
-            <EnvTag session={root} />
-            {root.forkedFrom && <span className="tag tag-micro">{t('native.forkedFrom')}</span>}
-          </div>
-          {topbarRight && <div className="ml-auto flex shrink-0 items-center gap-2.5">{topbarRight}</div>}
-        </header>
-
-        <div className="mx-auto flex min-h-0 w-full max-w-[820px] flex-1 flex-col [--chat-pad:24px]">
-          <ChatThread
-            key={`${key}:${currentLocale()}`}
-            opened={lastRun}
-            read={reads[key]}
-            log={log}
-            reads={reads}
-            logs={logs}
-            subSessions={subSessions}
-            now={threadNow}
-            onLoad={onLoad}
-            onCopy={onCopy}
-            onOpenLink={onOpenLink}
-            onOpenSubSession={onOpenSubSession}
-          />
-        </div>
-        <SessionFacts
-          run={lastRun}
-          context={latestContext}
-          onCopy={onCopy}
-          className="border-t border-[var(--line)] px-5"
-        />
-      </div>
-    )
-  }
-
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--canvas)]">
-      <div className="mx-auto flex min-h-0 w-full max-w-[820px] flex-1 flex-col">
-        <header className="shrink-0 border-b border-[var(--line)] px-[var(--gutter)] pt-5 pb-3.5">
-          <div className="flex items-center gap-2.5">
-            <AgentMark agent={root.agent} size={18} />
-            <h1 className="min-w-0 flex-1 truncate text-[16px] leading-[1.3] font-semibold tracking-[-0.02em] text-[var(--ink)]">
-              {title}
-            </h1>
-            {root.forkedFrom && <span className="tag tag-micro">{t('native.forkedFrom')}</span>}
-          </div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-[var(--ink-3)]">
-            {project && (
-              <span className="truncate" title={root.cwd}>
-                {project}
-              </span>
-            )}
-            {root.branch && (
-              <>
-                {project && <Dot />}
-                <span className="inline-flex items-center gap-1 font-mono text-[11.5px]">
-                  <GitBranch size={11} aria-hidden="true" />
-                  {root.branch}
-                </span>
-              </>
-            )}
-            <Dot />
-            <span>{formatAge(root.updatedAt)}</span>
-            <EnvTag session={root} />
-          </div>
-        </header>
-
-        <div className="flex min-h-0 flex-1 flex-col [--chat-pad:var(--gutter)]">
-          <ChatThread
-            key={`${key}:${currentLocale()}`}
-            opened={lastRun}
-            read={reads[key]}
-            log={log}
-            reads={reads}
-            logs={logs}
-            subSessions={subSessions}
-            now={threadNow}
-            onLoad={onLoad}
-            onCopy={onCopy}
-            onOpenLink={onOpenLink}
-            onOpenSubSession={onOpenSubSession}
-          />
-          <SessionFacts
-            run={lastRun}
-            context={latestContext}
-            onCopy={onCopy}
-            className="border-t border-[var(--line)] px-[var(--gutter)]"
-          />
+      <header className="flex h-[48px] shrink-0 items-center gap-2.5 border-b border-[var(--line)] px-5">
+        <div className="flex min-w-0 items-center gap-2">
+          <AgentMark agent={root.agent} size={16} />
+          <h1
+            title={title}
+            className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.015em] text-[var(--ink)]"
+          >
+            {title}
+          </h1>
+          {root.branch && (
+            <span
+              title={root.branch}
+              className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[5px] border border-[var(--line)] bg-[var(--inset)] px-1.5 font-mono text-[11px] text-[var(--ink-3)]"
+            >
+              <GitBranch size={10} className="shrink-0" aria-hidden="true" />
+              <span className="max-w-[160px] truncate">{root.branch}</span>
+            </span>
+          )}
+          <EnvTag session={root} />
+          {root.forkedFrom && <span className="tag tag-micro">{t('native.forkedFrom')}</span>}
         </div>
+        {topbarRight && <div className="ml-auto flex shrink-0 items-center gap-2.5">{topbarRight}</div>}
+      </header>
+
+      <div className="mx-auto flex min-h-0 w-full max-w-[820px] flex-1 flex-col [--chat-pad:24px]">
+        <ChatThread
+          key={`${key}:${currentLocale()}`}
+          opened={lastRun}
+          read={reads[key]}
+          log={log}
+          reads={reads}
+          logs={logs}
+          subSessions={subSessions}
+          now={threadNow}
+          onLoad={onLoad}
+          onCopy={onCopy}
+          onOpenLink={onOpenLink}
+          onOpenSubSession={onOpenSubSession}
+        />
       </div>
+      <SessionFacts
+        run={lastRun}
+        context={latestContext}
+        onCopy={onCopy}
+        className="border-t border-[var(--line)] px-5"
+      />
     </div>
   )
 }

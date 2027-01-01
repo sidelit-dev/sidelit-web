@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,7 +11,8 @@ import { fileURLToPath } from 'node:url'
 import { readCoreConfig, writeCoreConfig } from '../server/core-config.ts'
 import { resolveEngine } from '../server/discovery.ts'
 import { HttpError } from '../server/errors.ts'
-import { createSidelitRunner } from '../server/sidelit.ts'
+import { createSessionService } from '../server/sessions.ts'
+import { createSidelitRunner, sidelitEnvironment } from '../server/sidelit.ts'
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const BIN_PATH = path.join(ROOT_DIR, 'bin', 'sidelit-web.ts')
@@ -176,4 +178,157 @@ test('quota recognizes structured errorCode "not_installed" without matching Eng
   const report = await runner.quota('codex')
   assert.equal(report.ok, false)
   assert.equal(report.missing, true)
+})
+
+const BATCH_TURNS_FAKE_SIDELIT = `
+import fs from 'node:fs'
+
+const args = process.argv.slice(2)
+const logFile = process.env.FAKE_SIDELIT_LOG
+if (logFile) fs.appendFileSync(logFile, JSON.stringify(args) + '\\n', 'utf8')
+
+const ts = '2026-10-10T10:00:00.000Z'
+if (args[0] === 'list') {
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      sessions: [
+        { id: 'codex-11111111', agent: 'codex', cwd: '/repo', status: 'idle', createdAt: ts, updatedAt: ts, lastTurn: { n: 1, startedAt: ts, outcome: 'done', tools: 0 } },
+        { id: 'claude-22222222', agent: 'claude', cwd: '/repo', status: 'idle', createdAt: ts, updatedAt: ts, lastTurn: { n: 1, startedAt: ts, outcome: 'done', tools: 1 } },
+      ],
+    },
+  }))
+  process.exit(0)
+}
+
+if (args[0] === 'read' && args.includes('--turns')) {
+  if (process.env.FAKE_LEGACY_CLI === '1') {
+    process.stdout.write(JSON.stringify({
+      ok: false,
+      error: { code: 'usage', message: 'unknown option: --turns' },
+    }))
+    process.exit(2)
+  }
+  const ids = args.slice(1).filter((a) => !a.startsWith('--'))
+  const rawUuid = '77777777-aaaa-4000-8000-111111111111'
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      sessions: ids.map((id) => ({
+        id,
+        turns: [
+          {
+            n: 1,
+            startedAt: ts,
+            endedAt: ts,
+            outcome: 'done',
+            tools: id.startsWith('claude') ? 1 : 0,
+            usage: { inputTokens: 200, outputTokens: 20 },
+            context: { used: 1000, size: 100000 },
+            brief: 'Batch brief for ' + id + ' conversation://' + rawUuid,
+            briefId: '0123456789abcdef',
+            undeclaredSecret: 'must-strip',
+          },
+        ],
+      })),
+    },
+  }))
+  process.exit(0)
+}
+
+if (args[0] === 'read' && args.includes('--events')) {
+  const id = args[1]
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      events: [
+        { type: 'input', ts, turn: 1, text: 'Legacy events prompt ' + id },
+        { type: 'turn_end', ts, outcome: 'done' },
+      ],
+      nextSeq: 2,
+    },
+  }))
+  process.exit(0)
+}
+
+process.stdout.write(JSON.stringify({ ok: true, result: {} }))
+`
+
+test('sidelitEnvironment uses single-spawn batch read --turns and falls back gracefully on < 0.6.5 usage errors', async (t) => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'sidelit-web-turns-'))
+  const prevLog = process.env.FAKE_SIDELIT_LOG
+  const prevLegacy = process.env.FAKE_LEGACY_CLI
+  t.after(async () => {
+    if (prevLog === undefined) delete process.env.FAKE_SIDELIT_LOG
+    else process.env.FAKE_SIDELIT_LOG = prevLog
+    if (prevLegacy === undefined) delete process.env.FAKE_LEGACY_CLI
+    else process.env.FAKE_LEGACY_CLI = prevLegacy
+    await fs.rm(tempRoot, { recursive: true, force: true })
+  })
+
+  const fakeBin = path.join(tempRoot, 'fake-sidelit-turns.mjs')
+  await fs.writeFile(fakeBin, BATCH_TURNS_FAKE_SIDELIT, 'utf8')
+
+  const rawUuid = '77777777-aaaa-4000-8000-111111111111'
+  const hashedKey = crypto.createHash('sha256').update(`sidelit-owner-v1:${rawUuid}`).digest('hex').slice(0, 16)
+
+  // Modern >= 0.6.5 CLI: 1 list spawn + 1 batch `read <id1> <id2> --turns --json` spawn (0 --events spawns).
+  const modernLog = path.join(tempRoot, 'modern.log')
+  process.env.FAKE_SIDELIT_LOG = modernLog
+  delete process.env.FAKE_LEGACY_CLI
+
+  const modernRunner = createSidelitRunner({ sidelitPath: fakeBin })
+  const modernService = createSessionService(() => [sidelitEnvironment(modernRunner)])
+  const modernResult = await modernService.list()
+  assert.equal(modernResult.pending, null)
+  assert.equal(modernResult.sessions.length, 2)
+  assert.equal(JSON.stringify(modernResult).includes(rawUuid), false, 'raw UUID must be redacted from batch turns')
+  assert.equal(JSON.stringify(modernResult).includes('must-strip'), false, 'undeclared fields must be stripped')
+  assert.equal(
+    modernResult.sessions.find((s) => s.id === 'codex-11111111')?.turns[0]?.brief,
+    `Batch brief for codex-11111111 conversation://${hashedKey}`,
+  )
+
+  const modernCalls = (await fs.readFile(modernLog, 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as string[])
+  const turnsSpawns = modernCalls.filter((args) => args[0] === 'read' && args.includes('--turns'))
+  const eventsSpawns = modernCalls.filter((args) => args[0] === 'read' && args.includes('--events'))
+  assert.equal(turnsSpawns.length, 1, 'expected a single batch read --turns spawn')
+  assert.equal(eventsSpawns.length, 0, 'expected zero read --events spawns when --turns succeeds')
+  assert.equal(turnsSpawns[0].includes('codex-11111111'), true)
+  assert.equal(turnsSpawns[0].includes('claude-22222222'), true)
+
+  // Legacy < 0.6.5 CLI: rejects --turns with code: 'usage' -> runner.readTurns returns null and remembers it,
+  // while sessions.ts falls back seamlessly to read --events.
+  const legacyLog = path.join(tempRoot, 'legacy.log')
+  process.env.FAKE_SIDELIT_LOG = legacyLog
+  process.env.FAKE_LEGACY_CLI = '1'
+
+  const legacyRunner = createSidelitRunner({ sidelitPath: fakeBin })
+  const direct = await legacyRunner.readTurns(['codex-11111111'])
+  assert.equal(direct, null)
+  // Second direct call must be memoized as unsupported without another spawn.
+  assert.equal(await legacyRunner.readTurns(['codex-11111111']), null)
+
+  const legacyService = createSessionService(() => [sidelitEnvironment(legacyRunner)])
+  const legacyResult = await legacyService.list()
+  assert.equal(legacyResult.pending, null)
+  assert.deepEqual(
+    legacyResult.sessions.map((s) => [s.id, s.turns[0]?.brief]),
+    [
+      ['codex-11111111', 'Legacy events prompt codex-11111111'],
+      ['claude-22222222', 'Legacy events prompt claude-22222222'],
+    ],
+  )
+
+  const legacyCalls = (await fs.readFile(legacyLog, 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as string[])
+  const legacyTurnsSpawns = legacyCalls.filter((args) => args[0] === 'read' && args.includes('--turns'))
+  const legacyEventsSpawns = legacyCalls.filter((args) => args[0] === 'read' && args.includes('--events'))
+  assert.equal(legacyTurnsSpawns.length, 1, 'unsupported --turns should only be probed once per target')
+  assert.equal(legacyEventsSpawns.length, 2, 'fallback should read events for both sessions')
 })

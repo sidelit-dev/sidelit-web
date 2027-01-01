@@ -15,7 +15,12 @@ import * as scannerModule from '../server/local-logs/scanner.ts'
 import { createLocalLogsService } from '../server/local-logs/service.ts'
 import { cleanAgyUserInput, readNativeSwarm, readNativeTranscript } from '../server/local-logs/transcripts.ts'
 import type { WslTarget } from '../shared/contract.ts'
-import { type ListedNativeSession, LOCAL_LOGS_PROTOCOL_VERSION, type LocalLogsSnapshot } from '../shared/local-logs.ts'
+import {
+  type ListedNativeSession,
+  LOCAL_LOGS_PROTOCOL_VERSION,
+  type LocalLogsSnapshot,
+  type LocalLogsStreamFrame,
+} from '../shared/local-logs.ts'
 import { estimateCost } from '../shared/pricing.ts'
 import { buildTurns } from '../shared/turns.ts'
 
@@ -1020,8 +1025,8 @@ test('child-process IPC round-trips scan and transcript ops, and opt-out deletes
   assert.equal(badRes.ok, false)
 })
 
-test('LocalLogsService auto-continues partial scans, revokes WSL targets, and aborts active scans on opt-out or close', async (t) => {
-  let passes = 0
+test('LocalLogsService streams single-pass snapshots, revokes WSL targets, and aborts active scans on opt-out or close', async (t) => {
+  let scanCalls = 0
   const makeSnap = (partial: boolean, envTag?: string): LocalLogsSnapshot => ({
     version: LOCAL_LOGS_PROTOCOL_VERSION,
     scannedAt: '2026-10-12T00:00:00.000Z',
@@ -1060,10 +1065,24 @@ test('LocalLogsService auto-continues partial scans, revokes WSL targets, and ab
     request: async () => {
       throw new Error('unused')
     },
-    scan: async (input) => {
-      passes += 1
+    scan: async (input, opts) => {
+      scanCalls += 1
       const wsl = (input?.wslTargets?.length ?? 0) > 0 ? 'wsl:D' : undefined
-      return passes < 3 ? makeSnap(true, wsl) : makeSnap(false, wsl)
+      opts?.onFrame?.({
+        version: LOCAL_LOGS_PROTOCOL_VERSION,
+        kind: 'progress',
+        done: 1,
+        total: 2,
+      })
+      opts?.onFrame?.({
+        version: LOCAL_LOGS_PROTOCOL_VERSION,
+        kind: 'snapshot',
+        includesBuckets: false,
+        done: 1,
+        total: 2,
+        data: { ...makeSnap(true, wsl), buckets: [] },
+      })
+      return makeSnap(false, wsl)
     },
     readTranscript: async () => ({ events: [], detail: {} }),
     readSwarm: async () => null,
@@ -1071,16 +1090,13 @@ test('LocalLogsService auto-continues partial scans, revokes WSL targets, and ab
     clearCache: () => {},
   }
 
-  const service = createLocalLogsService(fakeClient, { continueDelayMs: 10, refreshWaitMs: 0 })
-  await service.getUsage(false, [{ distro: 'D', agents: ['codex'] }])
-  let latest = await service.getUsage(false, [{ distro: 'D', agents: ['codex'] }])
-  for (let i = 0; i < 40; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 15))
-    latest = await service.getUsage(false, [{ distro: 'D', agents: ['codex'] }])
-    if (!latest.scanning && latest.snapshot?.partial === false) break
-  }
-  assert.equal(passes, 3)
+  const service = createLocalLogsService(fakeClient, { refreshWaitMs: 60 })
+  const latest = await service.getUsage(false, [{ distro: 'D', agents: ['codex'] }])
+  assert.equal(scanCalls, 1)
+  assert.equal(latest.scanning, false)
+  assert.equal(latest.snapshot?.partial, false)
   assert.equal(service.getNativeSessions([{ distro: 'D', agents: ['codex'] }]).length, 1)
+  assert.equal(service.getHistoryStatus([{ distro: 'D', agents: ['codex'] }]).ready, true)
 
   // Revoking WSL distro D immediately drops stale WSL buckets and native sessions.
   await service.onSettingsChanged({ localLogs: true, wslDistros: [] })
@@ -1200,8 +1216,8 @@ test('Codex Catalog v2 excludes archived and guardian threads from sessions whil
     ins.run(
       activeParentUuid,
       0,
-      'Parent DB Title',
-      null,
+      'CANARY_CODEX_RAW_TITLE_777',
+      'Parent Explicit Name',
       null,
       null,
       null,
@@ -1213,10 +1229,10 @@ test('Codex Catalog v2 excludes archived and guardian threads from sessions whil
     ins.run(
       spawnedChildUuid,
       0,
-      null,
+      'CANARY_CODEX_CHILD_TITLE_666',
       null,
       'Planner Bot',
-      null,
+      'reviewer',
       null,
       '\\\\?\\C:\\Users\\dev\\new-chat',
       'main',
@@ -1246,17 +1262,19 @@ test('Codex Catalog v2 excludes archived and guardian threads from sessions whil
 
   const parent = snapshot.sessions.find((s) => s.selfKey === expectedOwnerKey(activeParentUuid))
   assert.equal(parent?.cwd, 'C:\\Users\\dev\\new-chat')
-  assert.equal(parent?.title, 'Parent DB Title')
+  assert.equal(parent?.title, 'Parent Explicit Name')
 
   const child = snapshot.sessions.find((s) => s.selfKey === expectedOwnerKey(spawnedChildUuid))
   assert.deepEqual(child?.parent, { selfKey: expectedOwnerKey(activeParentUuid), via: 'subagent' })
-  assert.equal(child?.title, 'Planner Bot')
+  assert.equal(child?.title, 'Planner Bot · reviewer')
 
   const catalogRaw =
     fs.readFileSync(catalogPath).toString('latin1') +
     (fs.existsSync(`${catalogPath}-wal`) ? fs.readFileSync(`${catalogPath}-wal`).toString('latin1') : '')
   assert.equal(catalogRaw.includes('CANARY_CODEX_FIRST_MSG_999'), false)
   assert.equal(catalogRaw.includes('CANARY_CODEX_PREVIEW_888'), false)
+  assert.equal(catalogRaw.includes('CANARY_CODEX_RAW_TITLE_777'), false)
+  assert.equal(catalogRaw.includes('CANARY_CODEX_CHILD_TITLE_666'), false)
 })
 
 test('Antigravity Catalog v2 handles pbtxt annotations, FTS archives, agent_name fallback, subagent/swarm metadata, live open turns, XML cleaning, and readNativeSwarm', async (t) => {
@@ -2352,4 +2370,852 @@ test('selectCappedWithClosure scopes descendant closure by (env, selfKey) when c
 
   const selected = selectCappedWithClosure([localRoot1, localRoot2, wslRoot, wslChild], 2)
   assert.deepEqual(selected.map((s) => s.id).sort(), ['nat-0000000000000001', 'nat-0000000000000002'])
+})
+
+test('real child-process streaming delivers warm SQLite snapshot before new files finish and enforces WSL consent on warm cache', async (t) => {
+  const tmp = makeTempDir(t)
+  const fakeHome = path.join(tmp, 'home')
+  const webHome = path.join(tmp, 'web-home')
+  const claudeDir = path.join(tmp, 'claude')
+  const codexDir = path.join(tmp, 'codex')
+  const agyDir = path.join(tmp, 'agy')
+  for (const dir of [fakeHome, webHome, claudeDir, codexDir, agyDir]) fs.mkdirSync(dir, { recursive: true })
+
+  const warmUuid = '91919191-1111-4000-8000-000000000001'
+  const freshUuid = '91919191-1111-4000-8000-000000000002'
+  const ts1 = '2026-10-23T10:00:00.000Z'
+  const ts2 = '2026-10-23T11:00:00.000Z'
+
+  writeJsonl(path.join(codexDir, 'sessions', '2026', '10', '23', 'warm.jsonl'), [
+    { timestamp: ts1, type: 'session_meta', payload: { id: warmUuid, cwd: '/repo' } },
+    { timestamp: ts1, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    {
+      timestamp: ts1,
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_usage_includes_reasoning: true,
+          last_token_usage: { input_tokens: 300, output_tokens: 30 },
+          total_token_usage: { input_tokens: 300, output_tokens: 30 },
+        },
+      },
+    },
+  ])
+  writeJsonl(path.join(codexDir, 'session_index.jsonl'), [{ id: warmUuid, thread_name: 'Warm Cached Thread' }])
+
+  const env = isolatedChildEnv({ home: fakeHome, webHome, claude: claudeDir, codex: codexDir, agy: agyDir })
+  const client = createLocalLogsClient()
+  const seed = await client.scan({}, { env })
+  assert.equal(seed.sessions.length, 1)
+
+  // Add a brand-new conversation file and run a streaming child-process scan.
+  writeJsonl(path.join(codexDir, 'sessions', '2026', '10', '23', 'fresh.jsonl'), [
+    { timestamp: ts2, type: 'session_meta', payload: { id: freshUuid, cwd: '/repo' } },
+    { timestamp: ts2, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    {
+      timestamp: ts2,
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_usage_includes_reasoning: true,
+          last_token_usage: { input_tokens: 400, output_tokens: 40 },
+          total_token_usage: { input_tokens: 400, output_tokens: 40 },
+        },
+      },
+    },
+  ])
+
+  const frames: LocalLogsStreamFrame[] = []
+  let resolved = false
+  let warmDeliveredBeforeResolve = false
+  const finalSnap = await client.scan(
+    {},
+    {
+      env,
+      onFrame: (frame) => {
+        frames.push(frame)
+        if (frame.kind === 'snapshot' && frame.includesBuckets === false && !resolved) {
+          warmDeliveredBeforeResolve = true
+        }
+      },
+    },
+  )
+  resolved = true
+
+  assert.equal(warmDeliveredBeforeResolve, true, 'expected warm snapshot frame before scan resolved')
+  const warmFrame = frames.find(
+    (f): f is Extract<LocalLogsStreamFrame, { kind: 'snapshot' }> =>
+      f.kind === 'snapshot' && f.includesBuckets === false,
+  )
+  assert.ok(warmFrame, 'expected warm snapshot frame with includesBuckets: false')
+  assert.equal(warmFrame.data.partial, true)
+  assert.deepEqual(warmFrame.data.buckets, [])
+  assert.equal(
+    warmFrame.data.sessions.some((s) => s.selfKey === expectedOwnerKey(warmUuid) && s.title === 'Warm Cached Thread'),
+    true,
+  )
+  assert.equal(
+    warmFrame.data.sessions.some((s) => s.selfKey === expectedOwnerKey(freshUuid)),
+    false,
+    'warm frame must come from SQLite cache before parsing the new file',
+  )
+  assert.equal(finalSnap.partial, false)
+  assert.equal(finalSnap.sessions.length, 2)
+  assert.equal(
+    finalSnap.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
+    700,
+  )
+
+  // Consent enforcement on warm cache: revoking/omitting a WSL target hides its cached rows from the warm frame too.
+  const hostRoot = path.join(tmp, 'codex-host')
+  const wslRoot = path.join(tmp, 'codex-wsl')
+  const consentCatalog = path.join(tmp, 'cache', 'warm-consent.sqlite')
+  const hostUuid = '92929292-1111-4000-8000-000000000001'
+  const wslUuid = '92929292-1111-4000-8000-000000000002'
+
+  for (const [root, id, tokens] of [
+    [hostRoot, hostUuid, 111],
+    [wslRoot, wslUuid, 222],
+  ] as const) {
+    writeJsonl(path.join(root, 'sessions', '2026', '10', '23', `${id}.jsonl`), [
+      { timestamp: ts1, type: 'session_meta', payload: { id, cwd: '/repo' } },
+      { timestamp: ts1, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+      {
+        timestamp: ts1,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            last_usage_includes_reasoning: true,
+            last_token_usage: { input_tokens: tokens, output_tokens: 10 },
+            total_token_usage: { input_tokens: tokens, output_tokens: 10 },
+          },
+        },
+      },
+    ])
+  }
+
+  const withWsl = scanLocalLogs({
+    roots: { codex: [{ dir: hostRoot }, { dir: wslRoot, env: 'wsl:Ubuntu-24.04' }] },
+    catalogPath: consentCatalog,
+  })
+  assert.equal(withWsl.sessions.length, 2)
+
+  const consentFrames: LocalLogsStreamFrame[] = []
+  scanLocalLogs({
+    roots: { codex: [{ dir: hostRoot }] },
+    catalogPath: consentCatalog,
+    onFrame: (frame) => consentFrames.push(frame),
+  })
+  const warmAfterRevoke = consentFrames.find(
+    (f): f is Extract<LocalLogsStreamFrame, { kind: 'snapshot' }> =>
+      f.kind === 'snapshot' && f.includesBuckets === false,
+  )
+  assert.ok(warmAfterRevoke, 'expected warm snapshot for remaining consented host root')
+  assert.deepEqual(
+    warmAfterRevoke.data.sessions.map((s) => s.selfKey),
+    [expectedOwnerKey(hostUuid)],
+    'revoked WSL rows must be excluded from warm frame',
+  )
+})
+
+test('cold streaming scan applies metadata before sessions and commits before publishing intermediate snapshots', (t) => {
+  const tmp = makeTempDir(t)
+  const agyRoot = path.join(tmp, 'agy')
+  const catalogPath = path.join(tmp, 'cache', 'meta-before-sessions.sqlite')
+
+  const archivedUuid = '93939393-1111-4000-8000-000000000001'
+  const parentUuid = '93939393-1111-4000-8000-000000000002'
+  const subagentUuid = '93939393-1111-4000-8000-000000000003'
+  const regularUuid = '93939393-1111-4000-8000-000000000004'
+
+  fs.mkdirSync(path.join(agyRoot, 'annotations'), { recursive: true })
+  fs.writeFileSync(
+    path.join(agyRoot, 'annotations', `${archivedUuid}.pbtxt`),
+    'archived: true\ntitle: "Archived Should Never Flash"\n',
+    'utf8',
+  )
+  fs.mkdirSync(path.join(agyRoot, 'brain', parentUuid, '.system_generated', 'subagents'), { recursive: true })
+  fs.writeFileSync(
+    path.join(agyRoot, 'brain', parentUuid, '.system_generated', 'subagents', 'sub-1.json'),
+    JSON.stringify({ conversationId: subagentUuid, subagentDescriptor: { role: 'Hidden Subagent' } }),
+    'utf8',
+  )
+
+  // Make archived & subagent files newest so newest-first parsing processes them BEFORE parentUuid.
+  const entries: Array<[string, string, number]> = [
+    [archivedUuid, '2026-10-23T12:04:00.000Z', Date.parse('2026-10-23T12:04:00.000Z')],
+    [subagentUuid, '2026-10-23T12:03:00.000Z', Date.parse('2026-10-23T12:03:00.000Z')],
+    [regularUuid, '2026-10-23T12:02:00.000Z', Date.parse('2026-10-23T12:02:00.000Z')],
+    [parentUuid, '2026-10-23T12:01:00.000Z', Date.parse('2026-10-23T12:01:00.000Z')],
+  ]
+  for (const [id, ts, mtimeMs] of entries) {
+    const file = path.join(agyRoot, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl')
+    writeJsonl(file, [
+      { type: 'USER_INPUT', created_at: ts, content: `Prompt for ${id}` },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: ts,
+        model: 'gemini-4-neon',
+        content: `Reply for ${id}`,
+        tool_calls: [],
+        input_tokens: 100,
+        cache_read_tokens: 0,
+        output_tokens: 10,
+      },
+    ])
+    const d = new Date(mtimeMs)
+    fs.utimesSync(file, d, d)
+  }
+
+  // Advance Date.now() so intermediate streaming snapshots fire deterministically during cold parsing.
+  let fakeNow = Date.now()
+  t.mock.method(Date, 'now', () => {
+    fakeNow += 1_500
+    return fakeNow
+  })
+
+  const roots = { agy: [{ dir: agyRoot }] }
+  let intermediateSnapshots = 0
+  let transcriptsVerified = 0
+
+  const finalSnap = scanLocalLogs({
+    roots,
+    catalogPath,
+    onFrame: (frame) => {
+      if (frame.kind !== 'snapshot') return
+      intermediateSnapshots += 1
+      assert.equal(frame.includesBuckets, false)
+      for (const s of frame.data.sessions) {
+        assert.notEqual(s.selfKey, expectedOwnerKey(archivedUuid), 'archived session must never flash in snapshot')
+        if (s.selfKey === expectedOwnerKey(subagentUuid)) {
+          assert.equal(
+            s.parent?.selfKey,
+            expectedOwnerKey(parentUuid),
+            'subagent must never flash as an unparented top-level row',
+          )
+        }
+        // Commit-before-publish: every session published in an intermediate snapshot must be readable right away.
+        const transcript = readNativeTranscript(s.id, { roots, catalogPath })
+        assert.ok(transcript.events.length > 0, `readTranscript must succeed immediately for ${s.id}`)
+        transcriptsVerified += 1
+      }
+    },
+  })
+
+  assert.ok(intermediateSnapshots > 0, 'expected at least one intermediate streaming snapshot during cold scan')
+  assert.ok(transcriptsVerified > 0, 'expected at least one intermediate session transcript verified')
+  assert.equal(finalSnap.partial, false)
+  assert.equal(
+    finalSnap.sessions.some((s) => s.selfKey === expectedOwnerKey(archivedUuid)),
+    false,
+  )
+  const sub = finalSnap.sessions.find((s) => s.selfKey === expectedOwnerKey(subagentUuid))
+  assert.deepEqual(sub?.parent, { selfKey: expectedOwnerKey(parentUuid), via: 'subagent' })
+})
+
+test('createLocalLogsService streams initial session-only frames, protects settled snapshots from bucketless rescans, and stops tight-looping on scan failure', async () => {
+  const ts1 = '2026-10-23T13:00:00.000Z'
+  const ts2 = '2026-10-23T13:05:00.000Z'
+  const initialSession: ListedNativeSession = {
+    id: 'nat-aaaa000000000001',
+    selfKey: 'aaaa000000000001',
+    agent: 'codex',
+    cwd: '/repo',
+    title: 'Initial',
+    status: 'idle',
+    createdAt: ts1,
+    updatedAt: ts1,
+  }
+  const streamedSession: ListedNativeSession = {
+    id: 'nat-bbbb000000000002',
+    selfKey: 'bbbb000000000002',
+    agent: 'claude',
+    cwd: '/repo',
+    title: 'Streamed Early',
+    status: 'idle',
+    createdAt: ts2,
+    updatedAt: ts2,
+  }
+  const bucketlessStaleWarm: ListedNativeSession = {
+    id: 'nat-cccc000000000003',
+    selfKey: 'cccc000000000003',
+    agent: 'agy',
+    cwd: '/repo',
+    title: 'Bucketless Warm Must Not Overwrite Settled',
+    status: 'idle',
+    createdAt: ts1,
+    updatedAt: ts1,
+  }
+
+  let scanCount = 0
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  let notifyFirstFrame!: () => void
+  const firstFrameEmitted = new Promise<void>((resolve) => {
+    notifyFirstFrame = resolve
+  })
+  let releaseSecond!: () => void
+  const secondGate = new Promise<void>((resolve) => {
+    releaseSecond = resolve
+  })
+  let notifySecondFrame!: () => void
+  const secondFrameEmitted = new Promise<void>((resolve) => {
+    notifySecondFrame = resolve
+  })
+
+  const fakeClient: LocalLogsClient = {
+    request: async () => {
+      throw new Error('unused')
+    },
+    scan: async (_input, opts) => {
+      scanCount += 1
+      if (scanCount === 1) {
+        // Initial scan emits an includesBuckets:false warm frame BEFORE settling.
+        opts?.onFrame?.({
+          version: LOCAL_LOGS_PROTOCOL_VERSION,
+          kind: 'snapshot',
+          includesBuckets: false,
+          done: 1,
+          total: 3,
+          data: {
+            version: LOCAL_LOGS_PROTOCOL_VERSION,
+            scannedAt: ts1,
+            partial: true,
+            buckets: [],
+            sessions: [initialSession],
+            coverage: {},
+          },
+        })
+        notifyFirstFrame()
+        await firstGate
+        return {
+          version: LOCAL_LOGS_PROTOCOL_VERSION,
+          scannedAt: ts1,
+          partial: false,
+          buckets: [
+            {
+              slot: slotOf(ts1),
+              agent: 'codex',
+              model: 'gpt-6.3-astra',
+              usage: { inputTokens: 1234, outputTokens: 100 },
+              requests: 1,
+            },
+          ],
+          sessions: [initialSession],
+          coverage: {},
+        }
+      }
+      // Subsequent rescan emits an includesBuckets:false frame while usageSnapshot is already populated.
+      opts?.onFrame?.({
+        version: LOCAL_LOGS_PROTOCOL_VERSION,
+        kind: 'snapshot',
+        includesBuckets: false,
+        done: 1,
+        total: 4,
+        data: {
+          version: LOCAL_LOGS_PROTOCOL_VERSION,
+          scannedAt: ts2,
+          partial: true,
+          buckets: [],
+          sessions: [bucketlessStaleWarm],
+          coverage: {},
+        },
+      })
+      notifySecondFrame()
+      await secondGate
+      return {
+        version: LOCAL_LOGS_PROTOCOL_VERSION,
+        scannedAt: ts2,
+        partial: false,
+        buckets: [
+          {
+            slot: slotOf(ts2),
+            agent: 'claude',
+            model: 'claude-opus-5-6',
+            usage: { inputTokens: 5678, outputTokens: 200 },
+            requests: 2,
+          },
+        ],
+        sessions: [initialSession, streamedSession],
+        coverage: {},
+      }
+    },
+    readTranscript: async () => ({ events: [], detail: {} }),
+    readSwarm: async () => null,
+    abortAll: async () => {},
+    clearCache: () => {},
+  }
+
+  const service = createLocalLogsService(fakeClient, { refreshWaitMs: 20 })
+  try {
+    // Phase 1 (initial scan): warm session-only frame updates getNativeSessions immediately and keeps history pending.
+    service.warm([])
+    await firstFrameEmitted
+    assert.deepEqual(
+      service.getNativeSessions([]).map((s) => s.id),
+      ['nat-aaaa000000000001'],
+    )
+    assert.deepEqual(service.getHistoryStatus([]), { ready: true, scanning: true, done: 1, total: 3 })
+
+    releaseFirst()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    const firstUsage = await service.getUsage(false, [])
+    assert.equal(firstUsage.scanning, false)
+    assert.equal(firstUsage.snapshot?.buckets[0]?.usage.inputTokens, 1234)
+    assert.equal(service.getHistoryStatus([]).scanning, false)
+
+    // Phase 2 (subsequent rescan after initial settle):
+    // - getHistoryStatus().scanning stays false (initial history already settled)
+    // - getUsage().scanning reports true while rescan is in flight and preserves cached 1234 buckets
+    // - bucketless includesBuckets:false frame does NOT overwrite settled getNativeSessions()
+    const refreshPromise = service.getUsage(true, [])
+    await secondFrameEmitted
+    const midUsage = await refreshPromise
+
+    assert.equal(midUsage.scanning, true, 'getUsage must still report scanning: true while background rescan runs')
+    assert.equal(
+      midUsage.snapshot?.buckets[0]?.usage.inputTokens,
+      1234,
+      'intermediate includesBuckets:false frame must NOT wipe previously loaded Usage buckets',
+    )
+    assert.equal(
+      service.getHistoryStatus([]).scanning,
+      false,
+      'subsequent rescan must NOT re-enter pending history scanning state after initial settle',
+    )
+    assert.deepEqual(
+      service.getNativeSessions([]).map((s) => s.id),
+      ['nat-aaaa000000000001'],
+      'bucketless warm frame must NOT overwrite settled deduplicated sessionSnapshot',
+    )
+
+    releaseSecond()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    const finalUsage = await service.getUsage(false, [])
+    assert.equal(finalUsage.scanning, false)
+    assert.equal(finalUsage.snapshot?.buckets[0]?.usage.inputTokens, 5678)
+    assert.deepEqual(
+      service.getNativeSessions([]).map((s) => s.id),
+      ['nat-aaaa000000000001', 'nat-bbbb000000000002'],
+    )
+  } finally {
+    await service.close()
+  }
+
+  // Failing scan must settle ready: true, scanning: false and NOT respawn in a tight loop on subsequent polls.
+  let failCalls = 0
+  const failingClient: LocalLogsClient = {
+    request: async () => {
+      throw new Error('unused')
+    },
+    scan: async () => {
+      failCalls += 1
+      throw new Error('disk temporarily unavailable')
+    },
+    readTranscript: async () => ({ events: [], detail: {} }),
+    readSwarm: async () => null,
+    abortAll: async () => {},
+    clearCache: () => {},
+  }
+  const failingService = createLocalLogsService(failingClient, { refreshWaitMs: 60, sessionStaleMs: 60_000 })
+  try {
+    const failedUsage = await failingService.getUsage(false, [])
+    assert.equal(failedUsage.scanning, false)
+    assert.equal(failCalls, 1)
+    assert.equal(failingService.getHistoryStatus([]).ready, true)
+    assert.equal(failingService.getHistoryStatus([]).scanning, false)
+
+    // Repeated polls within sessionStaleMs must NOT respawn the failed scan.
+    failingService.getNativeSessions([])
+    failingService.warm([])
+    await failingService.getUsage(false, [])
+    assert.equal(failCalls, 1, 'failed scan must not respawn in a tight loop')
+  } finally {
+    await failingService.close()
+  }
+})
+
+test('safe pruning preserves cached WSL rows when a WSL root is temporarily inaccessible while pruning deleted local files', (t) => {
+  const tmp = makeTempDir(t)
+  const hostRoot = path.join(tmp, 'codex-host')
+  const wslRoot = path.join(tmp, 'codex-wsl')
+  const wslMoved = path.join(tmp, 'codex-wsl-offline')
+  const catalogPath = path.join(tmp, 'cache', 'safe-prune.sqlite')
+  const ts = '2026-10-23T14:00:00.000Z'
+
+  const hostKeepUuid = '94949494-1111-4000-8000-000000000001'
+  const hostDeleteUuid = '94949494-1111-4000-8000-000000000002'
+  const wslKeepUuid = '94949494-1111-4000-8000-000000000003'
+
+  const makeCodexFile = (root: string, name: string, id: string, tokens: number) => {
+    const file = path.join(root, 'sessions', '2026', '10', '23', name)
+    writeJsonl(file, [
+      { timestamp: ts, type: 'session_meta', payload: { id, cwd: '/repo' } },
+      { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+      {
+        timestamp: ts,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            last_usage_includes_reasoning: true,
+            last_token_usage: { input_tokens: tokens, output_tokens: 10 },
+            total_token_usage: { input_tokens: tokens, output_tokens: 10 },
+          },
+        },
+      },
+    ])
+    return file
+  }
+
+  makeCodexFile(hostRoot, 'keep.jsonl', hostKeepUuid, 100)
+  const deletedHostFile = makeCodexFile(hostRoot, 'delete.jsonl', hostDeleteUuid, 200)
+  makeCodexFile(wslRoot, 'wsl.jsonl', wslKeepUuid, 300)
+
+  const roots = { codex: [{ dir: hostRoot }, { dir: wslRoot, env: 'wsl:Ubuntu-24.04' }] }
+  const first = scanLocalLogs({ roots, catalogPath })
+  assert.equal(first.sessions.length, 3)
+  assert.equal(
+    first.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
+    600,
+  )
+
+  // Delete one local file inside the walked host root, and make the configured WSL root temporarily inaccessible.
+  fs.rmSync(deletedHostFile)
+  fs.renameSync(wslRoot, wslMoved)
+
+  const second = scanLocalLogs({ roots, catalogPath })
+  const keysAfter = new Set(second.sessions.map((s) => s.selfKey))
+  assert.equal(keysAfter.has(expectedOwnerKey(hostKeepUuid)), true, 'existing host file must remain')
+  assert.equal(keysAfter.has(expectedOwnerKey(hostDeleteUuid)), false, 'deleted host file must be pruned')
+  assert.equal(
+    keysAfter.has(expectedOwnerKey(wslKeepUuid)),
+    true,
+    'cached WSL row must NOT be wiped when WSL root is temporarily unreachable',
+  )
+  assert.equal(
+    second.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
+    400,
+  )
+
+  // Verify catalog-v1.sqlite itself retained the WSL row and pruned only the deleted host row.
+  const db = new DatabaseSync(catalogPath, { readOnly: true })
+  try {
+    const rows = db.prepare('SELECT file_path FROM files').all() as Array<{ file_path: string }>
+    assert.equal(
+      rows.some((r) => r.file_path.includes('delete.jsonl')),
+      false,
+    )
+    assert.equal(
+      rows.some((r) => r.file_path.includes('wsl.jsonl')),
+      true,
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('omitting budgetMs indexes all files in a single pass while an explicit budgetMs still checkpoints cleanly', (t) => {
+  const tmp = makeTempDir(t)
+  const agyRoot = path.join(tmp, 'agy')
+  const singlePassCatalog = path.join(tmp, 'cache', 'single-pass.sqlite')
+  const budgetedCatalog = path.join(tmp, 'cache', 'explicit-budget.sqlite')
+
+  for (let i = 0; i < 6; i += 1) {
+    writeJsonl(
+      path.join(
+        agyRoot,
+        'brain',
+        `95959595-1111-4000-8000-00000000000${i}`,
+        '.system_generated',
+        'logs',
+        'transcript.jsonl',
+      ),
+      [
+        {
+          type: 'PLANNER_RESPONSE',
+          created_at: `2026-10-23T15:0${i}:00.000Z`,
+          model: 'gemini-4-neon',
+          content: `Done ${i}`,
+          tool_calls: [],
+          input_tokens: 100,
+          cache_read_tokens: 0,
+          output_tokens: 10,
+        },
+      ],
+    )
+  }
+
+  // Advance virtual Date.now() by 20s per call (well past the legacy 15s cap) to prove omitting budgetMs never stops early.
+  let fakeNow = Date.now()
+  t.mock.method(Date, 'now', () => {
+    fakeNow += 20_000
+    return fakeNow
+  })
+
+  const roots = { agy: [{ dir: agyRoot }] }
+  const singlePass = scanLocalLogs({ roots, catalogPath: singlePassCatalog })
+  assert.equal(singlePass.partial, false)
+  assert.equal(singlePass.coverage.agy?.filesRemaining ?? 0, 0)
+  assert.equal(singlePass.sessions.length, 6)
+  assert.equal(
+    singlePass.buckets.reduce((sum, b) => sum + b.usage.inputTokens, 0),
+    600,
+  )
+
+  // Explicit budgetMs: 0 must still checkpoint cleanly with partial: true.
+  const checkpointed = scanLocalLogs({ roots, catalogPath: budgetedCatalog, budgetMs: 0 })
+  assert.equal(checkpointed.partial, true)
+  assert.ok((checkpointed.coverage.agy?.filesRemaining ?? 0) > 0)
+})
+
+test('warm Phase 0 snapshot emits host + consented WSL cached rows before touching unreachable WSL roots, and privacy hardening scrubs transcript errors & temp dirs', (t) => {
+  const tmp = makeTempDir(t)
+  const hostRoot = path.join(tmp, 'codex-host')
+  const wslRoot = path.join(tmp, 'codex-wsl')
+  const wslOffline = path.join(tmp, 'codex-wsl-moved')
+  const catalogPath = path.join(tmp, 'cache', 'phase0-and-privacy.sqlite')
+  const ts = '2026-10-23T16:00:00.000Z'
+
+  const hostUuid = '96969696-1111-4000-8000-000000000001'
+  const wslUuid = '96969696-1111-4000-8000-000000000002'
+  const writeCodex = (root: string, id: string, tokens: number) => {
+    const file = path.join(root, 'sessions', '2026', '10', '23', `${id}.jsonl`)
+    writeJsonl(file, [
+      { timestamp: ts, type: 'session_meta', payload: { id, cwd: '/repo' } },
+      { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+      {
+        timestamp: ts,
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            last_usage_includes_reasoning: true,
+            last_token_usage: { input_tokens: tokens, output_tokens: 10 },
+            total_token_usage: { input_tokens: tokens, output_tokens: 10 },
+          },
+        },
+      },
+    ])
+    return file
+  }
+
+  const hostFile = writeCodex(hostRoot, hostUuid, 150)
+  writeCodex(wslRoot, wslUuid, 250)
+
+  const seeded = scanLocalLogs({
+    roots: { codex: [{ dir: hostRoot }, { dir: wslRoot, env: 'wsl:Ubuntu-24.04' }] },
+    catalogPath,
+  })
+  assert.equal(seeded.sessions.length, 2)
+
+  // Make the WSL directory unreachable; Phase 0 warm snapshot must STILL emit host + consented WSL cached rows BEFORE progress!
+  fs.renameSync(wslRoot, wslOffline)
+  const consentedFrames: LocalLogsStreamFrame[] = []
+  scanLocalLogs({
+    roots: { codex: [{ dir: hostRoot }, { dir: wslRoot, env: 'wsl:Ubuntu-24.04' }] },
+    wslTargets: [{ distro: 'Ubuntu-24.04', agents: ['codex'] }],
+    catalogPath,
+    onFrame: (frame) => consentedFrames.push(frame),
+  })
+  assert.equal(consentedFrames[0]?.kind, 'snapshot', 'warm snapshot must emit before Phase 1 progress/walk')
+  if (consentedFrames[0]?.kind !== 'snapshot') assert.fail('expected warm snapshot first')
+  assert.equal(consentedFrames[0].includesBuckets, false)
+  assert.deepEqual(
+    consentedFrames[0].data.sessions.map((s) => s.selfKey).sort(),
+    [expectedOwnerKey(hostUuid), expectedOwnerKey(wslUuid)].sort(),
+  )
+
+  // Privacy #8: unreadable transcript file (EISDIR) must throw structured forbidden error with zero OS path or raw UUID.
+  const hostSession = seeded.sessions.find((s) => s.selfKey === expectedOwnerKey(hostUuid))
+  assert.ok(hostSession)
+  fs.rmSync(hostFile)
+  fs.mkdirSync(hostFile)
+  assert.throws(
+    () => readNativeTranscript(hostSession.id, { roots: { codex: [{ dir: hostRoot }] }, catalogPath }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error)
+      assert.equal('code' in err && err.code, 'forbidden')
+      assert.equal(err.message.includes(hostUuid), false, `error leaked raw UUID: ${err.message}`)
+      assert.equal(err.message.includes(hostRoot), false, `error leaked filesystem path: ${err.message}`)
+      return true
+    },
+  )
+
+  // Privacy #9: purgeLocalLogsCache sweeps dead-PID copy.sqlite* dirs under sidelit-web-sqlite-tmp without touching unrelated dirs.
+  const isolatedTmp = path.join(tmp, 'isolated-tmp')
+  const staleTempDir = path.join(isolatedTmp, 'sidelit-web-sqlite-tmp', '99999999-stale')
+  const unrelatedDir = path.join(isolatedTmp, 'keep-unrelated-dir')
+  const webHome = path.join(tmp, 'web-home-purge')
+  fs.mkdirSync(staleTempDir, { recursive: true })
+  fs.writeFileSync(path.join(staleTempDir, 'copy.sqlite'), 'temp-copy', 'utf8')
+  fs.mkdirSync(unrelatedDir, { recursive: true })
+  fs.writeFileSync(path.join(unrelatedDir, 'keep.txt'), 'keep', 'utf8')
+
+  const prevTmp = process.env.TMP
+  const prevTemp = process.env.TEMP
+  const prevTmpdir = process.env.TMPDIR
+  process.env.TMP = isolatedTmp
+  process.env.TEMP = isolatedTmp
+  process.env.TMPDIR = isolatedTmp
+  try {
+    purgeLocalLogsCache({ SIDELIT_WEB_HOME: webHome, TMP: isolatedTmp, TEMP: isolatedTmp, TMPDIR: isolatedTmp })
+  } finally {
+    if (prevTmp === undefined) delete process.env.TMP
+    else process.env.TMP = prevTmp
+    if (prevTemp === undefined) delete process.env.TEMP
+    else process.env.TEMP = prevTemp
+    if (prevTmpdir === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = prevTmpdir
+  }
+  assert.equal(
+    fs.existsSync(staleTempDir),
+    false,
+    'purgeLocalLogsCache must delete dead-PID copy dirs under sidelit-web-sqlite-tmp',
+  )
+  assert.equal(fs.existsSync(path.join(unrelatedDir, 'keep.txt')), true, 'unrelated temp dirs must stay untouched')
+})
+
+test('v2 legacy catalog scrub physically removes Codex threads.title bytes via application_id = 2 without re-indexing .jsonl files', (t) => {
+  const tmp = makeTempDir(t)
+  const codexRoot = path.join(tmp, 'codex')
+  const catalogPath = path.join(tmp, 'cache', 'upgrade-v2-scrub.sqlite')
+  const codexUuid = '97979797-1111-4000-8000-000000000001'
+  const canary = 'SECRET_RAW_CODEX_PROMPT_CANARY_998877'
+  const ts = '2026-10-23T17:00:00.000Z'
+
+  writeJsonl(path.join(codexRoot, 'sessions', '2026', '10', '23', 'existing.jsonl'), [
+    { timestamp: ts, type: 'session_meta', payload: { id: codexUuid, cwd: '/repo' } },
+    { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    {
+      timestamp: ts,
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_usage_includes_reasoning: true,
+          last_token_usage: { input_tokens: 500, output_tokens: 50 },
+          total_token_usage: { input_tokens: 500, output_tokens: 50 },
+        },
+      },
+    },
+  ])
+
+  const roots = { codex: [{ dir: codexRoot }] }
+  const initial = scanLocalLogs({ roots, catalogPath })
+  assert.equal(initial.sessions.length, 1)
+
+  // Downgrade DB on disk to legacy v0.2.0 (user_version = 2, application_id = 0) with a Codex state_5.sqlite meta_titles canary.
+  const legacyStatePath = path.join(codexRoot, 'state_5.sqlite')
+  const legacyFileKey = `codex-state\0${legacyStatePath}`
+  const seedDb = new DatabaseSync(catalogPath)
+  try {
+    seedDb
+      .prepare(
+        'INSERT INTO files (file_key, agent, env, file_path, mtime_ms, size, parser_ver) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(legacyFileKey, 'codex', '', legacyStatePath, 1000, 4096, 3)
+    seedDb
+      .prepare(
+        'INSERT INTO meta_titles (file_key, self_key, agent, env, title, cwd, parent_self_key, archived, is_internal) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(legacyFileKey, expectedOwnerKey(codexUuid), 'codex', '', canary, '/repo', null, 0, 0)
+    seedDb.exec('PRAGMA user_version = 2; PRAGMA application_id = 0')
+    seedDb.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+  } finally {
+    seedDb.close()
+  }
+
+  const readRawBytes = () =>
+    fs.readFileSync(catalogPath).toString('latin1') +
+    (fs.existsSync(`${catalogPath}-wal`) ? fs.readFileSync(`${catalogPath}-wal`).toString('latin1') : '')
+
+  assert.equal(
+    readRawBytes().includes(canary),
+    true,
+    'test precondition: legacy DB must physically contain canary bytes',
+  )
+
+  // Upgrading via scanLocalLogs must VACUUM + WAL-truncate the canary out WITHOUT re-reading the cached .jsonl file.
+  const readSpy = t.mock.method(fs, 'readFileSync')
+  const upgraded = scanLocalLogs({ roots, catalogPath })
+  const jsonlReads = readSpy.mock.calls.filter((call) => String(call.arguments[0]).endsWith('.jsonl'))
+  assert.equal(
+    jsonlReads.length,
+    0,
+    'v2 scrub migration must preserve existing .jsonl conversations without re-reading',
+  )
+  assert.equal(upgraded.sessions.length, 1)
+  assert.equal(upgraded.sessions[0].selfKey, expectedOwnerKey(codexUuid))
+  assert.equal(upgraded.buckets[0]?.usage.inputTokens, 500)
+
+  const checkDb = new DatabaseSync(catalogPath, { readOnly: true })
+  try {
+    const verRow = checkDb.prepare('PRAGMA user_version').get() as { user_version: number }
+    const appIdRow = checkDb.prepare('PRAGMA application_id').get() as { application_id: number }
+    assert.equal(verRow.user_version, 2)
+    assert.equal(appIdRow.application_id, 2)
+  } finally {
+    checkDb.close()
+  }
+
+  assert.equal(
+    readRawBytes().includes(canary),
+    false,
+    'scrubbed SQLite file + WAL must contain zero residual bytes of legacy Codex threads.title',
+  )
+})
+
+test('readNativeTranscript scrubs raw OS paths and UUIDs on EACCES for a real regular .jsonl file', (t) => {
+  const tmp = makeTempDir(t)
+  const codexRoot = path.join(tmp, 'codex')
+  const catalogPath = path.join(tmp, 'cache', 'eacces-scrub.sqlite')
+  const secretUuid = '12345678-1234-1234-1234-123456789abc'
+  const ts = '2026-10-23T17:30:00.000Z'
+
+  const transcriptFile = path.join(codexRoot, 'sessions', '2026', '10', '23', `${secretUuid}.jsonl`)
+  writeJsonl(transcriptFile, [
+    { timestamp: ts, type: 'session_meta', payload: { id: secretUuid, cwd: '/repo' } },
+    { timestamp: ts, type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+    {
+      timestamp: ts,
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Hello' }] },
+    },
+  ])
+
+  const roots = { codex: [{ dir: codexRoot }] }
+  const snapshot = scanLocalLogs({ roots, catalogPath })
+  const session = snapshot.sessions.find((s) => s.selfKey === expectedOwnerKey(secretUuid))
+  assert.ok(session)
+
+  const origReadFileSync = fs.readFileSync
+  const stub = t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+    if (String(args[0]).endsWith(`${secretUuid}.jsonl`)) {
+      throw Object.assign(new Error(`EACCES: permission denied, open 'C:\\Users\\secret\\${secretUuid}.jsonl'`), {
+        code: 'EACCES',
+        path: `C:\\Users\\secret\\${secretUuid}.jsonl`,
+      })
+    }
+    return origReadFileSync.apply(fs, args)
+  })
+  try {
+    assert.throws(
+      () => readNativeTranscript(session.id, { roots, catalogPath }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.equal('code' in err && err.code, 'forbidden')
+        assert.equal(err.message.includes('secret'), false, `error leaked secret path: ${err.message}`)
+        assert.equal(err.message.includes(secretUuid), false, `error leaked raw UUID: ${err.message}`)
+        return true
+      },
+    )
+  } finally {
+    stub.mock.restore()
+  }
 })

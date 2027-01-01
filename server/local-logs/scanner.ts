@@ -1,4 +1,5 @@
 // Child-only offline local-log scanner writing usage buckets, native conversation metadata, and proven links to SQLite.
+import fs from 'node:fs'
 import path from 'node:path'
 import type { Agent, PriceTier, Usage, UsageSlice, WslTarget } from '../../shared/contract.ts'
 import {
@@ -6,10 +7,13 @@ import {
   type ListedNativeSession,
   LOCAL_LOGS_PROTOCOL_VERSION,
   type LocalLogsSnapshot,
+  type LocalLogsStreamFrame,
   type UsageBucket,
 } from '../../shared/local-logs.ts'
+import { sweepSqliteTempCopies } from './cache.ts'
 import {
   CATALOG_PARSER_VERSION,
+  type CatalogDb,
   type FileRow,
   openCatalogDb,
   type StoredClaudeRecord,
@@ -19,6 +23,7 @@ import {
 } from './catalog-db.ts'
 import {
   addUsage,
+  codexStateFileKey,
   type FileFingerprint,
   FUTURE_SLACK_MS,
   hash24,
@@ -29,9 +34,18 @@ import {
   statSqliteDb,
   stripWinPrefix,
 } from './decode.ts'
-import { type AgentRoots, discoverRoots, resolveCatalogPath } from './paths.ts'
 import {
-  listAgyTranscripts,
+  type AgentRoots,
+  type DiscoveredRoot,
+  discoverHostRoots,
+  discoverWslRoots,
+  isValidWslDistroName,
+  realDir,
+  resolveCatalogPath,
+  type UnreachableWslRoot,
+} from './paths.ts'
+import {
+  listAgyTranscriptEntries,
   parseAgyAnnotationsFiles,
   parseAgyChildrenFiles,
   parseAgyMetaDb,
@@ -52,8 +66,9 @@ import {
 
 export { ownerKey } from './decode.ts'
 
-const DEFAULT_BUDGET_MS = 15_000
 const CHECKPOINT_EVERY = 40
+const PROGRESS_INTERVAL_MS = 500
+const INITIAL_SNAPSHOT_INTERVAL_MS = 1_000
 const MAX_TOP_SESSIONS_PER_AGENT = 300
 
 export interface ScanOptions {
@@ -63,6 +78,8 @@ export interface ScanOptions {
   roots?: Partial<AgentRoots>
   /** Optional catalog DB path override for unit tests; pass null for in-memory SQLite. */
   catalogPath?: string | null
+  /** Optional streaming callback invoked synchronously with warm, progress, and interim snapshot frames. */
+  onFrame?: (frame: LocalLogsStreamFrame) => void
 }
 
 interface WorkItem {
@@ -128,15 +145,97 @@ function makeMetaFileRow(desc: MetaImportDescriptor): FileRow {
   }
 }
 
-function resolveRoots(options: ScanOptions): AgentRoots {
-  if (options.roots) {
-    return {
-      claude: options.roots.claude ?? [],
-      codex: options.roots.codex ?? [],
-      agy: options.roots.agy ?? [],
+interface RootMatcher {
+  env: string
+  dir: string
+  prefix: string
+}
+
+function normalizePath(target: string): string {
+  return process.platform === 'win32' ? target.toLowerCase() : target
+}
+
+function isDirReadable(dir: string): boolean {
+  try {
+    fs.readdirSync(dir)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function buildRootMatchers(roots: DiscoveredRoot[], requireAccessible: boolean): RootMatcher[] {
+  const matchers: RootMatcher[] = []
+  const seen = new Set<string>()
+  const add = (env: string, dirPath: string): void => {
+    const normEnv = env.toLowerCase()
+    const normDir = normalizePath(dirPath)
+    const normPrefix = normDir.endsWith(path.sep) ? normDir : `${normDir}${path.sep}`
+    const key = `${normEnv}\0${normDir}`
+    if (seen.has(key)) return
+    seen.add(key)
+    matchers.push({ env: normEnv, dir: normDir, prefix: normPrefix })
+  }
+
+  for (const root of roots) {
+    const env = root.env ?? ''
+    const resolved = path.resolve(root.dir)
+    if (requireAccessible) {
+      const real = realDir(root.dir)
+      if (!real) continue
+      add(env, real)
+      add(env, resolved)
+    } else {
+      add(env, resolved)
     }
   }
-  return discoverRoots({ wslTargets: options.wslTargets })
+  return matchers
+}
+
+function matchesRootPrefix(filePath: string, env: string, matchers: RootMatcher[]): boolean {
+  if (matchers.length === 0) return false
+  const normEnv = env.toLowerCase()
+  const norm = normalizePath(path.resolve(filePath))
+  return matchers.some((m) => m.env === normEnv && (norm.startsWith(m.prefix) || norm === m.dir))
+}
+
+function buildConsentedWslMap(wslTargets?: WslTarget[]): Map<string, Set<Agent>> {
+  const map = new Map<string, Set<Agent>>()
+  for (const target of wslTargets ?? []) {
+    const distro = target.distro.trim()
+    if (!isValidWslDistroName(distro) || target.agents.length === 0) continue
+    const envKey = `wsl:${distro.toLowerCase()}`
+    let agents = map.get(envKey)
+    if (!agents) {
+      agents = new Set()
+      map.set(envKey, agents)
+    }
+    for (const agent of target.agents) agents.add(agent)
+  }
+  return map
+}
+
+function cloneCoverage(coverage: Partial<Record<Agent, AgentCoverage>>): Partial<Record<Agent, AgentCoverage>> {
+  const out: Partial<Record<Agent, AgentCoverage>> = {}
+  for (const agent of ['claude', 'codex', 'agy'] as const) {
+    const cov = coverage[agent]
+    if (cov) out[agent] = { ...cov }
+  }
+  return out
+}
+
+function splitExplicitRoots(roots: Partial<AgentRoots>): { host: AgentRoots; wsl: AgentRoots } {
+  const split = (list: DiscoveredRoot[] = []) => ({
+    host: list.filter((r) => !r.env),
+    wsl: list.filter((r) => Boolean(r.env)),
+  })
+  const claude = split(roots.claude)
+  const codex = split(roots.codex)
+  const agy = split(roots.agy)
+  return {
+    host: { claude: claude.host, codex: codex.host, agy: agy.host },
+    wsl: { claude: claude.wsl, codex: codex.wsl, agy: agy.wsl },
+  }
 }
 
 function resolveEffectiveCatalogPath(options: ScanOptions): string | null {
@@ -176,7 +275,7 @@ function collectMetaImports(roots: AgentRoots, warnings: string[]): MetaImportDe
     const stateFp = stateDbPath ? statSqliteDb(stateDbPath) : null
     if (stateDbPath && stateFp) {
       descriptors.push({
-        fileKey: hash24(`codex-state\0${env}\0${stateDbPath}`),
+        fileKey: codexStateFileKey(env, stateDbPath),
         agent: 'codex',
         env,
         filePath: stateDbPath,
@@ -220,7 +319,7 @@ function collectMetaImports(roots: AgentRoots, warnings: string[]): MetaImportDe
     }
 
     const annDir = path.join(root.dir, 'annotations')
-    const annScan = scanAgyAnnotationsMeta(annDir)
+    const annScan = scanAgyAnnotationsMeta(annDir, root.dir)
     if (annScan) {
       descriptors.push({
         fileKey: hash24(`agy-annotations\0${env}\0${annDir}`),
@@ -228,12 +327,12 @@ function collectMetaImports(roots: AgentRoots, warnings: string[]): MetaImportDe
         env,
         filePath: annDir,
         fp: annScan.fp,
-        parse: () => parseAgyAnnotationsFiles(annScan.files, env),
+        parse: () => parseAgyAnnotationsFiles(annScan.files, env, root.dir),
       })
     }
 
     const brainDir = path.join(root.dir, 'brain')
-    const childScan = scanAgyChildrenMeta(brainDir)
+    const childScan = scanAgyChildrenMeta(brainDir, root.dir)
     if (childScan) {
       descriptors.push({
         fileKey: hash24(`agy-children\0${env}\0${brainDir}`),
@@ -241,7 +340,7 @@ function collectMetaImports(roots: AgentRoots, warnings: string[]): MetaImportDe
         env,
         filePath: brainDir,
         fp: childScan.fp,
-        parse: () => parseAgyChildrenFiles(childScan.files, env),
+        parse: () => parseAgyChildrenFiles(childScan.files, env, root.dir),
       })
     }
   }
@@ -249,24 +348,248 @@ function collectMetaImports(roots: AgentRoots, warnings: string[]): MetaImportDe
   return descriptors
 }
 
-/** Runs one unified time-budgeted scan into SQLite catalog-v1.sqlite, returning usage buckets and capped native sessions. */
+function buildSessionsView(
+  db: CatalogDb,
+  allowedKeys: Set<string>,
+  nowMs: number,
+  usageData?: {
+    fileUsage: Map<string, Usage>
+    fileSlices: Map<string, Map<string, UsageSlice>>
+  },
+): {
+  sessions: ListedNativeSession[]
+  archivedSelfKeys: string[]
+  shellLinks: StoredShellLink[]
+} {
+  const metaOverlay = new Map<string, StoredMetaTitle>()
+  for (const m of db.readMetaTitles(allowedKeys)) {
+    const key = `${m.agent}\0${m.env}\0${m.selfKey}`
+    const prev = metaOverlay.get(key)
+    metaOverlay.set(key, {
+      selfKey: m.selfKey,
+      agent: m.agent,
+      env: m.env,
+      title: m.title ?? prev?.title ?? null,
+      cwd: m.cwd ?? prev?.cwd ?? null,
+      parentSelfKey: m.parentSelfKey ?? prev?.parentSelfKey ?? null,
+      archived: Boolean(m.archived || prev?.archived),
+      isInternal: Boolean(m.isInternal || prev?.isInternal),
+    })
+  }
+
+  const allShellLinks = db.readShellLinks(allowedKeys)
+  const shellLinksByTarget = new Map<string, StoredShellLink[]>()
+  for (const link of allShellLinks) {
+    const key = `${link.targetAgent}\0${link.targetSelfKey}`
+    const list = shellLinksByTarget.get(key)
+    if (list) list.push(link)
+    else shellLinksByTarget.set(key, [link])
+  }
+
+  const scopeKey = (env: string, selfKey: string): string => (env ? `${env}\0${selfKey}` : selfKey)
+  const archivedSelfKeys = new Set<string>()
+  const parentBySelfKey = new Map<string, string>()
+  for (const meta of metaOverlay.values()) {
+    const scoped = scopeKey(meta.env, meta.selfKey)
+    if (meta.archived || meta.isInternal) archivedSelfKeys.add(scoped)
+    if (meta.parentSelfKey && !parentBySelfKey.has(scoped)) {
+      parentBySelfKey.set(scoped, scopeKey(meta.env, meta.parentSelfKey))
+    }
+  }
+
+  const allConvs = db.readConversations(allowedKeys)
+  for (const conv of allConvs) {
+    const meta = metaOverlay.get(`${conv.agent}\0${conv.env}\0${conv.selfKey}`)
+    const scoped = scopeKey(conv.env, conv.selfKey)
+    if (conv.archived || meta?.archived || meta?.isInternal) archivedSelfKeys.add(scoped)
+    const explicitParent = conv.parentSelfKey ?? meta?.parentSelfKey ?? null
+    if (explicitParent) parentBySelfKey.set(scoped, scopeKey(conv.env, explicitParent))
+  }
+
+  const createsParentCycle = (childKey: string, candidateParent: string): boolean => {
+    const visited = new Set<string>([childKey])
+    let cur: string | undefined = candidateParent
+    while (cur) {
+      if (visited.has(cur)) return true
+      visited.add(cur)
+      cur = parentBySelfKey.get(cur)
+    }
+    return false
+  }
+
+  const resolved = allConvs.map((conv) => {
+    const scoped = scopeKey(conv.env, conv.selfKey)
+    const meta = metaOverlay.get(`${conv.agent}\0${conv.env}\0${conv.selfKey}`)
+    let parentSelfKey = conv.parentSelfKey ?? meta?.parentSelfKey ?? null
+    let parentVia: 'subagent' | 'shell' | null = parentSelfKey ? (conv.parentVia ?? 'subagent') : null
+    if (!parentSelfKey) {
+      const candidates = shellLinksByTarget.get(`${conv.agent}\0${conv.selfKey}`)
+      const match = candidates?.find(
+        (link) =>
+          matchesNativeShellSpawn(link, conv.createdAtMs) &&
+          !createsParentCycle(scoped, scopeKey(conv.env, link.parentSelfKey)),
+      )
+      if (match) {
+        parentSelfKey = match.parentSelfKey
+        parentVia = 'shell'
+        parentBySelfKey.set(scoped, scopeKey(conv.env, parentSelfKey))
+      }
+    }
+    return { conv, meta, parentSelfKey, parentVia }
+  })
+
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const [childKey, parentKey] of parentBySelfKey) {
+      if (archivedSelfKeys.has(parentKey) && !archivedSelfKeys.has(childKey)) {
+        archivedSelfKeys.add(childKey)
+        changed = true
+      }
+    }
+  }
+
+  const enriched: ListedNativeSession[] = []
+  for (const { conv, meta, parentSelfKey, parentVia } of resolved) {
+    const scoped = scopeKey(conv.env, conv.selfKey)
+    const parentScoped = parentSelfKey !== null ? scopeKey(conv.env, parentSelfKey) : null
+    // Exclude archived/internal sessions and their descendants from ListedNativeSession (usage buckets stay untouched).
+    if (archivedSelfKeys.has(scoped) || (parentScoped !== null && archivedSelfKeys.has(parentScoped))) {
+      archivedSelfKeys.add(scoped)
+      continue
+    }
+
+    const title = conv.vendorTitle || meta?.title || undefined
+    const cwd = stripWinPrefix(conv.cwd || meta?.cwd || '')
+    const headlessRoot =
+      !parentSelfKey &&
+      conv.agent === 'agy' &&
+      conv.filePath.split(/[\\/]/).some((seg) => seg === 'antigravity-cli' || seg === 'antigravity-acp')
+    const isLive = conv.lastTurnOpen && nowMs - conv.updatedAtMs < LIVE_WINDOW_MS
+    const ZERO_USAGE: Usage = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 }
+    const baseUsage = usageData ? (usageData.fileUsage.get(conv.fileKey) ?? ZERO_USAGE) : conv.usage
+    const slices = usageData ? [...(usageData.fileSlices.get(conv.fileKey)?.values() ?? [])] : []
+    const needsBreakdown =
+      slices.length > 1 ||
+      slices.some((s) => s.tier !== undefined) ||
+      (slices.length === 1 && slices[0].model !== (conv.model ?? ''))
+    const sessionUsage: Usage = needsBreakdown ? { ...baseUsage, breakdown: slices } : baseUsage
+    const hasUsage = sessionUsage.inputTokens > 0 || sessionUsage.outputTokens > 0
+    enriched.push({
+      id: conv.publicId,
+      selfKey: conv.selfKey,
+      agent: conv.agent,
+      ...(conv.env ? { env: conv.env } : {}),
+      cwd,
+      ...(conv.branch ? { branch: conv.branch } : {}),
+      ...(title ? { title } : {}),
+      ...(conv.model ? { model: conv.model } : {}),
+      ...(conv.effort ? { effort: conv.effort } : {}),
+      status: isLive ? 'running' : 'idle',
+      createdAt: new Date(conv.createdAtMs).toISOString(),
+      updatedAt: new Date(conv.updatedAtMs).toISOString(),
+      ...(hasUsage ? { usage: sessionUsage } : {}),
+      ...(parentSelfKey && parentVia ? { parent: { selfKey: parentSelfKey, via: parentVia } } : {}),
+      ...(conv.forkedFromSelfKey ? { forkedFrom: conv.forkedFromSelfKey } : {}),
+      ...(conv.hasSwarm ? { hasSwarm: true } : {}),
+      ...(conv.lastTurnOpen ? { openTurn: true } : {}),
+      ...(headlessRoot ? { headlessRoot: true } : {}),
+    })
+  }
+
+  return {
+    sessions: selectCappedWithClosure(enriched, MAX_TOP_SESSIONS_PER_AGENT),
+    archivedSelfKeys: [...archivedSelfKeys].sort(),
+    shellLinks: allShellLinks,
+  }
+}
+
+/** Runs one single-pass streaming scan into SQLite catalog-v1.sqlite, returning usage buckets and capped native sessions. */
 export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
-  const budgetMs = options.budgetMs ?? DEFAULT_BUDGET_MS
+  sweepSqliteTempCopies(10 * 60_000)
+
+  const budgetMs = options.budgetMs
+  const onFrame = options.onFrame
   const nowMs = Date.now()
   const maxValidMs = nowMs + FUTURE_SLACK_MS
   const warnings: string[] = []
   const coverage: Partial<Record<Agent, AgentCoverage>> = {}
-  const roots = resolveRoots(options)
+  const explicitSplit = options.roots ? splitExplicitRoots(options.roots) : null
+  // Discover host roots only before Phase 0 so warm hydration never blocks on WSL UNC paths.
+  const hostRoots: AgentRoots = explicitSplit ? explicitSplit.host : discoverHostRoots()
   const catalogPath = resolveEffectiveCatalogPath(options)
 
   const db = openCatalogDb(catalogPath)
   try {
     const existingFiles = db.loadFiles()
+
+    // Phase 0: Warm catalog hydration (host rows against accessible host roots, WSL rows in-memory by consent).
+    if (onFrame && existingFiles.size > 0) {
+      const hostWarmMatchers: Record<Agent, RootMatcher[]> = {
+        claude: buildRootMatchers(hostRoots.claude, true),
+        codex: buildRootMatchers(hostRoots.codex, true),
+        agy: buildRootMatchers(hostRoots.agy, true),
+      }
+      const explicitWslMatchers: Record<Agent, RootMatcher[]> | null = explicitSplit
+        ? {
+            claude: buildRootMatchers(explicitSplit.wsl.claude, false),
+            codex: buildRootMatchers(explicitSplit.wsl.codex, false),
+            agy: buildRootMatchers(explicitSplit.wsl.agy, false),
+          }
+        : null
+      const consentedWsl = explicitSplit ? null : buildConsentedWslMap(options.wslTargets)
+      const warmAllowedKeys = new Set<string>()
+      for (const [fileKey, row] of existingFiles) {
+        if (row.parserVer !== CATALOG_PARSER_VERSION) continue
+        if (
+          row.agent === 'codex' &&
+          row.filePath.toLowerCase().endsWith('.sqlite') &&
+          fileKey !== codexStateFileKey(row.env, row.filePath)
+        ) {
+          continue
+        }
+        if (!row.env) {
+          if (matchesRootPrefix(row.filePath, '', hostWarmMatchers[row.agent])) warmAllowedKeys.add(fileKey)
+        } else if (explicitWslMatchers) {
+          if (matchesRootPrefix(row.filePath, row.env, explicitWslMatchers[row.agent])) warmAllowedKeys.add(fileKey)
+        } else if (row.env.startsWith('wsl:') && consentedWsl?.get(row.env.toLowerCase())?.has(row.agent)) {
+          warmAllowedKeys.add(fileKey)
+        }
+      }
+      if (warmAllowedKeys.size > 0) {
+        const warmView = buildSessionsView(db, warmAllowedKeys, nowMs)
+        onFrame({
+          version: LOCAL_LOGS_PROTOCOL_VERSION,
+          kind: 'snapshot',
+          includesBuckets: false,
+          done: 0,
+          total: 0,
+          data: {
+            version: LOCAL_LOGS_PROTOCOL_VERSION,
+            scannedAt: new Date(nowMs).toISOString(),
+            partial: true,
+            buckets: [],
+            sessions: warmView.sessions,
+            coverage: {},
+            archivedSelfKeys: warmView.archivedSelfKeys,
+            shellLinks: warmView.shellLinks,
+          },
+        })
+      }
+    }
+
+    if (onFrame) {
+      onFrame({ version: LOCAL_LOGS_PROTOCOL_VERSION, kind: 'progress', done: 0, total: 0 })
+    }
+
+    // Phase 1: Walk host roots first, then discover & walk WSL roots, import metadata before sessions, and stream newest-first.
     const seenKeys = new Set<string>()
     const workItems: WorkItem[] = []
+    const walkableRoots: AgentRoots = { claude: [], codex: [], agy: [] }
+    const unwalkableRoots: Array<{ agent: Agent; env: string; dir: string }> = []
 
-    const addWork = (agent: Agent, filePath: string, env = ''): void => {
-      const fp = statFile(filePath)
+    const addWork = (agent: Agent, filePath: string, env = '', existingFp?: FileFingerprint): void => {
+      const fp = existingFp ?? statFile(filePath)
       if (!fp) return
       const fileKey = hash24(`${agent}\0${env}\0${filePath}`)
       seenKeys.add(fileKey)
@@ -274,20 +597,68 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       workItems.push({ agent, filePath, fileKey, env, fp })
     }
 
-    for (const root of roots.claude) {
-      for (const file of listClaudeFiles(root.dir)) addWork('claude', file, root.env ?? '')
-    }
-    for (const root of roots.codex) {
-      for (const file of listCodexFiles(root.dir)) addWork('codex', file, root.env ?? '')
-    }
-    for (const root of roots.agy) {
-      for (const file of listAgyTranscripts(root.dir)) addWork('agy', file, root.env ?? '')
+    const walkRootsSet = (rootSet: AgentRoots): void => {
+      for (const agent of ['claude', 'codex', 'agy'] as const) {
+        for (const root of rootSet[agent]) {
+          const env = root.env ?? ''
+          if (!isDirReadable(root.dir)) {
+            unwalkableRoots.push({ agent, env, dir: root.dir })
+            continue
+          }
+          walkableRoots[agent].push(root)
+          const onDirError = (failedDir: string): void => {
+            unwalkableRoots.push({ agent, env, dir: failedDir })
+          }
+          if (agent === 'claude') {
+            for (const file of listClaudeFiles(root.dir, onDirError)) addWork('claude', file, env)
+          } else if (agent === 'codex') {
+            for (const file of listCodexFiles(root.dir, onDirError)) addWork('codex', file, env)
+          } else {
+            for (const entry of listAgyTranscriptEntries(root.dir, onDirError)) {
+              addWork('agy', entry.filePath, env, entry.fp)
+            }
+          }
+        }
+      }
     }
 
-    workItems.sort((a, b) => b.fp.mtimeMs - a.fp.mtimeMs)
+    walkRootsSet(hostRoots)
 
-    let partial = false
-    let newlyParsed = 0
+    let wslRoots: AgentRoots
+    let unreachableWsl: UnreachableWslRoot[]
+    if (explicitSplit) {
+      wslRoots = explicitSplit.wsl
+      unreachableWsl = []
+    } else {
+      const discoveredWsl = discoverWslRoots({ wslTargets: options.wslTargets })
+      wslRoots = discoveredWsl.roots
+      unreachableWsl = discoveredWsl.unreachableWsl
+    }
+    walkRootsSet(wslRoots)
+
+    // Preserve cached keys of temporarily unreachable/unwalkable folders (local or WSL) without blocking pruning of healthy folders.
+    if (unreachableWsl.length > 0 || unwalkableRoots.length > 0) {
+      const unreachableAgentEnvs = new Set(unreachableWsl.map((item) => `${item.agent}\0${item.env.toLowerCase()}`))
+      const unwalkableByAgent: AgentRoots = { claude: [], codex: [], agy: [] }
+      for (const u of unwalkableRoots) {
+        unwalkableByAgent[u.agent].push(u.env ? { dir: u.dir, env: u.env } : { dir: u.dir })
+      }
+      const unwalkableMatchers: Record<Agent, RootMatcher[]> = {
+        claude: buildRootMatchers(unwalkableByAgent.claude, false),
+        codex: buildRootMatchers(unwalkableByAgent.codex, false),
+        agy: buildRootMatchers(unwalkableByAgent.agy, false),
+      }
+      for (const [fk, row] of existingFiles) {
+        if (row.parserVer !== CATALOG_PARSER_VERSION) continue
+        if (
+          (row.env && unreachableAgentEnvs.has(`${row.agent}\0${row.env.toLowerCase()}`)) ||
+          matchesRootPrefix(row.filePath, row.env, unwalkableMatchers[row.agent])
+        ) {
+          seenKeys.add(fk)
+        }
+      }
+    }
+
     let inTx = false
     const ensureTx = (): void => {
       if (!inTx) {
@@ -302,65 +673,8 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       }
     }
 
-    // 1. Parse uncached/changed conversation log files newest-first under budgetMs.
-    for (const item of workItems) {
-      const cov = ensureCoverage(coverage, item.agent)
-      if (sameFile(existingFiles.get(item.fileKey), item.fp)) {
-        cov.filesRead += 1
-        continue
-      }
-      if (Date.now() - nowMs >= budgetMs) {
-        partial = true
-        cov.filesRemaining = (cov.filesRemaining ?? 0) + 1
-        continue
-      }
-
-      if (item.agent === 'claude') {
-        const parsed = parseClaudeFile(item.filePath, item.fileKey, item.env, maxValidMs)
-        if (!parsed) {
-          cov.filesSkipped += 1
-          continue
-        }
-        ensureTx()
-        const fileRow = makeLogFileRow(item, { earliestMs: parsed.earliestMs })
-        db.saveClaudeFile(fileRow, parsed.records, parsed.conversation, parsed.shellLinks)
-        existingFiles.set(item.fileKey, fileRow)
-      } else if (item.agent === 'codex') {
-        const parsed = parseCodexFile(item.filePath, item.fileKey, item.env, maxValidMs)
-        if (!parsed) {
-          cov.filesSkipped += 1
-          continue
-        }
-        ensureTx()
-        const fileRow = makeLogFileRow(item, {
-          earliestMs: parsed.earliestMs,
-          sessionHash: parsed.sessionHash,
-          forkedFromHash: parsed.forkedFromHash,
-        })
-        db.saveCodexFile(fileRow, parsed.events, parsed.conversation, parsed.shellLinks)
-        existingFiles.set(item.fileKey, fileRow)
-      } else {
-        const parsed = parseAgyTranscriptFile(item.filePath, item.fileKey, item.env, maxValidMs)
-        if (!parsed) {
-          cov.filesSkipped += 1
-          continue
-        }
-        ensureTx()
-        const fileRow = makeLogFileRow(item, {
-          earliestMs: parsed.earliestMs,
-          rowsWithoutTokens: parsed.rowsWithoutTokens,
-        })
-        db.saveAgyFile(fileRow, parsed.buckets, parsed.conversation, parsed.shellLinks)
-        existingFiles.set(item.fileKey, fileRow)
-      }
-
-      cov.filesRead += 1
-      newlyParsed += 1
-      if (newlyParsed % CHECKPOINT_EVERY === 0) flushTx()
-    }
-
-    // 2. Refresh lightweight vendor metadata stores lazily (reading contents only when fingerprints change).
-    for (const desc of collectMetaImports(roots, warnings)) {
+    // Commit vendor metadata (titles, archive flags, parent links) BEFORE publishing any newly parsed sessions.
+    for (const desc of collectMetaImports(walkableRoots, warnings)) {
       seenKeys.add(desc.fileKey)
       if (sameFile(existingFiles.get(desc.fileKey), desc.fp)) continue
       const items = desc.parse()
@@ -370,14 +684,140 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       db.saveMetaTitlesFile(fileRow, items)
       existingFiles.set(desc.fileKey, fileRow)
     }
+    flushTx()
 
+    const total = workItems.length
+    const uncachedItems: WorkItem[] = []
+    let alreadyCached = 0
+    for (const item of workItems) {
+      if (sameFile(existingFiles.get(item.fileKey), item.fp)) {
+        ensureCoverage(coverage, item.agent).filesRead += 1
+        alreadyCached += 1
+      } else {
+        uncachedItems.push(item)
+      }
+    }
+    uncachedItems.sort((a, b) => b.fp.mtimeMs - a.fp.mtimeMs)
+
+    const parseAndSave = (item: WorkItem): boolean => {
+      if (item.agent === 'claude') {
+        const parsed = parseClaudeFile(item.filePath, item.fileKey, item.env, maxValidMs)
+        if (!parsed) return false
+        ensureTx()
+        const fileRow = makeLogFileRow(item, { earliestMs: parsed.earliestMs })
+        db.saveClaudeFile(fileRow, parsed.records, parsed.conversation, parsed.shellLinks)
+        existingFiles.set(item.fileKey, fileRow)
+        return true
+      }
+      if (item.agent === 'codex') {
+        const parsed = parseCodexFile(item.filePath, item.fileKey, item.env, maxValidMs)
+        if (!parsed) return false
+        ensureTx()
+        const fileRow = makeLogFileRow(item, {
+          earliestMs: parsed.earliestMs,
+          sessionHash: parsed.sessionHash,
+          forkedFromHash: parsed.forkedFromHash,
+        })
+        db.saveCodexFile(fileRow, parsed.events, parsed.conversation, parsed.shellLinks)
+        existingFiles.set(item.fileKey, fileRow)
+        return true
+      }
+      const parsed = parseAgyTranscriptFile(item.filePath, item.fileKey, item.env, maxValidMs)
+      if (!parsed) return false
+      ensureTx()
+      const fileRow = makeLogFileRow(item, {
+        earliestMs: parsed.earliestMs,
+        rowsWithoutTokens: parsed.rowsWithoutTokens,
+      })
+      db.saveAgyFile(fileRow, parsed.buckets, parsed.conversation, parsed.shellLinks)
+      existingFiles.set(item.fileKey, fileRow)
+      return true
+    }
+
+    let done = alreadyCached
+    let lastReportedDone = done
+    if (onFrame) {
+      onFrame({ version: LOCAL_LOGS_PROTOCOL_VERSION, kind: 'progress', done, total })
+    }
+
+    const parseStartMs = Date.now()
+    let lastProgressMs = parseStartMs
+    let nextSnapshotIntervalMs = INITIAL_SNAPSHOT_INTERVAL_MS
+    let nextSnapshotAtMs = parseStartMs + nextSnapshotIntervalMs
+    let parsedSinceLastSnapshot = 0
+    let partial = false
+    let newlyParsed = 0
+
+    for (const item of uncachedItems) {
+      const cov = ensureCoverage(coverage, item.agent)
+      if (budgetMs !== undefined && Date.now() - parseStartMs >= budgetMs) {
+        partial = true
+        cov.filesRemaining = (cov.filesRemaining ?? 0) + 1
+        continue
+      }
+
+      if (!parseAndSave(item)) {
+        cov.filesSkipped += 1
+      } else {
+        cov.filesRead += 1
+        newlyParsed += 1
+        parsedSinceLastSnapshot += 1
+      }
+      done += 1
+
+      if (newlyParsed > 0 && newlyParsed % CHECKPOINT_EVERY === 0) flushTx()
+
+      if (onFrame) {
+        const now = Date.now()
+        if (parsedSinceLastSnapshot > 0 && now >= nextSnapshotAtMs) {
+          // Commit before publishing so concurrent readTranscript calls never 404 on streamed IDs.
+          flushTx()
+          const interim = buildSessionsView(db, seenKeys, now)
+          onFrame({
+            version: LOCAL_LOGS_PROTOCOL_VERSION,
+            kind: 'snapshot',
+            includesBuckets: false,
+            done,
+            total,
+            data: {
+              version: LOCAL_LOGS_PROTOCOL_VERSION,
+              scannedAt: new Date(now).toISOString(),
+              partial: true,
+              buckets: [],
+              sessions: interim.sessions,
+              coverage: cloneCoverage(coverage),
+              archivedSelfKeys: interim.archivedSelfKeys,
+              shellLinks: interim.shellLinks,
+            },
+          })
+          parsedSinceLastSnapshot = 0
+          lastProgressMs = now
+          lastReportedDone = done
+          while (parseStartMs + nextSnapshotIntervalMs <= now) {
+            nextSnapshotIntervalMs *= 2
+          }
+          nextSnapshotAtMs = parseStartMs + nextSnapshotIntervalMs
+        } else if (now - lastProgressMs >= PROGRESS_INTERVAL_MS) {
+          onFrame({ version: LOCAL_LOGS_PROTOCOL_VERSION, kind: 'progress', done, total })
+          lastProgressMs = now
+          lastReportedDone = done
+        }
+      }
+    }
+
+    flushTx()
+    if (onFrame && done !== lastReportedDone) {
+      onFrame({ version: LOCAL_LOGS_PROTOCOL_VERSION, kind: 'progress', done, total })
+    }
+
+    // Phase 2: Prune deleted files (preserving unwalkable folders already in seenKeys) and deduplicate usage buckets ONCE.
     if (!partial) {
       ensureTx()
       db.pruneMissingFiles(seenKeys)
+      flushTx()
     }
-    flushTx()
 
-    // 3. Aggregate deduplicated usage buckets, per-file usage slices, and coverage from SQLite for active seen files.
+    // Aggregate deduplicated usage buckets, per-file usage slices, and coverage from SQLite for active seen files.
     const mergedBuckets = new Map<string, UsageBucket>()
     const fileUsage = new Map<string, Usage>()
     const fileSlices = new Map<string, Map<string, UsageSlice>>()
@@ -499,155 +939,19 @@ export function scanLocalLogs(options: ScanOptions = {}): LocalLogsSnapshot {
       if (cov && earliest !== undefined) cov.earliestTs = new Date(earliest).toISOString()
     }
 
-    // 4. Build capped native sessions list with single-pass parentage resolution and transitive archive closure.
-    const metaOverlay = new Map<string, StoredMetaTitle>()
-    for (const m of db.readMetaTitles(seenKeys)) {
-      const key = `${m.agent}\0${m.env}\0${m.selfKey}`
-      const prev = metaOverlay.get(key)
-      metaOverlay.set(key, {
-        selfKey: m.selfKey,
-        agent: m.agent,
-        env: m.env,
-        title: m.title ?? prev?.title ?? null,
-        cwd: m.cwd ?? prev?.cwd ?? null,
-        parentSelfKey: m.parentSelfKey ?? prev?.parentSelfKey ?? null,
-        archived: Boolean(m.archived || prev?.archived),
-        isInternal: Boolean(m.isInternal || prev?.isInternal),
-      })
-    }
-
-    const allShellLinks = db.readShellLinks(seenKeys)
-    const shellLinksByTarget = new Map<string, StoredShellLink[]>()
-    for (const link of allShellLinks) {
-      const key = `${link.targetAgent}\0${link.targetSelfKey}`
-      const list = shellLinksByTarget.get(key)
-      if (list) list.push(link)
-      else shellLinksByTarget.set(key, [link])
-    }
-
-    const scopeKey = (env: string, selfKey: string): string => (env ? `${env}\0${selfKey}` : selfKey)
-    const archivedSelfKeys = new Set<string>()
-    const parentBySelfKey = new Map<string, string>()
-    for (const meta of metaOverlay.values()) {
-      const scoped = scopeKey(meta.env, meta.selfKey)
-      if (meta.archived || meta.isInternal) archivedSelfKeys.add(scoped)
-      if (meta.parentSelfKey && !parentBySelfKey.has(scoped)) {
-        parentBySelfKey.set(scoped, scopeKey(meta.env, meta.parentSelfKey))
-      }
-    }
-
-    const allConvs = db.readConversations(seenKeys)
-    for (const conv of allConvs) {
-      const meta = metaOverlay.get(`${conv.agent}\0${conv.env}\0${conv.selfKey}`)
-      const scoped = scopeKey(conv.env, conv.selfKey)
-      if (conv.archived || meta?.archived || meta?.isInternal) archivedSelfKeys.add(scoped)
-      const explicitParent = conv.parentSelfKey ?? meta?.parentSelfKey ?? null
-      if (explicitParent) parentBySelfKey.set(scoped, scopeKey(conv.env, explicitParent))
-    }
-
-    const createsParentCycle = (childKey: string, candidateParent: string): boolean => {
-      const visited = new Set<string>([childKey])
-      let cur: string | undefined = candidateParent
-      while (cur) {
-        if (visited.has(cur)) return true
-        visited.add(cur)
-        cur = parentBySelfKey.get(cur)
-      }
-      return false
-    }
-
-    const resolved = allConvs.map((conv) => {
-      const scoped = scopeKey(conv.env, conv.selfKey)
-      const meta = metaOverlay.get(`${conv.agent}\0${conv.env}\0${conv.selfKey}`)
-      let parentSelfKey = conv.parentSelfKey ?? meta?.parentSelfKey ?? null
-      let parentVia: 'subagent' | 'shell' | null = parentSelfKey ? (conv.parentVia ?? 'subagent') : null
-      if (!parentSelfKey) {
-        const candidates = shellLinksByTarget.get(`${conv.agent}\0${conv.selfKey}`)
-        const match = candidates?.find(
-          (link) =>
-            matchesNativeShellSpawn(link, conv.createdAtMs) &&
-            !createsParentCycle(scoped, scopeKey(conv.env, link.parentSelfKey)),
-        )
-        if (match) {
-          parentSelfKey = match.parentSelfKey
-          parentVia = 'shell'
-          parentBySelfKey.set(scoped, scopeKey(conv.env, parentSelfKey))
-        }
-      }
-      return { conv, meta, parentSelfKey, parentVia }
-    })
-
-    let changed = true
-    while (changed) {
-      changed = false
-      for (const [childKey, parentKey] of parentBySelfKey) {
-        if (archivedSelfKeys.has(parentKey) && !archivedSelfKeys.has(childKey)) {
-          archivedSelfKeys.add(childKey)
-          changed = true
-        }
-      }
-    }
-
-    const enriched: ListedNativeSession[] = []
-    for (const { conv, meta, parentSelfKey, parentVia } of resolved) {
-      const scoped = scopeKey(conv.env, conv.selfKey)
-      const parentScoped = parentSelfKey !== null ? scopeKey(conv.env, parentSelfKey) : null
-      // Exclude archived/internal sessions and their descendants from ListedNativeSession (usage buckets stay untouched).
-      if (archivedSelfKeys.has(scoped) || (parentScoped !== null && archivedSelfKeys.has(parentScoped))) {
-        archivedSelfKeys.add(scoped)
-        continue
-      }
-
-      const title = conv.vendorTitle || meta?.title || undefined
-      const cwd = stripWinPrefix(conv.cwd || meta?.cwd || '')
-      const headlessRoot =
-        !parentSelfKey &&
-        conv.agent === 'agy' &&
-        conv.filePath.split(/[\\/]/).some((seg) => seg === 'antigravity-cli' || seg === 'antigravity-acp')
-      const isLive = conv.lastTurnOpen && nowMs - conv.updatedAtMs < LIVE_WINDOW_MS
-      const baseUsage = fileUsage.get(conv.fileKey) ?? conv.usage
-      const slices = [...(fileSlices.get(conv.fileKey)?.values() ?? [])]
-      const needsBreakdown =
-        slices.length > 1 ||
-        slices.some((s) => s.tier !== undefined) ||
-        (slices.length === 1 && slices[0].model !== (conv.model ?? ''))
-      const sessionUsage: Usage = needsBreakdown ? { ...baseUsage, breakdown: slices } : baseUsage
-      const hasUsage = sessionUsage.inputTokens > 0 || sessionUsage.outputTokens > 0
-      enriched.push({
-        id: conv.publicId,
-        selfKey: conv.selfKey,
-        agent: conv.agent,
-        ...(conv.env ? { env: conv.env } : {}),
-        cwd,
-        ...(conv.branch ? { branch: conv.branch } : {}),
-        ...(title ? { title } : {}),
-        ...(conv.model ? { model: conv.model } : {}),
-        ...(conv.effort ? { effort: conv.effort } : {}),
-        status: isLive ? 'running' : 'idle',
-        createdAt: new Date(conv.createdAtMs).toISOString(),
-        updatedAt: new Date(conv.updatedAtMs).toISOString(),
-        ...(hasUsage ? { usage: sessionUsage } : {}),
-        ...(parentSelfKey && parentVia ? { parent: { selfKey: parentSelfKey, via: parentVia } } : {}),
-        ...(conv.forkedFromSelfKey ? { forkedFrom: conv.forkedFromSelfKey } : {}),
-        ...(conv.hasSwarm ? { hasSwarm: true } : {}),
-        ...(conv.lastTurnOpen ? { openTurn: true } : {}),
-        ...(headlessRoot ? { headlessRoot: true } : {}),
-      })
-    }
-
-    // Cap newest top-level roots per agent and expand downward to their descendants (dropping orphan subagents).
-    const selected = selectCappedWithClosure(enriched, MAX_TOP_SESSIONS_PER_AGENT)
+    const finalNowMs = Date.now()
+    const finalView = buildSessionsView(db, seenKeys, finalNowMs, { fileUsage, fileSlices })
     const uniqueWarnings = [...new Set(warnings)]
 
     return {
       version: LOCAL_LOGS_PROTOCOL_VERSION,
-      scannedAt: new Date(nowMs).toISOString(),
+      scannedAt: new Date(finalNowMs).toISOString(),
       partial,
       buckets: sortBuckets([...mergedBuckets.values()]),
-      sessions: selected,
+      sessions: finalView.sessions,
       coverage,
-      archivedSelfKeys: [...archivedSelfKeys].sort(),
-      shellLinks: allShellLinks,
+      archivedSelfKeys: finalView.archivedSelfKeys,
+      shellLinks: finalView.shellLinks,
       ...(uniqueWarnings.length > 0 ? { warnings: uniqueWarnings } : {}),
     }
   } finally {

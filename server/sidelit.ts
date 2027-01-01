@@ -1,5 +1,6 @@
 // The only module that runs sidelit.mjs, wsl.mjs, and tools/install.mjs: fixed commands in, plain --json results or HttpErrors out.
 import { type ChildProcess, spawn } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -15,15 +16,19 @@ import type {
   SkillStatusPayload,
   SkillTargetId,
   SkillTargetStatus,
+  TurnSummary,
 } from '../shared/contract.ts'
+import { boundStr, isRecord, projectContext, projectUsage, redactConversationLinks, safeTurnNumber } from './dto.ts'
 import { HttpError } from './errors.ts'
-import { identityDigest } from './identity.ts'
-import type { SessionSource } from './sessions.ts'
+import { identityDigest, SESSION_ID_RE } from './identity.ts'
+import { type SessionSource, truncateBrief } from './sessions.ts'
 
 const DEFAULT_TIMEOUT_MS = 20_000
 /** Quota and Doctor start every vendor CLI, which takes its time. */
 const PROBE_TIMEOUT_MS = 35_000
 const MAX_OUTPUT_CHARS = 16 * 1024 * 1024
+const READ_TURNS_CHUNK = 80
+const BRIEF_ID_RE = /^[0-9a-f]{16}$/
 const NOT_INSTALLED = /not found on PATH|not installed/i
 const NODE_SCRIPT_EXT = /\.(?:m?js|cjs|ts)$/i
 const SEMVER = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
@@ -63,6 +68,10 @@ function pathKey(dir: string): string {
 }
 
 function resolveSkillFolder(target: SkillTargetId): string {
+  const skillsHome = process.env.SIDELIT_WEB_SKILLS_HOME?.trim()
+  if (skillsHome) {
+    return path.resolve(skillsHome, target === 'claude' ? '.claude' : '.agents', 'skills')
+  }
   if (target === 'claude') {
     return path.resolve(process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), '.claude'), 'skills')
   }
@@ -197,6 +206,52 @@ export function execSidelitJson<T = unknown>(
   return execJsonCommand<T>(process.execPath, [script, ...args, '--json'], 'sidelit', options)
 }
 
+function assertSessionId(id: string): string {
+  if (!SESSION_ID_RE.test(id)) throw new HttpError(400, 'Invalid session id.')
+  return id
+}
+
+function nonNegInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
+function projectTurnSummary(raw: unknown): TurnSummary | null {
+  if (!isRecord(raw)) return null
+  const n = safeTurnNumber(raw.n)
+  const startedAt = boundStr(raw.startedAt, 64)
+  if (n === undefined || n < 1 || !startedAt) return null
+  const endedAt = boundStr(raw.endedAt, 64)
+  const outcome = boundStr(raw.outcome, 64)
+  const kind = boundStr(raw.kind, 128)
+  const tools = nonNegInt(raw.tools) ?? 0
+  const rawFailedTools = nonNegInt(raw.failedTools)
+  const failedTools = rawFailedTools && rawFailedTools > 0 ? rawFailedTools : undefined
+  const usage = projectUsage(raw.usage)
+  const context = projectContext(raw.context)
+  const model = boundStr(raw.model, 256)
+  const rawBrief = typeof raw.brief === 'string' ? redactConversationLinks(raw.brief.trim()) : ''
+  const brief = rawBrief ? truncateBrief(rawBrief) : undefined
+  const briefId = brief
+    ? typeof raw.briefId === 'string' && BRIEF_ID_RE.test(raw.briefId)
+      ? raw.briefId
+      : crypto.hash('sha256', rawBrief).slice(0, 16)
+    : undefined
+
+  return {
+    n,
+    startedAt,
+    ...(endedAt && { endedAt }),
+    ...(outcome && { outcome }),
+    ...(kind && { kind }),
+    tools,
+    ...(failedTools !== undefined && { failedTools }),
+    ...(usage && { usage }),
+    ...(context && { context }),
+    ...(model && { model }),
+    ...(brief && { brief, briefId }),
+  }
+}
+
 /** Converts raw CLI `nativeId` into a server-safe `selfKey` digest and strips `nativeId` before leaving the transport. */
 function normalizeListedSession(raw: ListedSession & { nativeId?: unknown }): ListedSession {
   const { nativeId, ...rest } = raw
@@ -234,8 +289,9 @@ export function externalCliSource(name: string, commandPath: string): SessionSou
         sessions: Array.isArray(result?.sessions) ? result.sessions.map(normalizeListedSession) : [],
       }
     },
-    read: (id) => run<SessionDetail>(['read', id]),
-    readEvents: (id, since) => run<EventPage>(['read', id, '--events', '--since', String(since)]),
+    read: async (id) => run<SessionDetail>(['read', assertSessionId(id)]),
+    readEvents: async (id, since) =>
+      run<EventPage>(['read', assertSessionId(id), '--events', '--since', String(since)]),
   }
 }
 
@@ -253,6 +309,7 @@ export function sidelitEnvironment(runner: SidelitRunner, distro?: string): Side
     list: (limit) => runner.list(limit, distro),
     read: (id) => runner.read(id, distro),
     readEvents: (id, since) => runner.readEvents(id, since, distro),
+    readTurns: (ids) => runner.readTurns(ids, distro),
     quota: (agent) => runner.quota(agent, distro),
     doctor: () => runner.doctor(distro),
   }
@@ -272,6 +329,7 @@ export function createSidelitRunner({
 }) {
   const quotasInFlight = new Map<string, Promise<QuotaReport>>()
   const quotaCache = new Map<string, QuotaReport>()
+  const turnsUnsupported = new Set<string>()
 
   const exec = <T>(args: string[], { distro, ...opts }: RunOptions = {}): Promise<Envelope<T>> => {
     const script = distro ? wslPath : sidelitPath
@@ -315,15 +373,17 @@ export function createSidelitRunner({
 
   const getSkillStatus = async (): Promise<SkillStatusPayload> => {
     const installScript = requireInstallScript()
-    const envelope = await execJsonCommand<InstallerStatusResult>(
-      process.execPath,
-      [installScript, '--status', '--json'],
-      'sidelit-install',
-    )
+    const claudeFolder = resolveSkillFolder('claude')
+    const agentsFolder = resolveSkillFolder('agents')
+    const claudeKey = pathKey(claudeFolder)
+    const agentsKey = pathKey(agentsFolder)
+    const statusArgs =
+      claudeKey === agentsKey
+        ? [installScript, '--to', claudeFolder, '--status', '--json']
+        : [installScript, '--to', claudeFolder, '--to', agentsFolder, '--status', '--json']
+    const envelope = await execJsonCommand<InstallerStatusResult>(process.execPath, statusArgs, 'sidelit-install')
     if (!envelope.ok) throw new HttpError(502, envelope.error.message)
     const { bundledVersion = '', targets: rawTargets = [] } = envelope.result ?? {}
-    const claudeKey = pathKey(resolveSkillFolder('claude'))
-    const agentsKey = pathKey(resolveSkillFolder('agents'))
     const used = new Set<SkillTargetId>()
     const targets: SkillTargetStatus[] = rawTargets.map((entry, index) => {
       const entryKey = pathKey(entry.folder)
@@ -396,10 +456,42 @@ export function createSidelitRunner({
       }
     },
 
-    read: (id: string, distro?: string) => run<SessionDetail>(['read', id, '--full'], { distro }),
+    read: async (id: string, distro?: string) =>
+      run<SessionDetail>(['read', assertSessionId(id), '--full'], { distro }),
 
-    readEvents: (id: string, since: number, distro?: string) =>
-      run<EventPage>(['read', id, '--events', '--since', String(since)], { distro }),
+    readEvents: async (id: string, since: number, distro?: string) =>
+      run<EventPage>(['read', assertSessionId(id), '--events', '--since', String(since)], { distro }),
+
+    async readTurns(ids: string[], distro?: string): Promise<Map<string, TurnSummary[]> | null> {
+      const uniqueIds = [...new Set(ids.filter((id) => SESSION_ID_RE.test(id)))]
+      if (uniqueIds.length === 0) return new Map()
+      const targetKey = distro ? `wsl:${distro}` : 'local'
+      if (turnsUnsupported.has(targetKey)) return null
+      const turnsById = new Map<string, TurnSummary[]>()
+      for (let i = 0; i < uniqueIds.length; i += READ_TURNS_CHUNK) {
+        const chunk = uniqueIds.slice(i, i + READ_TURNS_CHUNK)
+        const envelope = await exec<{ sessions?: Array<{ id?: unknown; turns?: unknown }> }>(
+          ['read', ...chunk, '--turns'],
+          { distro },
+        )
+        if (!envelope.ok) {
+          if (envelope.error.code === 'usage') {
+            turnsUnsupported.add(targetKey)
+            return null
+          }
+          throw new HttpError(envelope.error.code === 'not_found' ? 404 : 502, envelope.error.message)
+        }
+        const entries = Array.isArray(envelope.result?.sessions) ? envelope.result.sessions : []
+        for (const entry of entries) {
+          if (!isRecord(entry) || typeof entry.id !== 'string' || !SESSION_ID_RE.test(entry.id)) continue
+          const turns = Array.isArray(entry.turns)
+            ? entry.turns.map(projectTurnSummary).filter((turn): turn is TurnSummary => turn !== null)
+            : []
+          turnsById.set(entry.id, turns)
+        }
+      }
+      return turnsById
+    },
 
     clean: ({ days, dryRun }: { days: number; dryRun: boolean }) =>
       run<CleanReport>(['clean', '--days', String(days), ...(dryRun ? ['--dry-run'] : [])]),

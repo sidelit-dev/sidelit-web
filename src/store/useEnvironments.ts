@@ -1,8 +1,8 @@
-// Quota and Doctor checks for every agent in every environment, lazily probed only when Environments is open.
+// Quota windows (probed lazily when Quotas opens) and on-demand Doctor checks (triggered from Settings).
 import { AGENTS, type DoctorReport, type QuotaReport, type WslTarget } from '@shared/contract.ts'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api'
-import { errorText, quotaLevel } from './format'
+import { errorText } from './format'
 
 const QUOTA_STALE_MS = 5 * 60 * 1000
 
@@ -14,14 +14,25 @@ export interface QuotaTarget {
   distro: string
 }
 
-function quotaTargets(platform: string, wslDistros: WslTarget[]): QuotaTarget[] {
-  const environments = [{ env: 'local', distro: '', agents: AGENTS as readonly string[] }]
+export interface DoctorEnvTarget {
+  env: string
+  distro: string
+}
+
+function buildEnvironments(platform: string, wslDistros: WslTarget[]) {
+  const environments: Array<{ env: string; distro: string; agents: readonly string[] }> = [
+    { env: 'local', distro: '', agents: AGENTS as readonly string[] },
+  ]
   if (platform === 'win32') {
-    environments.push(...wslDistros.map(({ distro, agents }) => ({ env: `wsl:${distro}`, distro, agents })))
+    const seen = new Set<string>(['local'])
+    for (const { distro, agents } of wslDistros) {
+      const env = `wsl:${distro}`
+      if (seen.has(env)) continue
+      seen.add(env)
+      environments.push({ env, distro, agents })
+    }
   }
-  return environments.flatMap(({ env, distro, agents }) =>
-    agents.map((agent) => ({ key: `${env}:${agent}`, agent, env, distro })),
-  )
+  return environments
 }
 
 /** Results by key, and which keys are being checked right now. */
@@ -47,7 +58,7 @@ const isStale = (report?: QuotaReport) =>
   !report?.checkedAt || Date.now() - Date.parse(report.checkedAt) >= QUOTA_STALE_MS
 
 interface EnvironmentOptions {
-  /** True only while the Environments tab is open, avoiding eager startup CLI spawns. */
+  /** True only while the Quotas tab is open, avoiding eager startup CLI spawns. */
   active: boolean
   platform: string
   wslDistros: WslTarget[]
@@ -59,7 +70,15 @@ export function useEnvironments({ active, platform, wslDistros, quotaCache }: En
   const { results, busy: loadingQuotas, run: runQuota } = useChecks(failedQuota)
   const { results: doctorResults, busy: doctorLoading, run: runDoctor } = useChecks(failedDoctor)
   const quotas = useMemo(() => ({ ...quotaCache, ...results }), [quotaCache, results])
-  const targets = useMemo(() => quotaTargets(platform, wslDistros), [platform, wslDistros])
+  const envList = useMemo(() => buildEnvironments(platform, wslDistros), [platform, wslDistros])
+  const targets = useMemo<QuotaTarget[]>(
+    () =>
+      envList.flatMap(({ env, distro, agents }) =>
+        agents.map((agent) => ({ key: `${env}:${agent}`, agent, env, distro })),
+      ),
+    [envList],
+  )
+  const doctorEnvs = useMemo<DoctorEnvTarget[]>(() => envList.map(({ env, distro }) => ({ env, distro })), [envList])
 
   const checkQuota = useCallback(
     ({ key, agent, env }: QuotaTarget) => void runQuota(key, api.quota(agent, env)),
@@ -71,33 +90,18 @@ export function useEnvironments({ active, platform, wslDistros, quotaCache }: En
     if (active) targets.filter(({ key }) => isStale(known.current[key])).forEach(checkQuota)
   }, [active, targets, checkQuota])
 
-  /** The window closest to running out, once it is low enough to mention. */
-  const lowestQuota = useMemo(
-    () =>
-      targets
-        .flatMap(({ key, agent }) =>
-          (quotas[key]?.windows ?? [])
-            .filter(
-              (window): window is typeof window & { leftPercent: number } => typeof window.leftPercent === 'number',
-            )
-            .map(({ leftPercent }) => ({ agent, leftPercent })),
-        )
-        .filter(({ leftPercent }) => quotaLevel(leftPercent))
-        .sort((a, b) => a.leftPercent - b.leftPercent)
-        .at(0),
-    [targets, quotas],
-  )
-
   return {
-    lowestQuota,
-    environments: {
+    quotas: {
       targets,
       quotas,
       loadingQuotas,
-      doctorResults,
-      doctorLoading,
       onCheckQuota: checkQuota,
       onCheckAll: () => targets.forEach(checkQuota),
+    },
+    doctor: {
+      doctorEnvs,
+      doctorResults,
+      doctorLoading,
       onRunDoctor: (env: string) => void runDoctor(env, api.doctor(env)),
     },
   }

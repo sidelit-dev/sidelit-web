@@ -4,7 +4,7 @@ import { useEffect, useRef } from 'react'
 import { t } from '../i18n'
 import { type ToastItem, useAppStore } from '../store/useAppStore'
 import { CollaborationView } from './CollaborationView'
-import { EnvironmentsView } from './EnvironmentsView'
+import { QuotasView } from './EnvironmentsView'
 import { SettingsView } from './SettingsView'
 import { Sidebar } from './Sidebar'
 import { UsageView } from './UsageView'
@@ -104,7 +104,7 @@ export function App() {
           <main className="flex min-h-0 min-w-0 flex-1">
             {store.tab === 'sessions' && <CollaborationView {...store.collaboration} />}
             {store.tab === 'usage' && <UsageView {...store.usage} />}
-            {store.tab === 'environments' && <EnvironmentsView {...store.environments} />}
+            {store.tab === 'quotas' && <QuotasView {...store.quotas} />}
             {store.tab === 'settings' && <SettingsView {...store.preferences} />}
           </main>
         </div>

@@ -9,8 +9,8 @@ import type {
   EventPage,
   QuotaReport,
   SavedSettings,
-  Session,
   SessionDetail,
+  SessionListPayload,
   SkillStatusPayload,
   SkillTargetId,
   SwarmSnapshot,
@@ -62,7 +62,7 @@ export const fetchSwarm = (id: string, env?: string) =>
 
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
-  sessions: () => request<Session[]>('/api/sessions'),
+  sessions: () => request<SessionListPayload>('/api/sessions'),
   session: (id: string, env?: string) => request<SessionDetail>(`${sessionUrl(id)}${envQuery(env)}`),
   events: (id: string, since: number, env?: string) =>
     request<EventPage>(`${sessionUrl(id)}/events${envQuery(env, { since: String(since) })}`),

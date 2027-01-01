@@ -31,7 +31,6 @@ import {
 
 const CODEX_STATE_ALLOWLIST = [
   'id',
-  'title',
   'name',
   'cwd',
   'archived',
@@ -41,11 +40,11 @@ const CODEX_STATE_ALLOWLIST = [
   'agent_role',
 ] as const
 
-export function listCodexFiles(rootDir: string): string[] {
+export function listCodexFiles(rootDir: string, onDirError?: (dir: string) => void): string[] {
   const suffixes = ['.jsonl', '.jsonl.zst'] as const
   return [
-    ...listFilesRecursive(path.join(rootDir, 'sessions'), suffixes),
-    ...listFilesRecursive(path.join(rootDir, 'archived_sessions'), suffixes),
+    ...listFilesRecursive(path.join(rootDir, 'sessions'), suffixes, onDirError),
+    ...listFilesRecursive(path.join(rootDir, 'archived_sessions'), suffixes, onDirError),
   ]
 }
 
@@ -338,7 +337,7 @@ export function parseCodexIndexMeta(filePath: string, env: string): StoredMetaTi
   }))
 }
 
-/** Copies Codex state*.sqlite (+ optional -wal) read-only to harvest non-prompt thread titles, cwd, lineage, and archive flags. */
+/** Copies Codex state*.sqlite (+ optional -wal) read-only to harvest non-prompt thread names, cwd, lineage, and archive flags. */
 export function parseCodexStateDb(
   dbPath: string,
   env: string,
@@ -347,7 +346,7 @@ export function parseCodexStateDb(
 ): StoredMetaTitle[] | null {
   return withSqliteCopy(
     dbPath,
-    'sidelit-logs-codex-db-',
+    'sidelit-logs-tmp-',
     (db) => {
       const tableInfo = db.prepare('PRAGMA table_info(threads)').all() as Array<Record<string, unknown>>
       const available = new Set(tableInfo.map((col) => (typeof col.name === 'string' ? col.name : '')).filter(Boolean))
@@ -359,11 +358,10 @@ export function parseCodexStateDb(
         const rawId = typeof row.id === 'string' ? row.id.trim() : ''
         if (!rawId) continue
         const name = typeof row.name === 'string' ? sanitizeTitle(row.name) : ''
-        const rowTitle = typeof row.title === 'string' ? sanitizeTitle(row.title) : ''
         const nick = typeof row.agent_nickname === 'string' ? row.agent_nickname.trim() : ''
         const role = typeof row.agent_role === 'string' ? row.agent_role.trim() : ''
         const roleTitle = sanitizeTitle([nick, role].filter(Boolean).join(' · '))
-        const title = name || rowTitle || roleTitle || null
+        const title = name || roleTitle || null
         const cwd = typeof row.cwd === 'string' && row.cwd.trim() ? stripWinPrefix(row.cwd.trim()) : null
         const subInfo = extractCodexSubagentInfo(row.source)
         const archived = row.archived === 1 || row.archived === true
@@ -382,10 +380,11 @@ export function parseCodexStateDb(
       return out
     },
     (kind, err) => {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code || 'read_error'
       warnings.push(
         kind === 'oversized'
           ? `Skipped oversized Codex state DB (${rootLabel}).`
-          : `Skipped Codex state DB (${rootLabel}): ${err instanceof Error ? err.message : String(err)}`,
+          : `Skipped Codex state DB (${rootLabel}): ${code}`,
       )
     },
   )

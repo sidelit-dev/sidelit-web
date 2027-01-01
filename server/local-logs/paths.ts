@@ -18,6 +18,16 @@ export interface AgentRoots {
   agy: DiscoveredRoot[]
 }
 
+export interface UnreachableWslRoot {
+  agent: Agent
+  env: string
+}
+
+export interface DiscoveredRootsResult {
+  roots: AgentRoots
+  unreachableWsl: UnreachableWslRoot[]
+}
+
 export interface DiscoverRootsOptions {
   wslTargets?: WslTarget[]
   platform?: NodeJS.Platform
@@ -59,7 +69,19 @@ export function resolveLegacyCachePath(env: NodeJS.ProcessEnv = process.env): st
   return path.join(resolveCacheDir(env), 'local-logs-v2.json')
 }
 
-function realDir(candidate: string): string | null {
+export const SQLITE_TEMP_NAMESPACE = 'sidelit-web-sqlite-tmp'
+
+/** Dedicated parent directory for ephemeral read-only SQLite copies (`<osTempDir>/sidelit-web-sqlite-tmp`). */
+export function resolveSqliteTempRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const candidate =
+    process.platform === 'win32'
+      ? env.TEMP?.trim() || env.TMP?.trim() || env.TMPDIR?.trim()
+      : env.TMPDIR?.trim() || env.TMP?.trim() || env.TEMP?.trim()
+  const base = candidate ? path.resolve(candidate) : os.tmpdir()
+  return path.join(base, SQLITE_TEMP_NAMESPACE)
+}
+
+export function realDir(candidate: string): string | null {
   try {
     const resolved = fs.realpathSync(candidate)
     return fs.statSync(resolved).isDirectory() ? resolved : null
@@ -127,7 +149,7 @@ function currentUsername(override?: string): string {
   }
 }
 
-function discoverHostRoots(
+function collectHostRoots(
   roots: AgentRoots,
   seen: Record<Agent, Set<string>>,
   platform: NodeJS.Platform,
@@ -214,9 +236,10 @@ function resolveWslDistroRoot(distro: string, uncBases?: string[]): string | nul
   return null
 }
 
-function discoverWslRoots(
+function collectWslRoots(
   roots: AgentRoots,
   seen: Record<Agent, Set<string>>,
+  unreachableWsl: UnreachableWslRoot[],
   wslTargets: WslTarget[],
   username: string,
   uncBases?: string[],
@@ -235,11 +258,17 @@ function discoverWslRoots(
   }
 
   for (const { distro, agents } of byDistro.values()) {
-    const distroRoot = resolveWslDistroRoot(distro, uncBases)
-    if (!distroRoot) continue
-    const wslHome = resolveWslUserHome(distroRoot, username)
-    if (!wslHome) continue
     const envTag = `wsl:${distro}`
+    const distroRoot = resolveWslDistroRoot(distro, uncBases)
+    if (!distroRoot) {
+      for (const agent of agents) unreachableWsl.push({ agent, env: envTag })
+      continue
+    }
+    const wslHome = resolveWslUserHome(distroRoot, username)
+    if (!wslHome) {
+      for (const agent of agents) unreachableWsl.push({ agent, env: envTag })
+      continue
+    }
 
     if (agents.has('claude')) {
       addExistingDirs(
@@ -274,19 +303,66 @@ function discoverWslRoots(
   }
 }
 
-/** Discovers existing local log/title roots across host OS and per-agent-consented Windows WSL targets. */
-export function discoverRoots(options: DiscoverRootsOptions = {}): AgentRoots {
+/** Discovers only host OS log/title roots without touching Windows WSL UNC paths. */
+export function discoverHostRoots(
+  options: Omit<DiscoverRootsOptions, 'wslTargets' | 'username' | 'wslUncBases'> = {},
+): AgentRoots {
   const platform = options.platform ?? process.platform
   const homeDir = options.homeDir ?? os.homedir()
   const env = options.env ?? process.env
   const roots: AgentRoots = { claude: [], codex: [], agy: [] }
   const seen: Record<Agent, Set<string>> = { claude: new Set(), codex: new Set(), agy: new Set() }
+  collectHostRoots(roots, seen, platform, homeDir, env)
+  return roots
+}
 
-  discoverHostRoots(roots, seen, platform, homeDir, env)
+/** Discovers only consented Windows WSL roots and records temporarily unreachable WSL distros. */
+export function discoverWslRoots(options: DiscoverRootsOptions = {}): DiscoveredRootsResult {
+  const platform = options.platform ?? process.platform
+  const roots: AgentRoots = { claude: [], codex: [], agy: [] }
+  const seen: Record<Agent, Set<string>> = { claude: new Set(), codex: new Set(), agy: new Set() }
+  const unreachableWsl: UnreachableWslRoot[] = []
 
   if (platform === 'win32' && options.wslTargets && options.wslTargets.length > 0) {
-    discoverWslRoots(roots, seen, options.wslTargets, currentUsername(options.username), options.wslUncBases)
+    collectWslRoots(
+      roots,
+      seen,
+      unreachableWsl,
+      options.wslTargets,
+      currentUsername(options.username),
+      options.wslUncBases,
+    )
   }
 
-  return roots
+  return { roots, unreachableWsl }
+}
+
+/** Discovers local log roots and records consented WSL targets whose distro/home is temporarily unreachable. */
+export function discoverRootsDetailed(options: DiscoverRootsOptions = {}): DiscoveredRootsResult {
+  const platform = options.platform ?? process.platform
+  const homeDir = options.homeDir ?? os.homedir()
+  const env = options.env ?? process.env
+  const roots: AgentRoots = { claude: [], codex: [], agy: [] }
+  const seen: Record<Agent, Set<string>> = { claude: new Set(), codex: new Set(), agy: new Set() }
+  const unreachableWsl: UnreachableWslRoot[] = []
+
+  collectHostRoots(roots, seen, platform, homeDir, env)
+
+  if (platform === 'win32' && options.wslTargets && options.wslTargets.length > 0) {
+    collectWslRoots(
+      roots,
+      seen,
+      unreachableWsl,
+      options.wslTargets,
+      currentUsername(options.username),
+      options.wslUncBases,
+    )
+  }
+
+  return { roots, unreachableWsl }
+}
+
+/** Discovers existing local log/title roots across host OS and per-agent-consented Windows WSL targets. */
+export function discoverRoots(options: DiscoverRootsOptions = {}): AgentRoots {
+  return discoverRootsDetailed(options).roots
 }

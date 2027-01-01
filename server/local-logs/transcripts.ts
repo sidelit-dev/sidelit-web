@@ -3,10 +3,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { Agent, SwarmSnapshot, WslTarget } from '../../shared/contract.ts'
 import type { NativeTranscript } from '../../shared/local-logs.ts'
-import { openCatalogDb } from './catalog-db.ts'
+import { lookupCatalogTranscriptTarget } from './catalog-db.ts'
 import { LIVE_WINDOW_MS, LocalLogsError, readLogText } from './decode.ts'
 import { type AgentRoots, discoverRoots, isDirInsideRoots, isPathInsideRoots, resolveCatalogPath } from './paths.ts'
-import { parseAgyTranscript, readAgySwarmDir } from './vendors/agy.ts'
+import { isRegularDirectory, parseAgyTranscript, readAgySwarmDir } from './vendors/agy.ts'
 import { parseClaudeTranscript } from './vendors/claude.ts'
 import { parseCodexTranscript } from './vendors/codex.ts'
 
@@ -46,13 +46,7 @@ export function parseNativeTranscriptFile(
 /** Looks up `publicId` in catalog-v1.sqlite, verifies root containment, and lazily parses that single file. */
 export function readNativeTranscript(publicId: string, options: ReadTranscriptOptions = {}): NativeTranscript {
   const catalogPath = options.catalogPath ?? resolveCatalogPath()
-  const db = openCatalogDb(catalogPath)
-  let target: ReturnType<typeof db.lookupTranscriptTarget>
-  try {
-    target = db.lookupTranscriptTarget(publicId)
-  } finally {
-    db.close()
-  }
+  const target = lookupCatalogTranscriptTarget(catalogPath, publicId)
   if (!target) {
     throw new LocalLogsError('not_found', `Native session "${publicId}" was not found in the local catalog.`)
   }
@@ -68,13 +62,7 @@ export function readNativeTranscript(publicId: string, options: ReadTranscriptOp
 /** Reads an Antigravity session's read-only `.system_generated/swarm/` board, hashing all conversation UUIDs. */
 export function readNativeSwarm(publicId: string, options: ReadTranscriptOptions = {}): SwarmSnapshot | null {
   const catalogPath = options.catalogPath ?? resolveCatalogPath()
-  const db = openCatalogDb(catalogPath)
-  let target: ReturnType<typeof db.lookupTranscriptTarget>
-  try {
-    target = db.lookupTranscriptTarget(publicId)
-  } finally {
-    db.close()
-  }
+  const target = lookupCatalogTranscriptTarget(catalogPath, publicId)
   if (target?.agent !== 'agy') return null
 
   const roots = resolveRoots(options)
@@ -82,9 +70,14 @@ export function readNativeSwarm(publicId: string, options: ReadTranscriptOptions
     throw new LocalLogsError('forbidden', 'Refusing to read swarm outside allowed Antigravity roots.')
   }
   const swarmDir = path.resolve(path.dirname(target.filePath), '..', 'swarm')
-  if (!fs.existsSync(swarmDir)) return null
-  if (!isDirInsideRoots(swarmDir, roots.agy)) {
-    throw new LocalLogsError('forbidden', 'Refusing to read swarm outside allowed Antigravity roots.')
+  let swarmExists = false
+  try {
+    fs.lstatSync(swarmDir)
+    swarmExists = true
+  } catch {
+    // Missing swarm directory.
   }
+  if (!swarmExists) return null
+  if (!isRegularDirectory(swarmDir) || !isDirInsideRoots(swarmDir, roots.agy)) return null
   return readAgySwarmDir(swarmDir)
 }

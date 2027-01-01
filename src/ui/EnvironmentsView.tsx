@@ -1,8 +1,8 @@
-// Environments page: remaining quota per agent and on-demand Doctor checks per environment.
-import type { DoctorCheck, QuotaReport, QuotaSpendLimit, QuotaWindow } from '@shared/contract.ts'
-import { Copy, RefreshCw } from 'lucide-react'
+// Quotas page: remaining subscription windows, credits, and spend limits per agent across local and WSL environments.
+import type { QuotaReport, QuotaSpendLimit, QuotaWindow } from '@shared/contract.ts'
+import { RefreshCw } from 'lucide-react'
 import { motion } from 'motion/react'
-import { type MessageKey, t } from '../i18n'
+import { t } from '../i18n'
 import {
   agentDisplayName,
   formatClock,
@@ -11,7 +11,6 @@ import {
   formatMoment,
   formatQuotaCredits,
   formatQuotaWindowTitle,
-  formatRelativeTime,
   QUOTA_WINDOW_ORDER,
   quotaLevel,
   type Status,
@@ -19,23 +18,11 @@ import {
 import type { AppStore } from '../store/useAppStore'
 import type { QuotaTarget } from '../store/useEnvironments'
 import { AgentMark } from './icons'
-import { Button, IconButton, Page, StatusMark } from './kit'
+import { Button, IconButton, Page } from './kit'
 
-type EnvironmentsViewProps = AppStore['environments']
+type QuotasViewProps = AppStore['quotas']
 
 const windowRank = ({ label }: QuotaWindow) => QUOTA_WINDOW_ORDER.indexOf(label) + 1 || Infinity
-
-const CHECK_NAMES: Record<string, MessageKey> = {
-  config: 'doctor.config',
-  signin: 'doctor.signIn',
-  sandbox: 'doctor.sandbox',
-  network: 'doctor.network',
-  sessions: 'doctor.sessions',
-  leftover: 'doctor.leftovers',
-}
-/** Names that read the same in every language. */
-const PROPER_NAMES: Record<string, string> = { node: 'Node.js', cli: 'CLI' }
-
 const envName = (distro: string) => (distro ? `WSL ${distro}` : t('environment.local'))
 
 function leftPercentOf(window: QuotaWindow): number | null {
@@ -194,7 +181,7 @@ function healthOf(quota?: QuotaReport): Status['tone'] {
   return levels.includes('bad') ? 'bad' : levels.includes('warn') ? 'warn' : 'good'
 }
 
-function QuotaCard({ target, store }: { target: QuotaTarget; store: EnvironmentsViewProps }) {
+function QuotaCard({ target, store }: { target: QuotaTarget; store: QuotasViewProps }) {
   const quota = store.quotas[target.key]
   const busy = store.loadingQuotas.has(target.key)
   const name = agentDisplayName(target.agent)
@@ -230,109 +217,19 @@ function QuotaCard({ target, store }: { target: QuotaTarget; store: Environments
   )
 }
 
-type Check = { check: DoctorCheck; optional: boolean; rank: number }
-function CheckRow({ check, optional, onCopy }: Check & Pick<EnvironmentsViewProps, 'onCopy'>) {
-  const tone = check.ok ? (check.warning ? 'warn' : 'good') : optional ? 'idle' : 'bad'
-  const label = t(check.ok ? 'doctor.ok' : optional ? 'app.notInstalled' : 'doctor.issue')
-  const { fix } = check
-  const name = CHECK_NAMES[check.check]
-  const facts = [check.version, check.status, check.probe, check.path || check.file || check.dir]
-    .filter(Boolean)
-    .join('  ')
-  const badges = check.writeBoundary && (
-    <span className="tag tag-micro" data-tone={check.writeBoundary === 'unrestricted' ? 'warn' : undefined}>
-      {check.writeBoundary}
-    </span>
-  )
-  return (
-    <li className="grid items-start gap-x-4 gap-y-1.5 border-t border-[var(--line)] px-5 py-2.5 text-[12px] sm:grid-cols-[96px_170px_minmax(0,1fr)]">
-      <StatusMark status={{ tone, label }} verbose />
-      <strong className="font-medium">
-        {name ? t(name) : (PROPER_NAMES[check.check] ?? check.check)}
-        {check.agent && <span className="font-normal text-[var(--ink-3)]"> · {agentDisplayName(check.agent)}</span>}
-      </strong>
-      {check.ok ? (
-        <div className="grid min-w-0 gap-1">
-          <span className="flex flex-wrap items-center gap-2">
-            {facts && <span className="raw-text text-[11px]! text-[var(--ink-3)]">{facts}</span>}
-            {badges}
-          </span>
-          {check.warning && <p className="text-[11.5px] text-[var(--warn)]">{check.warning}</p>}
-        </div>
-      ) : (
-        <div className="flex min-w-0 flex-wrap items-start justify-between gap-2 [overflow-wrap:anywhere]">
-          <div className="min-w-0 flex-1">
-            <p className="flex flex-wrap items-center gap-2">
-              <span>{check.problem || facts}</span>
-              {badges}
-            </p>
-            {check.warning && <p className="mt-1 text-[11.5px] text-[var(--warn)]">{check.warning}</p>}
-            {fix && <p className="raw-text mt-1 text-[11px]! text-[var(--ink-3)]">{fix}</p>}
-          </div>
-          {fix && (
-            <Button onClick={() => onCopy(fix, t('doctor.fixCopied'))} className="btn-small">
-              <Copy size={11} />
-              {t('doctor.copyFix')}
-            </Button>
-          )}
-        </div>
-      )}
-    </li>
-  )
+function gridColsForCount(count: number): string {
+  if (count <= 1) return 'grid-cols-1 max-w-[520px]'
+  if (count === 2 || count === 4) return 'grid-cols-1 md:grid-cols-2'
+  return 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3'
 }
 
-function DoctorCard({ env, distro, store }: { env: string; distro: string; store: EnvironmentsViewProps }) {
-  const result = store.doctorResults[env]
-  const busy = store.doctorLoading.has(env)
-  // A CLI that is simply absent from a WSL distro is not a fault. Faults come first, then absences.
-  const checks: Check[] = (result?.checks ?? [])
-    .map((check) => {
-      const optional = Boolean(distro) && check.check === 'cli' && !check.ok && !check.path
-      return { check, optional, rank: check.ok ? 2 : optional ? 1 : 0 }
-    })
-    .sort((a, b) => a.rank - b.rank)
-  const issues = checks.filter((c) => c.rank === 0).length
-  const label = issues ? t('doctor.issues', { n: issues }) : t('doctor.noIssues')
-
-  return (
-    <div className="card overflow-hidden">
-      <div className="flex min-h-[56px] flex-wrap items-center gap-x-3 gap-y-2 px-5 py-2.5">
-        <h3 className="text-[13px] font-semibold">{envName(distro)}</h3>
-        {checks.length > 0 && (
-          <>
-            <StatusMark status={{ tone: issues ? 'bad' : 'good', label }} verbose />
-            {result.checkedAt && (
-              <span className="text-[11px] text-[var(--ink-3)]">{formatRelativeTime(result.checkedAt)}</span>
-            )}
-          </>
-        )}
-        <Button disabled={busy} onClick={() => store.onRunDoctor(env)} className="ml-auto">
-          {busy ? t('doctor.running') : checks.length > 0 ? t('doctor.runAgain') : t('doctor.run')}
-        </Button>
-      </div>
-      {result?.error && (
-        <p className="note mx-5 mb-4" data-tone="bad">
-          {result.error}
-        </p>
-      )}
-      {checks.length > 0 && (
-        <ul>
-          {checks.map((row) => (
-            <CheckRow key={`${row.check.check}:${row.check.agent ?? ''}`} {...row} onCopy={store.onCopy} />
-          ))}
-        </ul>
-      )}
-    </div>
-  )
-}
-
-export function EnvironmentsView(props: EnvironmentsViewProps) {
+export function QuotasView(props: QuotasViewProps) {
   const checking = props.loadingQuotas.size > 0
-  const envs = [...new Map(props.targets.map((target) => [target.env, target.distro]))]
+  const gridCols = gridColsForCount(props.targets.length)
 
   return (
     <Page
-      title={t('nav.environments')}
+      title={t('nav.quotas')}
       action={
         <Button disabled={checking} onClick={props.onCheckAll}>
           <RefreshCw size={13} className={checking ? 'animate-spin' : ''} />
@@ -340,23 +237,10 @@ export function EnvironmentsView(props: EnvironmentsViewProps) {
         </Button>
       }
     >
-      <div className="max-w-[1080px]">
-        <h2 className="mb-3 px-[3px] text-[13px] font-semibold">{t('quota.title')}</h2>
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,280px),1fr))] gap-[10px]">
-          {props.targets.map((target) => (
-            <QuotaCard key={target.key} target={target} store={props} />
-          ))}
-        </div>
-
-        <h2 className="mt-9 mb-3 flex items-baseline gap-2.5 px-[3px] text-[13px] font-semibold">
-          Doctor
-          <span className="text-[11px] font-normal text-[var(--ink-3)]">{t('doctor.help')}</span>
-        </h2>
-        <div className="grid grid-cols-[minmax(0,1fr)] gap-[10px]">
-          {envs.map(([env, distro]) => (
-            <DoctorCard key={env} env={env} distro={distro} store={props} />
-          ))}
-        </div>
+      <div className={`grid ${gridCols} gap-3`}>
+        {props.targets.map((target) => (
+          <QuotaCard key={target.key} target={target} store={props} />
+        ))}
       </div>
     </Page>
   )

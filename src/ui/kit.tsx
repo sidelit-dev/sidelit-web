@@ -6,16 +6,28 @@ import { type ButtonHTMLAttributes, type ReactNode, useCallback, useId, useState
 import { t } from '../i18n'
 import { distroOf, formatUsd, type Status } from '../store/format'
 
-export function Page({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) {
+export function Page({
+  title,
+  action,
+  maxWidth = 'max-w-[1320px]',
+  children,
+}: {
+  title: string
+  action?: ReactNode
+  maxWidth?: string
+  children: ReactNode
+}) {
   return (
     <div className="stage min-h-0 min-w-0 flex-1 bg-[var(--canvas)]">
       <div className="stage-body">
-        <header className="flex h-[96px] shrink-0 items-center gap-3 px-[calc(var(--gutter)+3px)]">
-          <h1 className="page-title min-w-0 flex-1">{title}</h1>
-          {action}
+        <header className="shrink-0 px-[calc(var(--gutter)+3px)]">
+          <div className={`mx-auto flex h-[96px] w-full ${maxWidth} items-center gap-3`}>
+            <h1 className="page-title min-w-0 flex-1">{title}</h1>
+            {action}
+          </div>
         </header>
         <div className="quiet-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-[var(--gutter)] pt-px pb-16">
-          {children}
+          <div className={`mx-auto w-full ${maxWidth}`}>{children}</div>
         </div>
       </div>
     </div>

@@ -8,6 +8,7 @@ import {
   type MouseEvent,
   memo,
   type RefObject,
+  startTransition,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -27,6 +28,7 @@ import { SubSessionCard } from './SubSessionCard'
 
 /** Four lines of a prompt. */
 const PROMPT_LIMIT = 88
+const INITIAL_RENDER_TURNS = 12
 const SCROLL_MARGIN = 14
 const FOLLOW_THRESHOLD_PX = 24
 const JUMP_PILL_DISTANCE_PX = 280
@@ -420,10 +422,37 @@ export function ChatThread({
   const followingRef = useRef(followLatest)
   const [farFromBottom, setFarFromBottom] = useState(false)
   const [finishedSinceUnfollow, setFinishedSinceUnfollow] = useState(false)
+  const [fullHistoryMounted, setFullHistoryMounted] = useState(false)
   const unfollowStepsRef = useRef(totalSteps)
   const lastScrollRef = useRef({ top: 0, height: 0 })
   const openedOnceRef = useRef(false)
   const wasRunningRef = useRef(isRunning)
+
+  const shouldWindow = loaded && openedTurn === undefined && !fullHistoryMounted && runs.length > INITIAL_RENDER_TURNS
+  const renderStart = shouldWindow ? runs.length - INITIAL_RENDER_TURNS : 0
+  const visibleRuns = renderStart > 0 ? runs.slice(renderStart) : runs
+  const prevRenderStartRef = useRef(renderStart)
+
+  // Mount earlier turns in a non-blocking transition right after the first loaded frame paints.
+  useEffect(() => {
+    if (!shouldWindow) return
+    startTransition(() => setFullHistoryMounted(true))
+  }, [shouldWindow])
+
+  // Preserve visual scroll position when earlier turns prepend above the initial window.
+  useLayoutEffect(() => {
+    const prevStart = prevRenderStartRef.current
+    prevRenderStartRef.current = renderStart
+    if (prevStart <= renderStart) return
+    const el = scroller.current
+    if (!el) return
+    if (followingRef.current) {
+      el.scrollTop = el.scrollHeight
+    } else {
+      el.scrollTop += el.scrollHeight - lastScrollRef.current.height
+    }
+    lastScrollRef.current = { top: el.scrollTop, height: el.scrollHeight }
+  }, [renderStart])
 
   // Track when an active turn completes while the reader is scrolled up inspecting history.
   useEffect(() => {
@@ -539,8 +568,8 @@ export function ChatThread({
         className="chat-scroll quiet-scroll animate-[reveal_200ms]"
       >
         <div ref={contentRef} className="min-w-0">
-          {runs.map((run, i) => {
-            const latest = i === runs.length - 1
+          {visibleRuns.map((run, i) => {
+            const latest = i === visibleRuns.length - 1
             const turn = turnsByNumber.get(run.n)
             const matchedSubs = matchedSubsByTurn.get(run.n) ?? EMPTY_SUBS
             const hasLiveSub = matchedSubs.some((sub) => sub.status !== 'idle')

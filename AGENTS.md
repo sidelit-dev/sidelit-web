@@ -8,6 +8,7 @@
 
 - `npm run format` fixes formatting. `npm test` alone needs an existing `dist/client/`.
 - `npm start` runs `node bin/sidelit-web.ts` directly on Node 24+ and serves `dist/client/`. The published package entry is `dist/bin/sidelit-web.js`. The CLI refuses to run inside a `sidelit` sub-session; tests use `createAppServer` with a fake runner instead.
+- To simulate a brand-new user without `~/.sidelit` or installed skills while keeping native vendor log discovery intact, point `SIDELIT_HOME`, `SIDELIT_WEB_HOME`, and `SIDELIT_WEB_SKILLS_HOME` to non-existent directories.
 
 ## Architecture
 
@@ -29,7 +30,7 @@ server/                 Node 24.3+ HTTP server, strict TypeScript (erasable synt
   discovery.ts            2-level engine resolver (`--sidelit` / `SIDELIT_WEB_SIDELIT_PATH` override, else bundled `sidelit` package)
   core-config.ts          Edits ~/.sidelit/config.json; sidelit itself validates it
   settings.ts             Validates and saves ~/.sidelit-web/config.json (unified `localLogs` toggle + conservative legacy migration)
-  local-logs/             Isolated read-only SQLite catalog (schema v2, parser v3) scanner, lazy transcript reader & Swarm Board reader (`paths.ts`, `cache.ts`, `errors.ts`, `decode.ts`, `catalog-db.ts`, `scanner.ts`, `transcripts.ts`, `vendors/{claude,codex,agy}.ts`, `index.ts`, `client.ts`, `service.ts`)
+  local-logs/             Isolated read-only SQLite catalog (schema v2 with `PRAGMA application_id` free-page `VACUUM` scrub, parser v3) scanner, lazy transcript reader & Swarm Board reader (`paths.ts`, `cache.ts`, `errors.ts`, `decode.ts`, `catalog-db.ts`, `scanner.ts`, `transcripts.ts`, `vendors/{claude,codex,agy}.ts`, `index.ts`, `client.ts`, `service.ts`)
 shared/                 Pure TypeScript modules for server and browser
   contract.ts             Types of everything that crosses a boundary, and the list of agents
   local-logs.ts           Wire contract and structured error codes for the isolated local-logs child process
@@ -47,10 +48,10 @@ src/i18n/               Locale registry and one lazily loaded dictionary per lan
 
 ## Server boundary
 
-- Target `sidelit >= 0.6.4` (bundled as the sole runtime dependency). Prefer reported `usage.costUsd`. Otherwise price `turn.model ?? session.model` at known rates and count unpriced usage explicitly. Never infer rates from the agent.
+- Target `sidelit >= 0.6.5` (bundled as the sole runtime dependency). Prefer reported `usage.costUsd`. Otherwise price `turn.model ?? session.model` at known rates and count unpriced usage explicitly. Never infer rates from the agent.
 - Bind local and enabled WSL environments to `SessionSource` in the CLI adapter. Keep transport details out of session aggregation. Use bootstrap and saved-settings capabilities (`localLogs: 'on' | 'off' | 'locked'`, `externalSources`) to gate UI features.
 - Explicitly project the browser DTO for every listed session, turn, swarm snapshot, and nested usage object. Hash CLI `nativeId`, catalog session IDs, Swarm member IDs, and `conversation://<uuid>` links into 16-char `selfKey` server-side; never add raw `nativeId` or filesystem log paths to DTOs (literal CLI text inside opened transcripts is shown as logged).
-- Resolve the core engine strictly in 2 steps (`--sidelit` / `SIDELIT_WEB_SIDELIT_PATH` verified via `version --json` with fail-fast startup error, else bundled `sidelit`). Skill management (`GET/POST /api/skill`) resolves fixed `'claude' | 'agents'` targets server-side and passes `--expect-stamp` to `tools/install.mjs` (`409` on drift); never accept arbitrary paths from the browser or mutate skill folders on startup. Keep quota probing lazy until the Environments tab opens or Refresh is clicked.
+- Resolve the core engine strictly in 2 steps (`--sidelit` / `SIDELIT_WEB_SIDELIT_PATH` verified via `version --json` with fail-fast startup error, else bundled `sidelit`). Skill management (`GET/POST /api/skill`) resolves fixed `'claude' | 'agents'` targets server-side and passes `--expect-stamp` to `tools/install.mjs` (`409` on drift); never accept arbitrary paths from the browser or mutate skill folders on startup. Keep quota probing lazy until the Quotas tab opens or Refresh is clicked, and run Doctor checks on demand from Settings.
 
 ## Data model
 

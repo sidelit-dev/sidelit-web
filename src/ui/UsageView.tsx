@@ -880,7 +880,7 @@ export function UsageView({
         </div>
       }
     >
-      <div className="grid max-w-[1080px] grid-cols-[minmax(0,1fr)] gap-4">
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
             <Segmented
