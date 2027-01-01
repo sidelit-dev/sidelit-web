@@ -1,6 +1,6 @@
 {
   "name": "sidelit-web",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Offline local usage dashboard and multi-agent workbench for Claude Code, Codex, and Antigravity.",
   "license": "MIT",
   "homepage": "https://github.com/sidelit-dev/sidelit-web#readme",
