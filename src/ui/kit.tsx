@@ -9,7 +9,7 @@ import { distroOf, formatUsd, type Status } from '../store/format'
 export function Page({
   title,
   action,
-  maxWidth = 'max-w-[1320px]',
+  maxWidth = 'max-w-[1160px]',
   children,
 }: {
   title: string

@@ -217,15 +217,8 @@ function QuotaCard({ target, store }: { target: QuotaTarget; store: QuotasViewPr
   )
 }
 
-function gridColsForCount(count: number): string {
-  if (count <= 1) return 'grid-cols-1 max-w-[520px]'
-  if (count === 2 || count === 4) return 'grid-cols-1 md:grid-cols-2'
-  return 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3'
-}
-
 export function QuotasView(props: QuotasViewProps) {
   const checking = props.loadingQuotas.size > 0
-  const gridCols = gridColsForCount(props.targets.length)
 
   return (
     <Page
@@ -237,7 +230,7 @@ export function QuotasView(props: QuotasViewProps) {
         </Button>
       }
     >
-      <div className={`grid ${gridCols} gap-3`}>
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
         {props.targets.map((target) => (
           <QuotaCard key={target.key} target={target} store={props} />
         ))}
